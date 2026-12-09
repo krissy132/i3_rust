@@ -1,0 +1,11 @@
+[package]
+name = "i3neu-protocol"
+description = "IPC message types (JSON over Unix socket) for the i3-rust window manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

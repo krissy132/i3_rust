@@ -1,0 +1,18 @@
+[package]
+name = "i3neu-wm"
+description = "The window manager binary: x11rb event loop, EWMH, keybindings, CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+i3neu-config = { path = "../config" }
+i3neu-wm-core = { path = "../wm-core" }
+i3neu-protocol = { path = "../protocol" }
+x11rb = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]

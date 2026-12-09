@@ -1,0 +1,24 @@
+//! Config model (TOML), parser, validation, and fallback logic for the
+//! i3-rust window manager.
+//!
+//! Design rules (see `AGENTS.md`):
+//! - Pure data + parsing + validation; no display dependencies.
+//! - Parsing and validation are separate steps so the WM can do atomic reloads.
+//! - The fallback chain guarantees the WM always starts.
+
+pub mod error;
+pub mod fallback;
+pub mod keys;
+pub mod model;
+pub mod parse;
+pub mod validate;
+
+pub use error::{ConfigError, ConfigSource, LoadReport};
+pub use fallback::{
+    BACKUP_SUFFIX, backup_path, default_config, default_config_path, load_with_fallback,
+    save_atomic,
+};
+pub use keys::KeyCombination;
+pub use model::{Action, Config, Direction, Keybinding, Modifier, Terminal};
+pub use parse::{load, load_str};
+pub use validate::{MAX_WORKSPACE, validate};
