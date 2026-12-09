@@ -37,6 +37,9 @@ pub struct RunArgs {
     /// Path to the IPC socket (default: `$XDG_RUNTIME_DIR/i3neu/ipc.sock`).
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// X display to connect to (default: `$DISPLAY`).
+    #[arg(long)]
+    pub display: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -69,12 +72,23 @@ mod tests {
     }
 
     #[test]
-    fn run_accepts_config_and_socket() {
-        let cli = Cli::try_parse_from(["i3neu", "run", "--config", "/tmp/c.toml"]).unwrap();
+    fn run_accepts_config_socket_and_display() {
+        let cli = Cli::try_parse_from([
+            "i3neu",
+            "run",
+            "--config",
+            "/tmp/c.toml",
+            "--socket",
+            "/tmp/s.sock",
+            "--display",
+            ":1",
+        ])
+        .unwrap();
         match cli.command {
             Some(Command::Run(args)) => {
                 assert_eq!(args.config.unwrap(), PathBuf::from("/tmp/c.toml"));
-                assert!(args.socket.is_none());
+                assert_eq!(args.socket.unwrap(), PathBuf::from("/tmp/s.sock"));
+                assert_eq!(args.display.as_deref(), Some(":1"));
             }
             other => panic!("expected Run, got {other:?}"),
         }

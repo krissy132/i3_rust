@@ -41,3 +41,58 @@
 - `check_invariants()` verifies reachability, no cycles, no duplicate windows,
   focus validity — call it after every mutating op in tests.
 - Test count so far: config 44, wm-core 27 (5 unit + 22 integration incl. proptest).
+
+## Phase 1b/2 learnings (protocol + wm)
+- wm crate is split lib+bin so platform-independent logic (state, request
+  handling, client) is public and testable on Windows; the unix socket
+  server stays cfg(unix)-gated.
+- `handle_request` is a pure fn over `&mut WmState` — the accept loop just
+  feeds it decoded requests from detached per-connection threads.
+- Server robustness: malformed line -> error reply; poisoned state mutex ->
+  `into_inner()` recover; serialization failure -> logged fallback error
+  reply. One bad client can never kill the server.
+- Socket path resolution order: CLI arg -> `$I3NEU_IPC_SOCKET` ->
+  `$XDG_RUNTIME_DIR/i3neu/ipc.sock`; if all None the WM exits asking for
+  `--socket` (no libc/uid fallback, no unsafe).
+- `WmState::reload` uses `load_with_fallback` (user config -> backup ->
+  builtin default) so a broken file can never break the running session.
+- clap: `Cli.command` is `Option<Command>`; `None` == run the WM.
+- Windows gotchas hit: `is_finished` on JoinHandle and `PoisonError::get_mut`
+  are unstable; `Set-Content` rewrote line endings (cargo fmt fixed);
+  clippy flags `const` assertions and redundant same-type casts.
+- Test count so far: config 44, wm-core 27, protocol 14, wm 13. Workspace
+  total 96 tests green; `cargo clippy --workspace --all-targets -D warnings`
+  clean; `cargo fmt --all --check` clean.
+- GitHub: repo `i3_rust` (user krissy132) NOT yet created/pushed. Token via
+  `"protocol=https\nhost=github.com\n\n" | git credential fill` (never print).
+
+## Phase 1b learnings (x11rb backend, session glue)
+- `crates/wm/src/session.rs`: platform-independent `Session` wrapping `Tree` +
+  title map + alternating split orientation; `crates/wm/src/x11.rs`: the only
+  `x11rb` talker. Both compile on Windows (no `#[cfg(unix)]` gating needed —
+  the connection just fails at runtime there).
+- x11rb 0.14 API gotchas (verified in the local registry):
+  - `EventMask` masks combine with `|` at runtime only (`bitmask!` macro, not
+    const fn) — compute the root mask inside `subscribe()`, never in a `const`.
+  - `RustConnection::connect(Option<&str>)` returns `(Self, screen_index)`;
+    `conn.setup().roots[screen]` gives root + pixel size (u16 — cast to u32).
+  - `set_input_focus(revert_to, focus, time)`; there is no `change_active_window`
+    (that's WM hints) — raise focused windows with `configure_window` +
+    `StackMode::ABOVE` instead.
+  - Replies come via `Cookie::reply()` (not `query()`); `VoidCookie` drops
+    errors silently — request failures (e.g. BadWindow) then surface as
+    `Event::Error` in the stream, which is exactly where we tolerate them.
+  - `ErrorKind` lives in `x11rb::protocol` (not `x11_utils`); `X11Error` in
+    `x11rb::x11_utils`. `intern_atom` wants `&[u8]`; `get_property`'s generic
+    type params need concrete atoms (`AtomEnum::STRING`, not `.into()`).
+  - `PropertyNotifyEvent.state != Property::NEW_VALUE` means delete.
+  - `CURRENT_TIME` is re-exported at the `x11rb` crate root.
+- Session layout: first window = tree root, so `next_orientation` starts at
+  `Vertical` — the first *actual* split is horizontal, matching the i3 feel.
+- Focus follows manage: `manage` sets focus to the new window, so
+  `resize(Right)` grows the new window's side — tests must focus explicitly
+  before asserting resize direction.
+- IPC server thread + X11 loop on main thread: server thread is detached
+  (JoinHandle dropped); process exits when the event loop returns.
+- Test count after Phase 1b: config 44 (39+5), wm-core 28 (5+23), protocol 14
+  (6+8), wm 26 (21 lib + 5 bin), gui 0 → workspace 112 green.

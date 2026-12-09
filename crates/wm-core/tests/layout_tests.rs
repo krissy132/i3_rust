@@ -47,6 +47,24 @@ fn first_window_becomes_root() {
 }
 
 #[test]
+fn set_screen_rescales_layout_without_changing_structure() {
+    let mut t = Tree::with_screen(Rect::new(0, 0, 1000, 800));
+    t.insert_window(w(1), Orientation::Horizontal).unwrap();
+    t.insert_window(w(2), Orientation::Horizontal).unwrap();
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(0, 0, 500, 800));
+
+    // Resolution change: structure and focus are preserved, rects rescale.
+    let focused_before = t.focused_window();
+    t.set_screen(Rect::new(0, 0, 1920, 1080));
+    assert_eq!(t.screen(), Rect::new(0, 0, 1920, 1080));
+    assert_eq!(t.focused_window(), focused_before);
+    assert_eq!(t.windows(), vec![w(1), w(2)]);
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(0, 0, 960, 1080));
+    assert_eq!(t.rect_of(w(2)).unwrap(), Rect::new(960, 0, 960, 1080));
+    check_tree(&t).unwrap();
+}
+
+#[test]
 fn second_window_splits_focused() {
     let mut t = tree();
     t.insert_window(w(1), Orientation::Horizontal).unwrap();

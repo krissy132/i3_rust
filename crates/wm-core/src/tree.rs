@@ -95,6 +95,14 @@ impl Tree {
         self.screen
     }
 
+    /// Change the screen area being tiled (e.g. after a resolution change).
+    ///
+    /// The tree structure and focus are preserved; since rects are derived from
+    /// the screen on demand, every window's geometry updates automatically.
+    pub fn set_screen(&mut self, screen: Rect) {
+        self.screen = screen;
+    }
+
     /// True if no windows are managed.
     pub fn is_empty(&self) -> bool {
         self.root.is_none()
