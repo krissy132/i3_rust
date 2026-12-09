@@ -25,3 +25,19 @@
   orientation alternates/half-splits; focus moves into the new container.
 - Geometry: children get rect computed from parent rect, split percentage 0.5 default.
 - BadWindow on events is tolerated everywhere; WM never exits on a bad window.
+
+## Phase 1a learnings (wm-core)
+- Arena dealloc MUST set the slot to `None` (tombstone), not just push onto the
+  free list — otherwise live-node counts and invariant checks see stale nodes.
+  (`free.push(id)` alone kept `node_count()` wrong and `check_invariants` failed.)
+- `split_rect` clamps percent to [MIN_PERCENT, MAX_PERCENT] = [0.05, 0.95] and
+  guarantees ≥1 px per child for sizes ≥2 px; children always tile exactly.
+- Rects are derived from the root on demand (`Tree::rects()`), never stored —
+  structure and geometry can never drift apart.
+- Focus-direction neighbor search: lexicographic score (primary distance *1000 +
+  perpendicular distance); iteration order is tree order, so ties are deterministic.
+- `move_window` swaps the two leaf *window ids* (not node positions) — simple and
+  keeps tree structure valid; a later phase may want true i3-style reordering.
+- `check_invariants()` verifies reachability, no cycles, no duplicate windows,
+  focus validity — call it after every mutating op in tests.
+- Test count so far: config 44, wm-core 27 (5 unit + 22 integration incl. proptest).

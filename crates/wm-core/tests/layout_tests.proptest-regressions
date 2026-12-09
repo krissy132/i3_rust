@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a4dc1c35ebf6f81aa17da5f9e09f6df2287e1ffc457727c831fca2e80263ba68 # shrinks to orientations = [Horizontal]
+cc 7c9c458c47025ce90768db3a2679d63c462ac4a59972a1b650c8916c8b53e016 # shrinks to ops = [Insert { orientation: Horizontal }, Close { window: 1 }]
