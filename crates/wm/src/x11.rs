@@ -16,14 +16,16 @@
 //! pretending to work.
 
 use std::panic;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use i3neu_wm_core::Rect;
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
-    EventMask, InputFocus, MapRequestEvent, Property, PropertyNotifyEvent, StackMode, Window,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureRequestEvent,
+    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, MapRequestEvent, PropMode, Property,
+    PropertyNotifyEvent, StackMode, Window,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
@@ -33,6 +35,38 @@ use crate::session::Session;
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
 const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
+
+/// Root-window property holding the PID of the running `i3neu` instance.
+///
+/// A second WM start reads it to detect an already-running instance and exits
+/// with a clean error instead of fighting over the layout. If the recorded PID
+/// is no longer alive (crash, kill -9), the property is considered stale and
+/// the display is claimed by the new instance.
+const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
+
+/// Test hook: setting `I3NEU_TEST_PANIC_AFTER_EVENTS=<n>` makes the event loop
+/// panic — inside its own panic supervisor — right after processing event *n*.
+/// Integration tests use this to prove the loop keeps processing subsequent
+/// events after a handler panic. Never set in production.
+const PANIC_HOOK_ENV_VAR: &str = "I3NEU_TEST_PANIC_AFTER_EVENTS";
+
+/// Is the process with this PID still running?
+///
+/// On Linux, `/proc/<pid>` is the source of truth: it disappears the moment
+/// the process dies, which covers both crashes and `kill -9`. On other Unix
+/// systems there is no portable, dependency-free liveness probe, so a recorded
+/// PID is conservatively assumed *alive*: refusing a second WM is recoverable
+/// (the user can remove the stale property by hand), while two WMs tiling one
+/// screen is not.
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
 
 /// Atoms resolved once at startup; `0` means "not available", which degrades
 /// features (no UTF-8 titles, no close detection) instead of failing.
@@ -56,12 +90,22 @@ pub enum X11BackendError {
     /// The event stream failed at the transport level.
     #[error("X11 event stream failed: {0}")]
     Stream(#[source] x11rb::errors::ConnectionError),
+    /// Another WM instance is already running on this display.
+    #[error("another i3neu window manager (PID {pid}) is already running on this display")]
+    AlreadyRunning { pid: u32 },
+    /// The single-instance bookkeeping on the root window failed. Without it
+    /// we cannot guarantee that only one WM tiles the screen, so startup stops.
+    #[error("failed to manage the single-instance property on the root window: {0}")]
+    SingleInstanceProperty(String),
 }
 
 /// The X11 side of the window manager: connection, session, and atom cache.
+///
+/// The session lives in an [`Arc<Mutex<Session>>`] so the IPC server thread can
+/// read it while the event loop mutates it (see [`Self::session_handle`]).
 pub struct X11Backend {
     conn: RustConnection,
-    session: Session,
+    session: Arc<Mutex<Session>>,
     root: Window,
     atoms: Atoms,
 }
@@ -91,7 +135,7 @@ impl X11Backend {
 
         let mut backend = Self {
             conn,
-            session: Session::new(screen_rect),
+            session: Arc::new(Mutex::new(Session::new(screen_rect))),
             root,
             atoms: Atoms {
                 // Core atoms need no interning; these two do.
@@ -104,6 +148,89 @@ impl X11Backend {
         backend.resolve_atoms();
         tracing::debug!(?screen_rect, root, "connected to X server");
         Ok(backend)
+    }
+
+    /// Handle to the shared session, for the IPC server to report on.
+    pub fn session_handle(&self) -> Arc<Mutex<Session>> {
+        Arc::clone(&self.session)
+    }
+
+    /// Lock the shared session, recovering from a poisoned lock.
+    ///
+    /// A panic elsewhere must never wedge the event loop; the session data is
+    /// plain and stays usable after a panic (no partially applied invariant is
+    /// assumed — the next full layout pass re-derives everything).
+    fn sess(&self) -> MutexGuard<'_, Session> {
+        self.session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Claim this display as the single running WM instance.
+    ///
+    /// Records our PID in the root-window property [`WM_PID_ATOM_NAME`]. If
+    /// that property already names a *live* process, another WM is running and
+    /// we return [`X11BackendError::AlreadyRunning`] instead of fighting over
+    /// the layout; a stale PID (previous instance crashed or was killed) is
+    /// replaced.
+    ///
+    /// Call this before starting the IPC server so a second instance fails
+    /// before it can touch the first one's socket.
+    ///
+    /// Limitation: reading and writing are two round-trips, so two
+    /// *simultaneous* starts could both claim the display. Sequential starts
+    /// (the normal case, and the one the test suite exercises) are always
+    /// detected.
+    pub fn claim_instance(&self) -> Result<(), X11BackendError> {
+        let atom = self
+            .conn
+            .intern_atom(false, WM_PID_ATOM_NAME.as_bytes())
+            .map_err(|err| X11BackendError::SingleInstanceProperty(err.to_string()))?
+            .reply()
+            .map_err(|err| X11BackendError::SingleInstanceProperty(err.to_string()))?
+            .atom;
+
+        if let Some(pid) = self.read_recorded_pid(atom) {
+            if pid == std::process::id() {
+                // Already ours (e.g. a retry within one process).
+                return Ok(());
+            }
+            if pid_alive(pid) {
+                return Err(X11BackendError::AlreadyRunning { pid });
+            }
+            tracing::debug!(pid, "taking over from a dead WM instance");
+        }
+
+        let pid = std::process::id().to_string();
+        self.conn
+            .change_property(
+                PropMode::REPLACE,
+                self.root,
+                atom,
+                AtomEnum::STRING,
+                8,
+                pid.len() as u32,
+                pid.as_bytes(),
+            )
+            .map_err(|err| X11BackendError::SingleInstanceProperty(err.to_string()))?
+            .check()
+            .map_err(|err| X11BackendError::SingleInstanceProperty(err.to_string()))?;
+        tracing::debug!(pid = std::process::id(), "claimed the display");
+        Ok(())
+    }
+
+    /// Read the PID recorded by a previous WM instance, if any and parseable.
+    fn read_recorded_pid(&self, atom: u32) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::STRING, 0, 32)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 8 || reply.value.len() > 32 {
+            return None;
+        }
+        std::str::from_utf8(&reply.value).ok()?.trim().parse().ok()
     }
 
     /// Resolve the atoms that are not part of core X11. A failure here only
@@ -151,11 +278,32 @@ impl X11Backend {
     }
 
     /// Process one event, isolating panics so a single bad event cannot kill
-    /// the loop.
+    /// the loop. The test-hook panic (if due) fires inside the same guard, so
+    /// the loop demonstrably survives it.
     fn handle_event_safely(&mut self, event: &Event) {
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| self.handle_event(event)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            self.handle_event(event);
+            self.panic_hook_after_event();
+        }));
         if result.is_err() {
             tracing::error!("event handler panicked; continuing with the next event");
+        }
+    }
+
+    /// Test hook: panic after the *n*-th successfully processed event, when
+    /// `I3NEU_TEST_PANIC_AFTER_EVENTS=n` is set. See [`PANIC_HOOK_ENV_VAR`].
+    fn panic_hook_after_event(&self) {
+        static EVENTS_PROCESSED: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let Ok(after) = std::env::var(PANIC_HOOK_ENV_VAR) else {
+            return;
+        };
+        let Ok(after) = after.trim().parse::<u64>() else {
+            return;
+        };
+        let processed = EVENTS_PROCESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if processed + 1 == after {
+            panic!("{PANIC_HOOK_ENV_VAR}: injected panic after event {after}");
         }
     }
 
@@ -166,6 +314,7 @@ impl X11Backend {
             Event::DestroyNotify(notify) => self.on_destroy(notify.window),
             Event::PropertyNotify(notify) => self.on_property_notify(notify),
             Event::ClientMessage(msg) => self.on_client_message(msg),
+            Event::ConfigureRequest(req) => self.on_configure_request(req),
             Event::Error(err) => self.on_x11_error(err),
             // Exposures, focus changes, key presses (later phases) and
             // anything else are deliberately ignored for now.
@@ -182,7 +331,11 @@ impl X11Backend {
             return;
         }
         let title = self.window_title(req.window).unwrap_or_default();
-        match self.session.manage(req.window, title) {
+        let managed = {
+            let mut session = self.sess();
+            session.manage(req.window, title)
+        };
+        match managed {
             Ok(()) => {
                 self.apply_layout();
                 let _ = self.conn.map_window(req.window);
@@ -214,11 +367,11 @@ impl X11Backend {
         if notify.atom != self.atoms.wm_name && notify.atom != self.atoms.net_wm_name {
             return;
         }
-        if !self.session.is_managed(notify.window) {
+        if !self.sess().is_managed(notify.window) {
             return;
         }
         if let Some(title) = self.window_title(notify.window) {
-            self.session.set_title(notify.window, title);
+            self.sess().set_title(notify.window, title);
         }
     }
 
@@ -233,6 +386,36 @@ impl X11Backend {
         }
     }
 
+    /// A client asks the WM to configure one of its windows.
+    ///
+    /// ICCCM rule: the WM must satisfy *every* ConfigureRequest — ignoring one
+    /// leaves the requesting client hanging (it waits for the ConfigureNotify).
+    /// For managed windows the tiling layout is authoritative, so the request
+    /// is satisfied with the window's current tile rect; for unmanaged windows
+    /// it is satisfied exactly as requested.
+    fn on_configure_request(&mut self, req: &ConfigureRequestEvent) {
+        let window = req.window;
+
+        // Managed windows: the tiling layout is authoritative, so satisfy the
+        // request with the window's current tile rect. (`rect` returns `None`
+        // for unmanaged windows, so one lookup covers both cases.)
+        if let Some(rect) = self.sess().rect(window) {
+            let aux = ConfigureWindowAux::new()
+                .x(rect.x)
+                .y(rect.y)
+                .width(rect.width)
+                .height(rect.height);
+            let _ = self.conn.configure_window(window, &aux);
+            return;
+        }
+
+        // Unmanaged (or already gone): satisfy the request exactly as asked.
+        // The library helper honours only the fields the client set in the
+        // value mask and performs the correct protocol conversions for each.
+        let aux = ConfigureWindowAux::from_configure_request(req);
+        let _ = self.conn.configure_window(window, &aux);
+    }
+
     /// X11 errors (e.g. `BadWindow` for a window destroyed mid-request) are
     /// expected noise; log them and keep going.
     fn on_x11_error(&mut self, err: &X11Error) {
@@ -244,7 +427,10 @@ impl X11Backend {
     }
 
     fn unmanage(&mut self, window: Window) {
-        match self.session.unmanage(window) {
+        // Copy the result out of the lock before re-tiling: `apply_layout` needs
+        // `&mut self`, which the guard would otherwise still borrow.
+        let result = self.sess().unmanage(window);
+        match result {
             Ok(()) => self.apply_layout(),
             Err(err) => {
                 // Unknown window: already gone from our view. Nothing to do.
@@ -275,8 +461,14 @@ impl X11Backend {
 
     /// Push the session layout to the X server and focus the focused window.
     fn apply_layout(&mut self) {
-        let focused = self.session.focused();
-        for (window, rect) in self.session.layout() {
+        // Copy the data out under a single lock, then apply it without holding
+        // the lock: the configure_window calls are X11 round-trips and must not
+        // block the IPC reader.
+        let (focused, layout) = {
+            let session = self.sess();
+            (session.focused(), session.layout())
+        };
+        for (window, rect) in layout {
             let focused_here = Some(window) == focused;
             let aux = ConfigureWindowAux::new()
                 .x(rect.x)

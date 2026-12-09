@@ -4,8 +4,11 @@
 //! adds the X11 connection and per-workspace [`i3neu_wm_core::Tree`]s here.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use i3neu_config::Config;
+
+use crate::session::Session;
 
 /// Everything the IPC server needs to answer requests.
 #[derive(Debug)]
@@ -14,6 +17,10 @@ pub struct WmState {
     pub config: Config,
     /// Path of the config file on disk (primary source).
     pub config_path: PathBuf,
+    /// The shared X11 session, attached once the backend has connected. The
+    /// IPC server reads it to report real windows and workspaces. `None`
+    /// before connection — and on platforms without X11.
+    pub session: Option<Arc<Mutex<Session>>>,
 }
 
 impl WmState {
@@ -22,7 +29,14 @@ impl WmState {
         Self {
             config,
             config_path,
+            session: None,
         }
+    }
+
+    /// Attach the shared X11 session so the IPC server can report on it.
+    pub fn with_session(mut self, session: Arc<Mutex<Session>>) -> Self {
+        self.session = Some(session);
+        self
     }
 
     /// The backup path for the current config file.

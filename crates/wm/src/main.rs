@@ -81,10 +81,19 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         tracing::warn!(err, "primary config failed to load; using fallback");
     }
 
+    // Connect and claim the display *before* starting the IPC server: a second
+    // instance must fail here, before it can touch the running instance's
+    // socket.
+    let mut backend = i3neu_wm::x11::X11Backend::connect(args.display.as_deref())
+        .map_err(|err| format!("X11 backend: {err}"))?;
+    backend
+        .claim_instance()
+        .map_err(|err| format!("X11 backend: {err}"))?;
+
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
-    let state = WmState::new(config, config_path);
+    let state = WmState::new(config, config_path).with_session(backend.session_handle());
     std::thread::Builder::new()
         .name("i3neu-ipc".to_owned())
         .spawn(move || {
@@ -96,8 +105,6 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // Dropping the JoinHandle detaches the thread; the process exits when
     // the X11 loop returns.
 
-    let mut backend = i3neu_wm::x11::X11Backend::connect(args.display.as_deref())
-        .map_err(|err| format!("X11 backend: {err}"))?;
     backend
         .subscribe()
         .map_err(|err| format!("subscribing to root events: {err}"))?;

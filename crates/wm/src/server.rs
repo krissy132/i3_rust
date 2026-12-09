@@ -9,7 +9,10 @@
 //! and a poisoned state mutex is recovered from instead of panicking — the
 //! server never dies because of one bad client.
 
-use i3neu_protocol::{Reply, Request};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use i3neu_protocol::{RectInfo, Reply, Request, WindowInfo, WorkspaceInfo};
+use i3neu_wm_core::Rect;
 
 #[cfg(unix)]
 use std::path::Path;
@@ -17,7 +20,11 @@ use std::path::Path;
 #[cfg(unix)]
 use i3neu_protocol::encode_line;
 
+use crate::session::Session;
 use crate::state::WmState;
+
+/// The single workspace of Phase 1b: everything tiles onto screen "1".
+const WORKSPACE_NAME: &str = "1";
 
 /// Handle one request against the current state.
 ///
@@ -31,12 +38,10 @@ pub fn handle_request(state: &mut WmState, request: Request) -> Reply {
             version: i3neu_protocol::PROTOCOL_VERSION,
         },
         Request::GetWorkspaces => Reply::Workspaces {
-            // Phase 3 wires real workspaces to the X11 event loop; until
-            // then the WM reports an empty workspace list honestly.
-            workspaces: Vec::new(),
+            workspaces: workspaces(state),
         },
-        Request::GetWindows { .. } => Reply::Windows {
-            windows: Vec::new(),
+        Request::GetWindows { workspace } => Reply::Windows {
+            windows: windows(state, workspace.as_deref()),
         },
         Request::FocusWindow { .. } => not_yet("focus_window"),
         Request::MoveWindow { .. } => not_yet("move_window"),
@@ -60,6 +65,63 @@ fn not_yet(feature: &str) -> Reply {
         "not_implemented",
         format!("{feature} requires the X11 backend (Phase 3)"),
     )
+}
+
+/// The workspace list as seen by clients: one entry while the X11 backend is
+/// active, empty otherwise (an honest "no backend yet").
+fn workspaces(state: &WmState) -> Vec<WorkspaceInfo> {
+    let Some(session) = state.session.as_ref() else {
+        return Vec::new();
+    };
+    let session = lock_session(session);
+    vec![WorkspaceInfo {
+        name: WORKSPACE_NAME.to_owned(),
+        focused: true,
+        urgent: false,
+        window_count: session.managed_ids().len() as u32,
+        rect: rect_info(&session.screen()),
+    }]
+}
+
+/// The managed windows as seen by clients, optionally filtered by workspace
+/// name. `None` means all workspaces; a name other than the only workspace
+/// yields an empty list.
+fn windows(state: &WmState, workspace: Option<&str>) -> Vec<WindowInfo> {
+    let Some(session) = state.session.as_ref() else {
+        return Vec::new();
+    };
+    if !workspace.is_none_or(|name| name == WORKSPACE_NAME) {
+        return Vec::new();
+    }
+    let session = lock_session(session);
+    let focused = session.focused();
+    session
+        .layout()
+        .into_iter()
+        .map(|(id, rect)| WindowInfo {
+            window_id: id,
+            name: session.title(id).unwrap_or_default().to_owned(),
+            // Window class is not tracked yet; the field stays honestly empty.
+            window_class: String::new(),
+            workspace: WORKSPACE_NAME.to_owned(),
+            focused: focused == Some(id),
+            urgent: false,
+            floating: false,
+            rect: rect_info(&rect),
+        })
+        .collect()
+}
+
+/// Lock the shared session, recovering from a poisoned lock — a panic anywhere
+/// must not blind the IPC server.
+fn lock_session(session: &Arc<Mutex<Session>>) -> MutexGuard<'_, Session> {
+    session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn rect_info(rect: &Rect) -> RectInfo {
+    RectInfo::new(rect.x, rect.y, rect.width, rect.height)
 }
 
 /// Serve requests from clients on the Unix socket at `path`.
@@ -169,6 +231,71 @@ mod tests {
         ));
         assert!(matches!(
             handle_request(&mut state, Request::GetWindows { workspace: None }),
+            Reply::Windows { windows } if windows.is_empty()
+        ));
+    }
+
+    fn session_state() -> WmState {
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "first").unwrap();
+        session.lock().unwrap().manage(202, "second").unwrap();
+        state().with_session(session)
+    }
+
+    #[test]
+    fn session_backed_status_reports_real_windows() {
+        let mut state = session_state();
+        match handle_request(&mut state, Request::GetWindows { workspace: None }) {
+            Reply::Windows { windows } => {
+                assert_eq!(windows.len(), 2);
+                assert_eq!(windows[0].window_id, 101);
+                assert_eq!(windows[0].name, "first");
+                assert_eq!(windows[0].workspace, "1");
+                // Two horizontal tiles: half the screen each.
+                assert_eq!(
+                    windows[0].rect,
+                    i3neu_protocol::RectInfo::new(0, 0, 500, 800)
+                );
+                assert_eq!(
+                    windows[1].rect,
+                    i3neu_protocol::RectInfo::new(500, 0, 500, 800)
+                );
+                // The newest window holds focus.
+                assert!(!windows[0].focused);
+                assert!(windows[1].focused);
+            }
+            other => panic!("expected Windows, got {other:?}"),
+        }
+        match handle_request(&mut state, Request::GetWorkspaces) {
+            Reply::Workspaces { workspaces } => {
+                assert_eq!(workspaces.len(), 1);
+                assert_eq!(workspaces[0].name, "1");
+                assert!(workspaces[0].focused);
+                assert_eq!(workspaces[0].window_count, 2);
+                assert_eq!(
+                    workspaces[0].rect,
+                    i3neu_protocol::RectInfo::new(0, 0, 1000, 800)
+                );
+            }
+            other => panic!("expected Workspaces, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_filter_only_matches_the_only_workspace() {
+        let mut state = session_state();
+        // No filter and the right name: both windows.
+        assert!(matches!(
+            handle_request(&mut state, Request::GetWindows { workspace: None }),
+            Reply::Windows { windows } if windows.len() == 2
+        ));
+        assert!(matches!(
+            handle_request(&mut state, Request::GetWindows { workspace: Some("1".into()) }),
+            Reply::Windows { windows } if windows.len() == 2
+        ));
+        // Any other name: nothing lives there.
+        assert!(matches!(
+            handle_request(&mut state, Request::GetWindows { workspace: Some("9".into()) }),
             Reply::Windows { windows } if windows.is_empty()
         ));
     }

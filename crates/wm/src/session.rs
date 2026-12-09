@@ -168,6 +168,14 @@ impl Session {
             .collect()
     }
 
+    /// The tiled rect of a single managed window, if any.
+    pub fn rect(&self, id: u32) -> Option<Rect> {
+        self.layout()
+            .into_iter()
+            .find(|(window, _)| *window == id)
+            .map(|(_, rect)| rect)
+    }
+
     /// Verify all layout invariants (no cycles, no duplicate/lost windows,
     /// focus valid). Cheap; safe to call after every mutation in debug builds.
     pub fn check_invariants(&self) -> Result<(), CoreError> {
