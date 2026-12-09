@@ -1,2 +1,198 @@
-//! Placeholder — implemented in phase 1b.
-fn main() {}
+//! `i3neu` — the window manager binary.
+//!
+//! Default (no subcommand): run the WM. Subcommands act as client tools
+//! against a running WM: `status`, `reload`, `config check`.
+
+mod cli;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use cli::{Cli, Command, ConfigCommand};
+use i3neu_protocol::{Reply, Request};
+use i3neu_wm::client;
+use i3neu_wm::state::resolve_config_path;
+
+#[cfg(unix)]
+use i3neu_wm::state::{WmState, resolve_socket_path};
+
+/// Send a request to the running WM, mapping client errors to plain strings.
+fn send(request: Request) -> Result<Reply, String> {
+    client::send_request(&request).map_err(|err| err.to_string())
+}
+
+fn main() -> ExitCode {
+    // Log into stderr by default; RUST_LOG overrides.
+    init_logging();
+
+    let cli = Cli::parse();
+    match run(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("i3neu_wm=info,i3neu=info")),
+        )
+        .init();
+}
+
+fn run(command: Option<Command>) -> Result<(), String> {
+    match command {
+        None => run_wm(cli::RunArgs::default()),
+        Some(Command::Run(args)) => run_wm(args),
+        Some(Command::Status) => status(),
+        Some(Command::Reload) => reload(),
+        Some(Command::Config(args)) => match args.command {
+            ConfigCommand::Check => config_check(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run: the window manager itself
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn run_wm(args: cli::RunArgs) -> Result<(), String> {
+    let config_path = resolve_config_path(args.config.as_deref())
+        .ok_or("no config path could be determined (pass --config)")?;
+    let socket_path = resolve_socket_path(args.socket.as_deref())
+        .ok_or("no IPC socket path could be determined: set I3NEU_IPC_SOCKET or pass --socket")?;
+
+    // Always starts: user config → backup → built-in default.
+    let backup = i3neu_config::backup_path(&config_path);
+    let (config, report) = i3neu_config::load_with_fallback(&config_path, Some(&backup));
+    tracing::info!(
+        path = %config_path.display(),
+        source = ?report.source,
+        "config loaded"
+    );
+    if let Some(err) = &report.primary_error {
+        tracing::warn!(err, "primary config failed to load; using fallback");
+    }
+
+    let state = WmState::new(config, config_path);
+    i3neu_wm::server::serve(state, &socket_path).map_err(|err| format!("IPC server: {err}"))
+}
+
+#[cfg(not(unix))]
+fn run_wm(_args: cli::RunArgs) -> Result<(), String> {
+    Err("the i3neu window manager requires a Unix system with X11".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// status
+// ---------------------------------------------------------------------------
+
+fn status() -> Result<(), String> {
+    let version = send(Request::GetVersion)?;
+    match version {
+        Reply::Version { version } => println!("protocol version: {version}"),
+        Reply::Error { code, message } => {
+            return Err(format!("{code}: {message}"));
+        }
+        other => return Err(format!("unexpected reply: {other:?}")),
+    }
+
+    let workspaces = send(Request::GetWorkspaces)?;
+    match workspaces {
+        Reply::Workspaces { workspaces } => {
+            if workspaces.is_empty() {
+                println!("no workspaces (X11 backend not active?)");
+            }
+            for ws in &workspaces {
+                println!(
+                    "workspace {}{} ({} windows){}",
+                    ws.name,
+                    if ws.focused { " *" } else { "" },
+                    ws.window_count,
+                    if ws.urgent { " [urgent]" } else { "" },
+                );
+            }
+        }
+        Reply::Error { code, message } => {
+            return Err(format!("{code}: {message}"));
+        }
+        other => return Err(format!("unexpected reply: {other:?}")),
+    }
+
+    let windows = send(Request::GetWindows { workspace: None })?;
+    match windows {
+        Reply::Windows { windows } => {
+            if !windows.is_empty() {
+                for win in &windows {
+                    println!(
+                        "  window {} '{}' on workspace {}{}{}",
+                        win.window_id,
+                        win.name,
+                        win.workspace,
+                        if win.focused { " (focused)" } else { "" },
+                        if win.floating { " (floating)" } else { "" },
+                    );
+                }
+            }
+        }
+        Reply::Error { code, message } => {
+            return Err(format!("{code}: {message}"));
+        }
+        other => return Err(format!("unexpected reply: {other:?}")),
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// reload
+// ---------------------------------------------------------------------------
+
+fn reload() -> Result<(), String> {
+    match send(Request::ReloadConfig)? {
+        Reply::Ok => {
+            println!("config reloaded");
+            Ok(())
+        }
+        Reply::Error { code, message } => Err(format!("{code}: {message}")),
+        other => Err(format!("unexpected reply: {other:?}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// config check
+// ---------------------------------------------------------------------------
+
+fn config_check() -> Result<(), String> {
+    let path = resolve_config_path(None).ok_or("no config path could be determined")?;
+    match i3neu_config::parse::load(&path) {
+        Ok(config) => match i3neu_config::validate::validate(&config) {
+            Ok(()) => {
+                println!(
+                    "OK: {} is valid ({} keybindings)",
+                    path.display(),
+                    config.keybindings.len()
+                );
+                Ok(())
+            }
+            Err(err) => Err(format!("{}: validation failed: {err}", path.display())),
+        },
+        Err(err) => {
+            // The file exists but is broken: report and suggest the fallback.
+            let backup = i3neu_config::backup_path(&path);
+            let hint = if backup.exists() {
+                format!(" A last-known-good backup exists at {}.", backup.display())
+            } else {
+                " No backup exists; the built-in default would be used.".to_string()
+            };
+            Err(format!("{}: parse failed: {err}.{hint}", path.display()))
+        }
+    }
+}

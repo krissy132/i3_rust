@@ -92,7 +92,7 @@ fn nested_splits_tile_the_screen_exactly() {
 
     // Total area must equal the screen area exactly: no gaps, no overlaps.
     let total_area: u64 = rects.iter().map(|r| r.area()).sum();
-    assert_eq!(total_area, SCREEN.area() as u64);
+    assert_eq!(total_area, SCREEN.area());
 
     // Every window is inside the screen.
     for r in &rects {
@@ -214,10 +214,7 @@ fn close_subtree_adopts_whole_subtree() {
         .into_iter()
         .map(|win| t.rect_of(win).unwrap())
         .collect();
-    assert_eq!(
-        rects.iter().map(|r| r.area()).sum::<u64>(),
-        SCREEN.area() as u64
-    );
+    assert_eq!(rects.iter().map(|r| r.area()).sum::<u64>(), SCREEN.area());
     assert_eq!(t.windows().len(), 3);
     check_tree(&t).unwrap();
 }
@@ -411,7 +408,7 @@ proptest! {
             // Layout must tile the screen exactly (no gaps, no overlaps).
             if !t.is_empty() {
                 let total: u64 = t.rects().iter().map(|(_, r)| r.area()).sum();
-                prop_assert_eq!(total, SCREEN.area() as u64, "layout must tile the screen");
+                prop_assert_eq!(total, SCREEN.area(), "layout must tile the screen");
             }
         }
     }

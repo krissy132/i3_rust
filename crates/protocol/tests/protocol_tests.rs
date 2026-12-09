@@ -151,5 +151,7 @@ fn wrong_type_is_rejected() {
 
 #[test]
 fn protocol_version_is_sane() {
-    assert!(PROTOCOL_VERSION >= 1);
+    const {
+        assert!(PROTOCOL_VERSION >= 1);
+    }
 }
