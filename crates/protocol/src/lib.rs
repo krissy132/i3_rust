@@ -12,6 +12,16 @@
 //! - Replies are one-per-request; the server never pushes spontaneously
 //!   (the GUI refreshes on demand and on its own timer).
 
+pub mod framing;
+
+#[cfg(unix)]
+pub mod socket;
+
+pub use framing::{read_line, write_line};
+
+#[cfg(unix)]
+pub use socket::{Conn, Server, connect, default_socket_path};
+
 use serde::{Deserialize, Serialize};
 
 /// Major protocol version. Bump when a message shape changes in a way that

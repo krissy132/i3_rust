@@ -38,9 +38,12 @@ i3_neu/
   `Rc`/`RefCell`/lifetimes in the tree — index-based references only.
 - **`config` is pure data + parsing + validation.** No I/O beyond reading/writing
   the config file through a caller-provided path. No display dependencies.
-- **`protocol` defines message types only** (JSON over a Unix socket is the
-  transport, implemented in `wm`/`gui`). Types must be `Serialize`/`Deserialize`
-  and fully unit-testable on any platform.
+- **`protocol` defines message types** (JSON over a Unix socket is the
+  transport). It also contains the small platform-independent line framing
+  (`framing`) and a `cfg(unix)`-gated socket layer (`socket`: `Server`,
+  `connect`, `Conn`, `default_socket_path`) so both `wm` and `gui`/CLI can
+  reuse it. Types are `Serialize`/`Deserialize` and fully unit-testable on
+  any platform; the socket layer compiles on Windows but is inert there.
 - **`wm`** is the only crate that talks to the display server and owns the event
   loop. **`gui`** only talks to a running WM through IPC and edits the config file.
 - Dependencies flow one way: `gui`/`wm` → `config`/`protocol` → (nothing).
