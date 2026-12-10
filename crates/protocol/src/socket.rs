@@ -59,11 +59,25 @@ pub struct Server {
 impl Server {
     /// Bind a server socket at `path`.
     ///
-    /// A stale socket file left behind by a previous (crashed) run is removed
-    /// first, so starting the WM again always works.
+    /// A leftover socket file from a previous (crashed) run would make
+    /// `UnixListener::bind` fail with `EADDRINUSE`. Stale and live sockets are
+    /// told apart by trying to connect first: if a peer answers, the socket
+    /// belongs to a running instance and is **not** stolen (an `AddrInUse`
+    /// error is returned); if nothing answers — a crashed run's leftover, or a
+    /// plain file someone dropped there — the file is removed and the path is
+    /// claimed, so restarting the WM always works.
     pub fn bind(path: &Path) -> io::Result<Self> {
-        // Clean up stale sockets from previous runs.
-        let _ = std::fs::remove_file(path);
+        if path.exists() {
+            if UnixStream::connect(path).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("another process is already listening on {}", path.display()),
+                ));
+            }
+            // Nothing answers: stale socket or foreign file — remove it so the
+            // bind below can claim the path.
+            let _ = std::fs::remove_file(path);
+        }
         // Ensure the parent directory exists (e.g. $XDG_RUNTIME_DIR/i3neu).
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -105,9 +119,11 @@ mod tests {
 
     #[test]
     fn server_and_client_exchange_lines() {
-        let dir = std::env::temp_dir().join("i3neu-protocol-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.sock");
+        // A fresh temp dir per run: the socket path is unique, so repeated
+        // runs never trip over each other's leftovers, and the dir is removed
+        // when the test ends.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sock");
 
         let server = Server::bind(&path).unwrap();
         let handle = std::thread::spawn(move || {
@@ -121,16 +137,54 @@ mod tests {
         assert_eq!(client.read_line().unwrap().unwrap(), "echo:ping");
 
         handle.join().unwrap();
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn bind_cleans_stale_socket() {
-        let dir = std::env::temp_dir().join("i3neu-protocol-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("stale.sock");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale.sock");
         std::fs::write(&path, "not a socket").unwrap();
         // Must succeed despite the stale file.
         let _server = Server::bind(&path).unwrap();
+    }
+
+    #[test]
+    fn bind_cleans_leftover_socket_from_a_dead_server() {
+        // The rerun regression that used to break `bind_cleans_stale_socket`:
+        // a server bound this path, died (or was killed) without unlinking,
+        // and its socket file is still there. (UnixListener does not unlink on
+        // drop.) Binding again must succeed — writing to the leftover file
+        // first would fail with ENXIO, which is exactly what the old shared
+        // fixed-path test hit on its second run.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leftover.sock");
+        {
+            let _server = Server::bind(&path).unwrap();
+            // Dropped without cleanup: the socket file stays behind.
+        }
+        assert!(
+            path.exists(),
+            "a dropped server should leave its socket file behind (test premise)"
+        );
+        // Nothing is listening anymore, so the leftover must be cleaned up.
+        let _server = Server::bind(&path).unwrap();
+    }
+
+    #[test]
+    fn bind_refuses_a_live_socket() {
+        // The counterpart: while a server is listening at the path, a second
+        // bind must not steal the socket from it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sock");
+        let _server = Server::bind(&path).unwrap();
+        let err = match Server::bind(&path) {
+            Ok(_) => panic!("a second bind must fail while the first server lives"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::AddrInUse,
+            "unexpected error: {err}"
+        );
     }
 }

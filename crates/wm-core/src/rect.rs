@@ -13,7 +13,10 @@ pub struct Rect {
 
 impl Rect {
     /// Create a new rectangle.
-    pub fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+    ///
+    /// `const` so full-screen rects can be declared as constants in tests
+    /// (e.g. `const FULL: Rect = Rect::new(0, 0, 1280, 720)`).
+    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
         Self {
             x,
             y,

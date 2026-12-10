@@ -97,10 +97,10 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(path.to_path_buf());
     }
-    if let Ok(from_env) = std::env::var(i3neu_protocol::SOCKET_ENV_VAR) {
-        if !from_env.is_empty() {
-            return Some(PathBuf::from(from_env));
-        }
+    if let Ok(from_env) = std::env::var(i3neu_protocol::SOCKET_ENV_VAR)
+        && !from_env.is_empty()
+    {
+        return Some(PathBuf::from(from_env));
     }
     i3neu_protocol::default_socket_path()
 }

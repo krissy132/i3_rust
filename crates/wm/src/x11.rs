@@ -47,7 +47,12 @@ const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
 /// Test hook: setting `I3NEU_TEST_PANIC_AFTER_EVENTS=<n>` makes the event loop
 /// panic — inside its own panic supervisor — right after processing event *n*.
 /// Integration tests use this to prove the loop keeps processing subsequent
-/// events after a handler panic. Never set in production.
+/// events after a handler panic.
+///
+/// This is compiled **only** with the `test-hooks` cargo feature (enabled via
+/// the package's dev-dependency on itself, i.e. for test builds only) — it is
+/// absent from every production and release build.
+#[cfg(feature = "test-hooks")]
 const PANIC_HOOK_ENV_VAR: &str = "I3NEU_TEST_PANIC_AFTER_EVENTS";
 
 /// Is the process with this PID still running?
@@ -251,15 +256,28 @@ impl X11Backend {
     }
 
     /// Subscribe to events on the root window.
+    ///
+    /// `SUBSTRUCTURE_REDIRECT` is mandatory: without it the server never sends
+    /// `MapRequest` or `ConfigureRequest` to us, and we cannot manage anything.
+    /// It also acts as the "a window manager is running on this screen"
+    /// declaration the server enforces — a second WM start therefore fails at
+    /// the server level, on top of our own [`Self::claim_instance`] check.
+    ///
+    /// The request is sent with `.check()` rather than dropped: `VoidCookie`
+    /// discards protocol errors (e.g. `BadAccess` when another WM already
+    /// redirects this screen), and `.check()` turns them into a visible
+    /// [`ReplyError`] instead of a silently unsubscribed WM.
     pub fn subscribe(&self) -> Result<(), ReplyError> {
         let mask = EventMask::STRUCTURE_NOTIFY
             | EventMask::SUBSTRUCTURE_NOTIFY
-            | EventMask::PROPERTY_CHANGE;
-        self.conn.change_window_attributes(
-            self.root,
-            &ChangeWindowAttributesAux::default().event_mask(mask),
-        )?;
-        Ok(())
+            | EventMask::PROPERTY_CHANGE
+            | EventMask::SUBSTRUCTURE_REDIRECT;
+        self.conn
+            .change_window_attributes(
+                self.root,
+                &ChangeWindowAttributesAux::default().event_mask(mask),
+            )?
+            .check()
     }
 
     /// Run the event loop until the connection dies or the process is killed.
@@ -280,6 +298,14 @@ impl X11Backend {
     /// Process one event, isolating panics so a single bad event cannot kill
     /// the loop. The test-hook panic (if due) fires inside the same guard, so
     /// the loop demonstrably survives it.
+    ///
+    /// Ends with an explicit `flush()`: x11rb buffers requests in its write
+    /// buffer, and `wait_for_event()` does **not** flush it before blocking
+    /// (only reply-awaiting calls do). Without this flush, every layout
+    /// request the handler just issued (`configure_window`, `map_window`,
+    /// `set_input_focus`) would sit in the buffer until some later call
+    /// happens to wait for a reply - windows would stay unmapped or stuck at
+    /// their 1x1 creation size.
     fn handle_event_safely(&mut self, event: &Event) {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             self.handle_event(event);
@@ -288,10 +314,18 @@ impl X11Backend {
         if result.is_err() {
             tracing::error!("event handler panicked; continuing with the next event");
         }
+        // A flush failure is a transport-level problem; the next
+        // `wait_for_event()` will report it and end the loop. Until then we
+        // keep serving events, so just log.
+        if let Err(err) = self.conn.flush() {
+            tracing::error!(%err, "failed to flush X11 requests to the server");
+        }
     }
 
     /// Test hook: panic after the *n*-th successfully processed event, when
-    /// `I3NEU_TEST_PANIC_AFTER_EVENTS=n` is set. See [`PANIC_HOOK_ENV_VAR`].
+    /// `I3NEU_TEST_PANIC_AFTER_EVENTS=n` is set (test builds only — see
+    /// [`PANIC_HOOK_ENV_VAR`]).
+    #[cfg(feature = "test-hooks")]
     fn panic_hook_after_event(&self) {
         static EVENTS_PROCESSED: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -306,6 +340,10 @@ impl X11Backend {
             panic!("{PANIC_HOOK_ENV_VAR}: injected panic after event {after}");
         }
     }
+
+    /// Production builds: no hook, no environment lookup, no overhead.
+    #[cfg(not(feature = "test-hooks"))]
+    fn panic_hook_after_event(&self) {}
 
     fn handle_event(&mut self, event: &Event) {
         match event {

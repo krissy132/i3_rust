@@ -1679,6 +1679,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1688,7 +1689,9 @@ dependencies = [
  "clap",
  "i3neu-config",
  "i3neu-protocol",
+ "i3neu-wm",
  "i3neu-wm-core",
+ "proptest",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

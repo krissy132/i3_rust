@@ -1,5 +1,62 @@
 # Knowledge cache (lazy-coder)
 
+## Xvfb harness quirks found while fixing (WSL/Debian)
+- WSLg occupies display :0, so Xvfb's `-displayfd 2` stderr starts with
+  `_XSERVTransSocketUNIXCreateListener: ...` warnings *before* the display
+  number line. The harness must scan stderr lines for the first parseable
+  number, not read line 1 (on plain Linux/CI the number comes first; both
+  work now).
+- Xvfb socket check: `/tmp/.X11-unix/X<display>` appears once the server is up.
+- WSL drvfs (`/mnt/c`, 9p) currently has a broken chdir(): stat/ls/open work,
+  `cd` (and WSL's own --cd) fail with ENOENT, session-dependent and decaying
+  over time; `wsl --shutdown` only helps briefly. Files created by root under
+  the `uid=1000` mount still appear as kris. Workaround used: robocopy the
+  workspace to `\\wsl.localhost\Debian\home\kris\i3run` (ext4) and run the
+  heavy verification natively there.
+- Test screen size is 1280x720 (matches the fixes.md acceptance table; was
+  1280x1024 before).
+
+## Verified mechanism: cargo feature for integration tests only
+- `[features] test-hooks = []` plus a **self dev-dependency**
+  (`i3neu-wm = { path = ".", features = ["test-hooks"] }`) DOES propagate the
+  feature to the bin target that integration tests spawn: the debug test build
+  of `target/debug/i3neu-wm` contains the hook string; the release build does
+  not (grep count 0). cargo maintainers' advice (cfg(test) doesn't reach
+  integration tests; required-features only disables targets) confirmed by
+  experiment, not by docs.
+
+## Environment
+
+Repo state: i3_neu git HEAD = `992581a` (repaired commit). Uncommitted user work kept:
+`crates/wm/Cargo.toml` (dev-deps x11rb+proptest), `crates/wm/src/x11.rs` (SUBSTRUCTURE_REDIRECT
+added to subscribe mask), untracked `crates/wm/tests/*` (~1200 lines Xvfb harness).
+`x11-flush-fix.patch` does NOT exist anywhere (not on disk, not in i3_neu.zip) — the two
+changes it describes are implemented manually from the description in fixes.md §2.
+
+Root cause of the X11 flush bug (verified in x11rb-0.14.0 registry source):
+`RustConnection::wait_for_raw_event_with_sequence` does NOT flush the write buffer before
+blocking on read (only `wait_for_reply` calls `flush_impl`). So all VoidCookie requests
+issued by event handlers (map_window/configure_window/set_input_focus) stay buffered.
+=> an earlier `.check()`-only attempt flushed the MapRequest (check waits for the error
+reply -> flush) producing mapped-but-1x1 windows; the following configure_window stayed
+buffered. Fix = BOTH `.check()` in subscribe() AND explicit `flush()` after every event.
+
+x11rb 0.14 API facts (verified in registry, not guessed):
+- `CreateWindowAux::override_redirect<I: Into<Option<u32>>>` (Bool32 = u32!) — passing a
+  `bool` fails to compile; use `u32::from(flag)`.
+- `WindowClass::INPUT_OUTPUT` is SCREAMING_CASE (struct with consts, not an enum variant).
+- Window ids must come from `conn.generate_id()`; `0` is not a valid XID.
+- `VoidCookie::check() -> Result<(), ReplyError>`; `Connection::flush() -> Result<(), _>`.
+- `ConnectionExt` must be imported for create_window/change_property/map_window/... .
+- cargo env var for the bin is `CARGO_BIN_EXE_i3neu-wm` (dash kept, not underscore).
+- Cargo docs/maintainers (users.rust-lang.org 40593): `cfg(test)` does NOT apply to
+  integration tests; `required-features` only *disables* a target. Plan for §6 test-hook:
+  cargo feature `test-hooks` (default off) + self dev-dependency enabling it for tests;
+  verify empirically that release keeps it compiled out.
+
+Platform: WSL Debian 2 has Xvfb + cargo + rustc (no xterm) — X11 integration tests can be
+really executed there. Windows box: X11 tests skip via SKIP_MSG.
+
 ## Environment
 - Windows dev box, Rust 1.100.1, no X server / Xvfb here.
 - No `gh` CLI; GitHub creds available via git credential manager (user `krissy132`).
