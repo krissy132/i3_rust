@@ -13,7 +13,10 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
-use crate::rect::{Direction, Orientation, Rect, split_rect};
+use crate::rect::{
+    Direction, MAX_PERCENT, MIN_PERCENT, Orientation, Rect, min_percent_for_first,
+    min_split_extent, split_first_extent, split_rect,
+};
 
 /// Opaque handle for a managed window (an X11 window id in practice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +55,8 @@ pub enum CoreError {
     CannotResize,
     #[error("internal tree inconsistency")]
     InvalidTree,
+    #[error("screen area exhausted: no room left for another window")]
+    ScreenFull,
 }
 
 /// The window tree for one workspace/screen.
@@ -181,9 +186,14 @@ impl Tree {
     /// Insert a new window into the tree.
     ///
     /// - Empty tree: the window becomes the root.
-    /// - Otherwise: the focused window's container is split with the given
-    ///   orientation; the focused window keeps the first slot and the new
-    ///   window takes the second. Focus moves to the new window.
+    /// - Otherwise: the new window is placed by splitting the *focused* window
+    ///   with the given orientation, so it ends up next to the focused window
+    ///   and focus moves to it. If the focused window's area is too small to
+    ///   split without producing a zero-pixel window, the insert walks up the
+    ///   tree and splits the first ancestor that has enough room instead.
+    ///
+    /// The layout always tiles the screen exactly and no window ever receives a
+    /// zero-sized rect.
     pub fn insert_window(
         &mut self,
         window: WindowId,
@@ -202,30 +212,244 @@ impl Tree {
         let focused = self.focused.ok_or(CoreError::NoFocus)?;
         let focus_node = self.find_node(focused).ok_or(CoreError::NoFocus)?;
 
-        if root == focus_node {
-            // Focus is the root leaf: the split becomes the new root.
-            self.root = Some(self.alloc(Node::Split {
-                orientation,
-                percent: 0.5,
-                first: focus_node,
-                second: leaf,
-            }));
-            self.focused = Some(window);
-            return Ok(());
-        }
+        // Find a node with room to host the new window: the focused leaf if it
+        // is large enough, otherwise the first ancestor that can.
+        let host = self
+            .find_host(focus_node, orientation)
+            .ok_or(CoreError::NoFocus)?;
 
-        // Replace the focused leaf's slot in its parent split with a new split
-        // container holding the focused leaf + the new window.
-        let parent = self.parent_of(focus_node).ok_or(CoreError::NoFocus)?;
-        let new_split = self.alloc(Node::Split {
-            orientation,
-            percent: 0.5,
-            first: focus_node,
-            second: leaf,
-        });
-        self.replace_slot(parent, focus_node, new_split)?;
+        if host == focus_node {
+            // Split the focused leaf in place.
+            if root == focus_node {
+                // Focus is the root leaf: the split becomes the new root.
+                self.root = Some(self.alloc(Node::Split {
+                    orientation,
+                    percent: 0.5,
+                    first: focus_node,
+                    second: leaf,
+                }));
+            } else {
+                let parent = self.parent_of(focus_node).ok_or(CoreError::NoFocus)?;
+                let new_split = self.alloc(Node::Split {
+                    orientation,
+                    percent: 0.5,
+                    first: focus_node,
+                    second: leaf,
+                });
+                self.replace_slot(parent, focus_node, new_split)?;
+            }
+        } else {
+            // The focused leaf is too small: restructure the host ancestor so
+            // its existing content is wrapped and the new window takes the
+            // other slot.
+            self.restructure_host(host, orientation, leaf)?;
+        }
         self.focused = Some(window);
         Ok(())
+    }
+
+    /// Find the node that should host a new window splitting along `orientation`.
+    ///
+    /// Returns the focused leaf when it is large enough to be split in place;
+    /// otherwise the first ancestor (walking up) that can host the new window
+    /// without starving its existing content. Falls back to the root as a last
+    /// resort; if even the root has no room, the insert fails with
+    /// [`CoreError::ScreenFull`] instead of producing a zero-pixel window.
+    fn find_host(&self, focus_node: NodeId, orientation: Orientation) -> Option<NodeId> {
+        if let Some(rect) = self.rect_of_node(focus_node)
+            && rect.extent(orientation) >= 2
+        {
+            return Some(focus_node);
+        }
+        let mut node = focus_node;
+        while let Some(parent) = self.parent_of(node) {
+            if self.can_host(parent, orientation) {
+                return Some(parent);
+            }
+            node = parent;
+        }
+        self.root
+    }
+
+    /// True if the split node `node` can host a new window splitting along
+    /// `orientation`: the wrapped existing content takes one slot and the new
+    /// window the other, and the content's slot must fit it without producing
+    /// a zero-pixel window. The split percent may be widened to make this work,
+    /// so the question is whether the *largest* first slot any allowed percent
+    /// can give fits the wrapped content.
+    fn can_host(&self, node: NodeId, orientation: Orientation) -> bool {
+        let Some(rect) = self.rect_of_node(node) else {
+            return false;
+        };
+        // A node with less than two pixels along the split orientation can
+        // never give both children at least one pixel (split_rect's total==1
+        // hole), no matter the percent.
+        if rect.extent(orientation) < 2 {
+            return false;
+        }
+        match &self.nodes[node as usize] {
+            Some(Node::Split {
+                orientation: o_a,
+                percent,
+                first,
+                second,
+            }) => {
+                let max_first = split_first_extent(rect.extent(orientation), MAX_PERCENT);
+                let (_, needed) = self.best_wrap(*first, *second, *o_a, *percent, orientation);
+                needed <= max_first
+            }
+            _ => false,
+        }
+    }
+
+    /// The split percent to give the wrapped content of a host, together with
+    /// the minimum extent it needs along `orientation`.
+    ///
+    /// The host's current percent is preferred when it already keeps the needed
+    /// extent small, so existing windows stay where they are. When it does not
+    /// fit, the percent is chosen to minimize the needed extent: the side with
+    /// the larger minimum gets the larger share. That matters because a 50/50
+    /// wrap needs about `2 * max(m1, m2)` pixels — doubling the requirement at
+    /// every level — while an adapted wrap needs only about `m1 + m2`.
+    fn best_wrap(
+        &self,
+        first: NodeId,
+        second: NodeId,
+        o_a: Orientation,
+        percent: f64,
+        orientation: Orientation,
+    ) -> (f64, u32) {
+        let m1 = self.min_extent(first, orientation);
+        let m2 = self.min_extent(second, orientation);
+        if o_a != orientation {
+            // The wrap splits across `orientation`: both children span the
+            // full extent along it, so the percent is irrelevant.
+            return (percent, m1.max(m2));
+        }
+        // Candidates: the stored percent (layout-preserving) plus the
+        // analytically optimal share for the two minima, with rounding
+        // neighbors in case float rounding favors a nearby percent.
+        let p_opt = (m1 as f64) / ((m1 as u64 + m2 as u64) as f64);
+        let step = 1.0 / ((m1 + m2) as f64);
+        let mut best = (percent, min_split_extent(m1, m2, percent));
+        for p in [p_opt - step, p_opt, p_opt + step] {
+            let p = p.clamp(MIN_PERCENT, MAX_PERCENT);
+            let needed = min_split_extent(m1, m2, p);
+            if needed < best.1 {
+                best = (p, needed);
+            }
+        }
+        best
+    }
+
+    /// Minimum extent along `orientation` needed to tile this node's subtree
+    /// without producing a zero-pixel window.
+    fn min_extent(&self, node: NodeId, orientation: Orientation) -> u32 {
+        match &self.nodes[node as usize] {
+            Some(Node::Leaf { .. }) => 1,
+            Some(Node::Split {
+                orientation: o,
+                percent,
+                first,
+                second,
+            }) => {
+                let m1 = self.min_extent(*first, orientation);
+                let m2 = self.min_extent(*second, orientation);
+                if *o == orientation {
+                    min_split_extent(m1, m2, *percent)
+                } else {
+                    m1.max(m2)
+                }
+            }
+            None => 1,
+        }
+    }
+
+    /// Restructure a split node `host` so it can host a new window: its current
+    /// children are wrapped into a new split (preserving their layout) that
+    /// takes the first slot, and `leaf` becomes the second slot.
+    ///
+    /// A 50/50 split is preferred. When the wrapped content needs more room
+    /// than half the host's area, the percent is widened just enough to fit it
+    /// (the second child always keeps at least one pixel, see [`split_rect`]).
+    /// The wrap itself may also get an adapted percent when the host's current
+    /// one would starve the wrapped content (see [`Tree::best_wrap`]).
+    fn restructure_host(
+        &mut self,
+        host: NodeId,
+        orientation: Orientation,
+        leaf: NodeId,
+    ) -> Result<(), CoreError> {
+        let (o_a, percent, first, second) = match &self.nodes[host as usize] {
+            Some(Node::Split {
+                orientation,
+                percent,
+                first,
+                second,
+            }) => (*orientation, *percent, *first, *second),
+            _ => return Err(CoreError::InvalidTree),
+        };
+        let extent = self
+            .rect_of_node(host)
+            .map(|r| r.extent(orientation))
+            .ok_or(CoreError::InvalidTree)?;
+        if extent < 2 {
+            // Both children need at least one pixel; impossible below two.
+            return Err(CoreError::ScreenFull);
+        }
+        let (wrap_percent, needed) = self.best_wrap(first, second, o_a, percent, orientation);
+        if needed > split_first_extent(extent, MAX_PERCENT) {
+            // Even the most favorable wrap percent cannot fit the existing
+            // content; the screen area is exhausted.
+            return Err(CoreError::ScreenFull);
+        }
+        let wrap = self.alloc(Node::Split {
+            orientation: o_a,
+            percent: wrap_percent,
+            first,
+            second,
+        });
+        let new_percent = if split_first_extent(extent, 0.5) >= needed {
+            0.5
+        } else {
+            min_percent_for_first(extent, needed).ok_or(CoreError::ScreenFull)?
+        };
+        self.nodes[host as usize] = Some(Node::Split {
+            orientation,
+            percent: new_percent,
+            first: wrap,
+            second: leaf,
+        });
+        Ok(())
+    }
+
+    /// The rect of a specific node, derived from the root and the screen area.
+    fn rect_of_node(&self, node: NodeId) -> Option<Rect> {
+        let root = self.root?;
+        let mut found = None;
+        self.find_rect(root, self.screen, node, &mut found);
+        found
+    }
+
+    fn find_rect(&self, node: NodeId, rect: Rect, target: NodeId, found: &mut Option<Rect>) {
+        if found.is_some() {
+            return;
+        }
+        if node == target {
+            *found = Some(rect);
+            return;
+        }
+        if let Some(Node::Split {
+            orientation,
+            percent,
+            first,
+            second,
+        }) = &self.nodes[node as usize]
+        {
+            let (r1, r2) = split_rect(rect, *orientation, *percent);
+            self.find_rect(*first, r1, target, found);
+            self.find_rect(*second, r2, target, found);
+        }
     }
 
     /// Remove a window from the tree.

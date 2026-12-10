@@ -339,6 +339,35 @@ fn resize_without_split_errors() {
 }
 
 // ---------------------------------------------------------------------------
+// Degenerate geometry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn chained_inserts_never_produce_zero_sized_windows() {
+    // i3-style chain: every new window splits the focused one (focus follows
+    // the newest window), so the leaves shrink fast. On a 1280x1024 screen a
+    // naive "always split the focused leaf" strategy produces 0-pixel windows
+    // around the 23rd insert. Splits must happen where there is room instead.
+    let mut t = Tree::with_screen(Rect::new(0, 0, 1280, 1024));
+    for i in 0..30u32 {
+        let orientation = if i % 2 == 0 {
+            Orientation::Vertical
+        } else {
+            Orientation::Horizontal
+        };
+        t.insert_window(w(i + 1), orientation).unwrap();
+        for (_, r) in t.rects() {
+            assert!(
+                !r.is_degenerate(),
+                "zero-sized window rect after inserting window {}",
+                i + 1
+            );
+        }
+        check_tree(&t).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Property tests
 // ---------------------------------------------------------------------------
 
@@ -428,6 +457,12 @@ proptest! {
                 let total: u64 = t.rects().iter().map(|(_, r)| r.area()).sum();
                 prop_assert_eq!(total, SCREEN.area(), "layout must tile the screen");
             }
+
+            // No window may receive a zero-sized rect (invisible windows).
+            prop_assert!(
+                t.rects().iter().all(|(_, r)| !r.is_degenerate()),
+                "zero-sized window rect after op"
+            );
         }
     }
 

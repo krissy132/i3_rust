@@ -44,16 +44,32 @@ impl WmState {
         i3neu_config::backup_path(&self.config_path)
     }
 
-    /// Atomically re-read the config from disk using the full fallback chain
-    /// (primary → backup → built-in default) and swap it in.
+    /// Atomically re-read the config from disk and swap it in.
     ///
-    /// The old config is only replaced when the new one loaded successfully —
-    /// a broken config file can never break a running session.
+    /// A broken config file can never break a running session: the new config
+    /// is only swapped in when it parses and validates cleanly, otherwise the
+    /// error is returned and the running config stays untouched. A *missing*
+    /// primary file instead follows the startup recovery chain (backup →
+    /// built-in default), so deleting the config file does not brick reload.
     pub fn reload(&mut self) -> Result<i3neu_config::LoadReport, i3neu_config::ConfigError> {
-        let (config, report) =
-            i3neu_config::load_with_fallback(&self.config_path, Some(&self.backup_path()));
-        self.config = config;
-        Ok(report)
+        match i3neu_config::parse::load(&self.config_path) {
+            Ok(config) => {
+                self.config = config;
+                Ok(i3neu_config::LoadReport {
+                    source: i3neu_config::ConfigSource::Primary,
+                    primary_error: None,
+                    backup_error: None,
+                })
+            }
+            Err(i3neu_config::ConfigError::NotFound { .. }) => {
+                // No primary config on disk: recover like at startup.
+                let (config, report) =
+                    i3neu_config::load_with_fallback(&self.config_path, Some(&self.backup_path()));
+                self.config = config;
+                Ok(report)
+            }
+            Err(other) => Err(other),
+        }
     }
 }
 
@@ -125,6 +141,36 @@ mod tests {
         let report = state.reload().unwrap();
         assert_eq!(state.config.terminal.command, "v1");
         assert_eq!(report.source, i3neu_config::ConfigSource::Primary);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reload_of_broken_file_keeps_running_config() {
+        let dir = std::env::temp_dir().join(format!("i3neu-wm-state3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[terminal]\ncommand = \"v1\"\n").unwrap();
+
+        let mut state = WmState::new(i3neu_config::default_config(), path.clone());
+        state.reload().unwrap();
+        assert_eq!(state.config.terminal.command, "v1");
+
+        // Break the file on disk. Reload must fail — not silently fall back —
+        // and the running config must stay untouched (atomic reload rule).
+        std::fs::write(&path, "!!! not toml at all").unwrap();
+        assert!(state.reload().is_err());
+        assert_eq!(state.config.terminal.command, "v1");
+
+        // Even with a good backup on disk, a broken primary must not replace
+        // the running config on reload; the backup is a startup recovery path.
+        std::fs::write(
+            i3neu_config::backup_path(&path),
+            "[terminal]\ncommand = \"backup\"\n",
+        )
+        .unwrap();
+        assert!(state.reload().is_err());
+        assert_eq!(state.config.terminal.command, "v1");
 
         std::fs::remove_dir_all(&dir).ok();
     }

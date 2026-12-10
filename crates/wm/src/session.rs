@@ -346,6 +346,24 @@ mod tests {
     }
 
     #[test]
+    fn deep_chains_never_produce_zero_sized_windows() {
+        // Regression guard: focus follows the newest managed window, so a long
+        // chain of manage() calls keeps splitting ever-smaller leaves. No
+        // window may end up with a zero-sized (invisible) rect.
+        let mut s = Session::new(Rect::new(0, 0, 1280, 1024));
+        for id in 1..=30 {
+            s.manage(id, format!("win {id}")).unwrap();
+            for (_, r) in s.layout() {
+                assert!(
+                    !r.is_degenerate(),
+                    "zero-sized window rect after managing {id}"
+                );
+            }
+            s.check_invariants().unwrap();
+        }
+    }
+
+    #[test]
     fn set_screen_preserves_structure() {
         let mut s = session();
         s.manage(1, "a").unwrap();
