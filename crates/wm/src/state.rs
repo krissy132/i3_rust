@@ -1,14 +1,115 @@
 //! Shared state for the running window manager.
 //!
-//! Phase 2: the state holds the active config and its file location. Phase 3
-//! adds the X11 connection and per-workspace [`i3neu_wm_core::Tree`]s here.
+//! The config lives in two places on purpose: [`WmState`] holds what the IPC
+//! server reports, and [`ReloadSignal`] holds what the X11 event loop grabs.
+//! A successful reload publishes on the signal, so both sides converge on the
+//! same config no matter whether the reload came from a keybinding or from an
+//! IPC client (see [`reload_from_disk`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use i3neu_config::Config;
 
 use crate::session::Session;
+
+/// The channel between the IPC thread and the X11 event loop for config
+/// reloads.
+///
+/// The IPC server thread owns [`WmState`]; the X11 event loop owns the key
+/// grabs. A reload therefore has to do two things — swap the config the IPC
+/// server reports, and re-grab the keybindings — and this is how the two sides
+/// learn about each other:
+///
+/// - every successful reload calls [`ReloadSignal::publish`], which stores the
+///   new config and bumps a generation counter,
+/// - the event loop compares the generation it last applied with the published
+///   one and rebuilds the grabs when it differs.
+///
+/// A counter instead of a mutex-protected "flag" keeps the hot event path
+/// lock-free, and a reload that arrives in the middle of an event burst simply
+/// applies at the next opportunity — no busy-wait, no polling of the config
+/// file.
+#[derive(Debug)]
+pub struct ReloadSignal {
+    /// Number of successful reloads published so far.
+    generation: AtomicU64,
+    /// The config that is currently in force.
+    config: Mutex<Config>,
+}
+
+impl ReloadSignal {
+    /// A signal that starts out publishing `config` as the active one.
+    pub fn new(config: Config) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            config: Mutex::new(config),
+        }
+    }
+
+    /// The generation of the config that is currently in force.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Publish `config` as the new active config; returns the new generation.
+    ///
+    /// Callers must have parsed *and validated* the config first: a published
+    /// config is what the event loop grabs keys for.
+    pub fn publish(&self, config: Config) -> u64 {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.config.lock() {
+            Ok(mut guard) => *guard = config,
+            // A poisoned lock means some other thread panicked while holding
+            // it; the config data is a plain `Config`, so it stays usable.
+            Err(poisoned) => *poisoned.into_inner() = config,
+        }
+        generation
+    }
+
+    /// A copy of the config that is currently in force.
+    pub fn config(&self) -> Config {
+        match self.config.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+/// Read the config from disk and publish it to everyone.
+///
+/// This is the *only* place that re-reads the config file at runtime, and both
+/// reload paths funnel through it: the IPC server's `reload` request and the
+/// `Reload` keybinding handled by the X11 event loop. They therefore behave
+/// identically — including the rule that a broken config is rejected while the
+/// running one stays untouched.
+///
+/// The startup recovery chain (backup → built-in default) applies here too, so
+/// deleting the config file does not brick reload.
+pub fn reload_from_disk(
+    config_path: &Path,
+    backup_path: &Path,
+    signal: &ReloadSignal,
+) -> Result<i3neu_config::LoadReport, i3neu_config::ConfigError> {
+    match i3neu_config::parse::load(config_path) {
+        Ok(config) => {
+            signal.publish(config);
+            Ok(i3neu_config::LoadReport {
+                source: i3neu_config::ConfigSource::Primary,
+                primary_error: None,
+                backup_error: None,
+            })
+        }
+        Err(i3neu_config::ConfigError::NotFound { .. }) => {
+            // No primary config on disk: recover like at startup.
+            let (config, report) = i3neu_config::load_with_fallback(config_path, Some(backup_path));
+            signal.publish(config);
+            Ok(report)
+        }
+        Err(other) => Err(other),
+    }
+}
 
 /// Everything the IPC server needs to answer requests.
 #[derive(Debug)]
@@ -21,6 +122,9 @@ pub struct WmState {
     /// IPC server reads it to report real windows and workspaces. `None`
     /// before connection — and on platforms without X11.
     pub session: Option<Arc<Mutex<Session>>>,
+    /// Publishes reloads to the X11 event loop. Present only once the backend
+    /// is attached (`None` in the pure IPC tests).
+    reload_signal: Option<Arc<ReloadSignal>>,
 }
 
 impl WmState {
@@ -30,6 +134,7 @@ impl WmState {
             config,
             config_path,
             session: None,
+            reload_signal: None,
         }
     }
 
@@ -37,6 +142,24 @@ impl WmState {
     pub fn with_session(mut self, session: Arc<Mutex<Session>>) -> Self {
         self.session = Some(session);
         self
+    }
+
+    /// Attach the reload signal so an IPC reload also reaches the X11 grabs.
+    pub fn with_reload_signal(mut self, signal: Arc<ReloadSignal>) -> Self {
+        self.reload_signal = Some(signal);
+        self
+    }
+
+    /// The config that is currently in force.
+    ///
+    /// Prefer this over [`Self::config`] when reporting to clients: a
+    /// keybinding-triggered reload publishes its config on the signal before
+    /// the IPC thread notices, so the signal always holds the newest one.
+    pub fn active_config(&self) -> Config {
+        match self.reload_signal.as_ref() {
+            Some(signal) => signal.config(),
+            None => self.config.clone(),
+        }
     }
 
     /// The backup path for the current config file.
@@ -52,24 +175,17 @@ impl WmState {
     /// primary file instead follows the startup recovery chain (backup →
     /// built-in default), so deleting the config file does not brick reload.
     pub fn reload(&mut self) -> Result<i3neu_config::LoadReport, i3neu_config::ConfigError> {
-        match i3neu_config::parse::load(&self.config_path) {
-            Ok(config) => {
-                self.config = config;
-                Ok(i3neu_config::LoadReport {
-                    source: i3neu_config::ConfigSource::Primary,
-                    primary_error: None,
-                    backup_error: None,
-                })
-            }
-            Err(i3neu_config::ConfigError::NotFound { .. }) => {
-                // No primary config on disk: recover like at startup.
-                let (config, report) =
-                    i3neu_config::load_with_fallback(&self.config_path, Some(&self.backup_path()));
-                self.config = config;
-                Ok(report)
-            }
-            Err(other) => Err(other),
+        // The signal is created on demand so that `reload` also works for a
+        // state that was built without one (the pure IPC unit tests).
+        let signal = self
+            .reload_signal
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReloadSignal::new(self.config.clone())));
+        let result = reload_from_disk(&self.config_path, &self.backup_path(), &signal);
+        if result.is_ok() {
+            self.config = signal.config();
         }
+        result
     }
 }
 
@@ -187,6 +303,79 @@ mod tests {
         let report = state.reload().unwrap();
         assert_eq!(report.source, i3neu_config::ConfigSource::Builtin);
         assert!(!state.config.keybindings.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reload_publishes_the_new_config_and_bumps_the_generation() {
+        let dir = std::env::temp_dir().join(format!("i3neu-wm-state-gen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[terminal]\ncommand = \"v1\"\n").unwrap();
+
+        let signal = Arc::new(ReloadSignal::new(i3neu_config::default_config()));
+        let mut state = WmState::new(i3neu_config::default_config(), path.clone())
+            .with_reload_signal(Arc::clone(&signal));
+        assert_eq!(signal.generation(), 0);
+
+        state.reload().unwrap();
+        assert_eq!(signal.generation(), 1, "a successful reload is published");
+        assert_eq!(signal.config().terminal.command, "v1");
+        assert_eq!(state.active_config().terminal.command, "v1");
+
+        // A second reload publishes again, so the event loop notices the change.
+        std::fs::write(&path, "[terminal]\ncommand = \"v2\"\n").unwrap();
+        state.reload().unwrap();
+        assert_eq!(signal.generation(), 2);
+        assert_eq!(signal.config().terminal.command, "v2");
+        assert_eq!(state.active_config().terminal.command, "v2");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_broken_config_is_never_published() {
+        let dir =
+            std::env::temp_dir().join(format!("i3neu-wm-state-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[terminal]\ncommand = \"good\"\n").unwrap();
+
+        let signal = Arc::new(ReloadSignal::new(i3neu_config::default_config()));
+        let mut state = WmState::new(i3neu_config::default_config(), path.clone())
+            .with_reload_signal(Arc::clone(&signal));
+        state.reload().unwrap();
+        assert_eq!(signal.generation(), 1);
+
+        // A broken file must not reach the grabs: no new generation, and the
+        // published config stays the last good one.
+        std::fs::write(&path, "!!! not toml").unwrap();
+        assert!(state.reload().is_err());
+        assert_eq!(
+            signal.generation(),
+            1,
+            "a rejected reload publishes nothing"
+        );
+        assert_eq!(signal.config().terminal.command, "good");
+        assert_eq!(state.config.terminal.command, "good");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reload_from_disk_falls_back_when_the_file_is_gone() {
+        let dir = std::env::temp_dir().join(format!("i3neu-wm-state-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let backup = dir.join("config.toml.bak");
+        std::fs::write(&backup, "[terminal]\ncommand = \"backup\"\n").unwrap();
+
+        let signal = ReloadSignal::new(i3neu_config::default_config());
+        let report = reload_from_disk(&path, &backup, &signal).unwrap();
+        assert_eq!(report.source, i3neu_config::ConfigSource::Backup);
+        assert_eq!(signal.config().terminal.command, "backup");
+        assert_eq!(signal.generation(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }

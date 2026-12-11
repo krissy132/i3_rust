@@ -18,7 +18,27 @@ use crate::model::{Action, Config};
 pub const MAX_WORKSPACE: u32 = 99;
 
 /// Validate a config; returns the first error found (with full context).
+///
+/// Key *names* are only checked for syntax here (see
+/// [`validate_with_key_names`] for the reason): whether a name resolves to an
+/// actual key is a keyboard question this crate deliberately knows nothing
+/// about. The window manager, which owns the name table, calls the `_with_key_names`
+/// variant so that `config --check` can report a name no keyboard can produce.
 pub fn validate(config: &Config) -> Result<(), ConfigError> {
+    validate_with_key_names(config, |_| true)
+}
+
+/// Validate a config, additionally checking every key name with `key_name_known`.
+///
+/// The predicate is supplied by the caller because key names mean keysyms, and
+/// keysyms are X11 — this crate stays free of any X11 concept. The window
+/// manager passes its own name table, which makes `i3neu config --check` report
+/// a typo like `Mod4+Retrun` as an error instead of a binding that silently
+/// never fires.
+pub fn validate_with_key_names(
+    config: &Config,
+    key_name_known: impl Fn(&str) -> bool,
+) -> Result<(), ConfigError> {
     if config.terminal.command.trim().is_empty() {
         return Err(ConfigError::Action {
             index: usize::MAX, // "config-level" error, not a keybinding
@@ -31,6 +51,17 @@ pub fn validate(config: &Config) -> Result<(), ConfigError> {
     for (index, binding) in config.keybindings.iter().enumerate() {
         let keys = KeyCombination::parse(&binding.keys)
             .map_err(|message| ConfigError::keys(index, &binding.keys, message))?;
+
+        if !key_name_known(&keys.key) {
+            return Err(ConfigError::keys(
+                index,
+                &binding.keys,
+                format!(
+                    "unknown key name '{}' (for example 'Return', 'q', 'Q', 'space', 'F1')",
+                    keys.key
+                ),
+            ));
+        }
 
         validate_action(index, &binding.action)?;
 
@@ -222,5 +253,42 @@ mod tests {
         let err = validate(&config).unwrap_err();
         // First binding fails; error must reference index 0
         assert!(err.to_string().contains("#0"));
+    }
+
+    #[test]
+    fn plain_validate_accepts_any_key_name() {
+        // `validate` is the X11-agnostic check: a key name it does not know is
+        // a keyboard question, not a config syntax error.
+        let config = config_with(vec![binding("Mod4+Retrun", Action::Kill)]);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn a_caller_can_reject_unknown_key_names() {
+        let known = |name: &str| matches!(name, "q" | "Return" | "Left");
+        let config = config_with(vec![binding("Mod4+q", Action::Kill)]);
+        assert!(validate_with_key_names(&config, known).is_ok());
+
+        // A typo is rejected with the offending binding and name.
+        let config = config_with(vec![
+            binding("Mod4+q", Action::Kill),
+            binding("Mod4+Retrun", Action::Kill),
+        ]);
+        let err = validate_with_key_names(&config, known).unwrap_err();
+        assert!(matches!(err, ConfigError::Keys { index: 1, .. }));
+        assert!(err.to_string().contains("unknown key name 'Retrun'"));
+
+        // Case matters: 'Q' is a different key and must be checked as such.
+        let config = config_with(vec![binding("Mod4+Q", Action::Kill)]);
+        assert!(validate_with_key_names(&config, known).is_err());
+    }
+
+    #[test]
+    fn key_name_check_runs_after_the_keys_string_parses() {
+        let known = |_: &str| true;
+        let config = config_with(vec![binding("Mod4+", Action::Kill)]);
+        // The malformed string is reported first, not the key name.
+        let err = validate_with_key_names(&config, known).unwrap_err();
+        assert!(matches!(err, ConfigError::Keys { index: 0, .. }));
     }
 }

@@ -1,5 +1,5 @@
 //! X11 backend: connects to the display server, watches the root window for
-//! map/unmap/property events, and drives [`crate::session::Session`].
+//! map/unmap/property/key events, and drives [`crate::session::Session`].
 //!
 //! This module is the *only* place in the workspace that touches `x11rb`.
 //! Robustness rules (see `AGENTS.md`):
@@ -8,6 +8,9 @@
 //!   so a panicking event handler aborts that one event, not the loop,
 //! - X11 `BadWindow` errors are tolerated (normal when a window dies while we
 //!   still hold its id); other errors are logged, not fatal,
+//! - a key grab that another client already holds, an unknown key name in the
+//!   config, a command that cannot be started: all are logged and skipped, and
+//!   the WM keeps running with everything that *does* work,
 //! - transport-level connection loss ends the loop with a clear error — the
 //!   supervisor in `main.rs` decides what happens next.
 //!
@@ -16,22 +19,28 @@
 //! pretending to work.
 
 use std::panic;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use i3neu_wm_core::Rect;
+use i3neu_config::{Action, Config};
+use i3neu_wm_core::{Direction, Rect};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureRequestEvent,
-    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, MapRequestEvent, PropMode, Property,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
+    ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
+    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, ModMask, PropMode, Property,
     PropertyNotifyEvent, StackMode, Window,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
 
-use crate::session::Session;
+use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
+use crate::session::{Session, core_direction};
+use crate::state::{ReloadSignal, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
 const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
@@ -43,6 +52,25 @@ const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
 /// is no longer alive (crash, kill -9), the property is considered stale and
 /// the display is claimed by the new instance.
 const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
+
+/// `UngrabKey`'s `AnyKey` value: releases the grabs for *every* key.
+///
+/// It is zero because a key code of zero is never a valid key code.
+const ANY_KEY: u8 = 0;
+
+/// How long the event loop waits before it re-reads the X11 input when there
+/// is nothing to do.
+///
+/// The X11 connection offers a blocking `wait_for_event`, but it offers no way
+/// to be woken up by anything else — and a config reload that arrives through
+/// the IPC thread has to reach the key grabs *without* waiting for the next
+/// key press. So the loop polls with an idle back-off instead of blocking:
+/// this is a sleep, not a busy-wait, and it bounds reload latency without
+/// burning CPU.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// One keybinding-triggered resize step, as a share of the screen.
+const RESIZE_STEP: f64 = 0.05;
 
 /// Test hook: setting `I3NEU_TEST_PANIC_AFTER_EVENTS=<n>` makes the event loop
 /// panic — inside its own panic supervisor — right after processing event *n*.
@@ -104,6 +132,29 @@ pub enum X11BackendError {
     SingleInstanceProperty(String),
 }
 
+/// Where the config lives, so the X11 side can reload it for a `Reload`
+/// keybinding with exactly the code the IPC server uses.
+#[derive(Debug, Clone)]
+pub struct ConfigPaths {
+    /// The primary config file on disk.
+    pub path: std::path::PathBuf,
+    /// The last-known-good backup (`<path>.bak`).
+    pub backup: std::path::PathBuf,
+}
+
+/// The keyboard as the running X server reports it, plus the grab plan for the
+/// active config.
+struct Keyboard {
+    /// The raw mapping facts the grabs and the matching were derived from.
+    facts: KeyboardFacts,
+    /// Lock bits removed from a key press state before matching (Caps Lock and
+    /// wherever the server says Num Lock is).
+    lock_bits: u16,
+    /// All `GrabKey` requests for the active config, and how a key press is
+    /// matched back to a binding.
+    plan: GrabPlan,
+}
+
 /// The X11 side of the window manager: connection, session, and atom cache.
 ///
 /// The session lives in an [`Arc<Mutex<Session>>`] so the IPC server thread can
@@ -114,6 +165,21 @@ pub struct X11Backend {
     root: Window,
     atoms: Atoms,
     default_colormap: x11rb::protocol::xproto::Colormap,
+    /// The active config; its keybindings are what is grabbed on the root.
+    config: Config,
+    /// Where the config lives, for reloads triggered by a keybinding.
+    config_paths: Option<ConfigPaths>,
+    /// Publishes config reloads; `None` until [`Self::set_config`] is called
+    /// (and only for a backend that was built by hand in tests).
+    reload_signal: Option<Arc<ReloadSignal>>,
+    /// The reload generation that is currently applied. A different published
+    /// generation means "re-read the config and re-grab".
+    seen_generation: u64,
+    /// The keyboard mapping, lock bits and grab plan of the active config.
+    keyboard: Option<Keyboard>,
+    /// Processes started by `Spawn`/`Exec` actions, held so they can be reaped
+    /// (an unreaped child stays a zombie until the WM exits).
+    spawned: Vec<Child>,
 }
 
 impl X11Backend {
@@ -152,6 +218,12 @@ impl X11Backend {
                 delete_window: 0,
             },
             default_colormap,
+            config: Config::default(),
+            config_paths: None,
+            reload_signal: None,
+            seen_generation: 0,
+            keyboard: None,
+            spawned: Vec::new(),
         };
         backend.resolve_atoms();
 
@@ -187,6 +259,31 @@ impl X11Backend {
     /// Handle to the shared session, for the IPC server to report on.
     pub fn session_handle(&self) -> Arc<Mutex<Session>> {
         Arc::clone(&self.session)
+    }
+
+    /// Install a config: remember it, grab its keybindings on the root window,
+    /// and start watching for reloads on the shared signal.
+    ///
+    /// Called once during startup (before the event loop starts, so the first
+    /// key press is already covered) and again whenever a reload arrives.
+    ///
+    /// A config that yields no single usable grab is still accepted: an
+    /// unknown key name or a keycode that this keyboard does not produce only
+    /// disables that one binding (see [`Self::refresh_key_grabs`]).
+    pub fn set_config(
+        &mut self,
+        config: Config,
+        config_paths: Option<ConfigPaths>,
+        reload_signal: Option<Arc<ReloadSignal>>,
+    ) {
+        self.config = config;
+        self.config_paths = config_paths;
+        self.reload_signal = reload_signal;
+        self.seen_generation = self
+            .reload_signal
+            .as_ref()
+            .map_or(0, |signal| signal.generation());
+        self.refresh_key_grabs();
     }
 
     /// Lock the shared session, recovering from a poisoned lock.
@@ -296,6 +393,9 @@ impl X11Backend {
     /// discards protocol errors (e.g. `BadAccess` when another WM already
     /// redirects this screen), and `.check()` turns them into a visible
     /// [`ReplyError`] instead of a silently unsubscribed WM.
+    ///
+    /// Key presses need no separate selection: a passive `GrabKey` on the root
+    /// window reports them to the grabbing client by itself.
     pub fn subscribe(&self) -> Result<(), ReplyError> {
         let mask = EventMask::STRUCTURE_NOTIFY
             | EventMask::SUBSTRUCTURE_NOTIFY
@@ -309,11 +409,204 @@ impl X11Backend {
             .check()
     }
 
+    // -----------------------------------------------------------------------
+    // Key grabs
+    // -----------------------------------------------------------------------
+
+    /// Read the keyboard mapping and re-grab every binding of the active
+    /// config.
+    ///
+    /// Runs at startup, after every successful config reload, and whenever the
+    /// server reports a changed keyboard layout (`MappingNotify`). Key codes
+    /// come from `GetKeyboardMapping` and the lock modifiers from
+    /// `GetModifierMapping`, so nothing here depends on a hard-coded layout.
+    fn refresh_key_grabs(&mut self) {
+        let facts = match self.read_keyboard_facts() {
+            Ok(facts) => facts,
+            Err(err) => {
+                // Without the mapping no grab can be built. The WM stays fully
+                // usable for windows, focus and IPC; only keybindings are
+                // unavailable until the layout is read again.
+                tracing::error!(%err, "could not read the keyboard mapping; keybindings stay inactive");
+                self.keyboard = None;
+                return;
+            }
+        };
+        let lock_bits = facts.lock_bits();
+        let resolved = keysym::resolve_bindings(&self.config, &facts);
+
+        // Bindings whose key name this keyboard does not know are skipped, one
+        // warning each — never fatal, and the rest keep working.
+        for binding in &resolved {
+            if binding.is_resolved() {
+                continue;
+            }
+            let keys = self
+                .config
+                .keybindings
+                .get(binding.index)
+                .map(|binding| binding.keys.clone())
+                .unwrap_or_default();
+            tracing::warn!(
+                index = binding.index,
+                keys = %keys,
+                "keybinding skipped: unknown key name, it cannot be grabbed on this keyboard"
+            );
+        }
+
+        let plan = keysym::plan_grabs(&resolved, lock_bits);
+        self.ungrab_all_keys();
+        self.issue_grabs(&plan);
+        self.keyboard = Some(Keyboard {
+            facts,
+            lock_bits,
+            plan,
+        });
+    }
+
+    /// Read `GetKeyboardMapping` + `GetModifierMapping` as plain data.
+    fn read_keyboard_facts(&self) -> Result<KeyboardFacts, ReplyError> {
+        let setup = self.conn.setup();
+        let span = u16::from(setup.max_keycode)
+            .saturating_sub(u16::from(setup.min_keycode))
+            .saturating_add(1);
+        // A server without any key codes cannot yield keyboard facts.
+        let count = u8::try_from(span.min(255)).unwrap_or(0);
+        if count == 0 {
+            return Ok(KeyboardFacts::default());
+        }
+
+        let mapping = self
+            .conn
+            .get_keyboard_mapping(setup.min_keycode, count)?
+            .reply()?;
+        let modifiers = self.conn.get_modifier_mapping()?.reply()?;
+
+        // The modifier reply is flat: 8 modifiers × keycodes_per_modifier
+        // keycodes. x11rb does not expose the per-modifier count, only the
+        // total — and the total always is a multiple of 8.
+        let keycodes = modifiers.keycodes.as_slice();
+        let per = if keycodes.is_empty() {
+            0
+        } else {
+            (keycodes.len() / 8).max(1)
+        };
+        let modifier_slots: Vec<Vec<u8>> = if per == 0 {
+            Vec::new()
+        } else {
+            keycodes.chunks(per).map(<[u8]>::to_vec).collect()
+        };
+
+        Ok(KeyboardFacts {
+            keysyms_per_keycode: mapping.keysyms_per_keycode,
+            first_keycode: setup.min_keycode,
+            keysyms: mapping.keysyms,
+            modifier_slots,
+        })
+    }
+
+    /// Release every key grab this WM holds on the root window.
+    ///
+    /// Two passes on purpose: the bulk `UngrabKey(AnyKey, AnyModifier)`
+    /// releases everything at once, and the per-grab pass then guarantees the
+    /// grabs this WM issued are really gone even on a server whose `AnyKey`
+    /// handling is conservative.
+    fn ungrab_all_keys(&self) {
+        let previous: Vec<Grab> = self
+            .keyboard
+            .as_ref()
+            .map(|keyboard| keyboard.plan.grabs.clone())
+            .unwrap_or_default();
+
+        if let Ok(cookie) = self.conn.ungrab_key(ANY_KEY, self.root, ModMask::ANY)
+            && let Err(err) = cookie.check()
+        {
+            tracing::debug!(%err, "bulk key un-grab reported an error");
+        }
+        for grab in &previous {
+            if let Ok(cookie) = self
+                .conn
+                .ungrab_key(grab.keycode, self.root, grab.modifiers.into())
+                && let Err(err) = cookie.check()
+            {
+                tracing::debug!(keycode = grab.keycode, %err, "un-grabbing a key failed");
+            }
+        }
+    }
+
+    /// Issue every `GrabKey` of a plan, checking each request.
+    ///
+    /// A grab can fail — classically with `BadAccess` when another client
+    /// already holds that key combination. That disables exactly one binding,
+    /// so it is logged and the rest keep working.
+    fn issue_grabs(&self, plan: &GrabPlan) {
+        let mut failed = 0usize;
+        for grab in &plan.grabs {
+            let result = self
+                .conn
+                .grab_key(
+                    false, // owner_events: report to the grab window
+                    self.root,
+                    grab.modifiers.into(),
+                    grab.keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()));
+            if let Err(err) = result {
+                failed += 1;
+                tracing::warn!(
+                    keycode = grab.keycode,
+                    modifiers = grab.modifiers,
+                    %err,
+                    "could not grab this key combination (another client may hold it)"
+                );
+            }
+        }
+        tracing::info!(
+            grabs = plan.grabs.len(),
+            failed,
+            "key grabs installed on the root window"
+        );
+    }
+
+    /// Apply a config reload that was published on the shared signal.
+    ///
+    /// Only ever triggered by a *new* generation, and a generation is only
+    /// bumped after the config parsed and validated — so a broken config file
+    /// can never reach the key grabs, and the previously active bindings simply
+    /// stay active.
+    fn apply_pending_config(&mut self) {
+        let Some(signal) = self.reload_signal.as_ref() else {
+            return;
+        };
+        let generation = signal.generation();
+        if generation == self.seen_generation {
+            return;
+        }
+        self.seen_generation = generation;
+        let config = signal.config();
+        tracing::info!(
+            generation,
+            "applying a reloaded config and re-grabbing its keys"
+        );
+        self.config = config;
+        self.refresh_key_grabs();
+    }
+
     /// Run the event loop until the connection dies or the process is killed.
     pub fn run(&mut self) -> Result<(), X11BackendError> {
         loop {
-            match self.conn.wait_for_event() {
-                Ok(event) => self.handle_event_safely(&event),
+            self.apply_pending_config();
+            match self.conn.poll_for_event() {
+                Ok(Some(event)) => self.handle_event_safely(&event),
+                Ok(None) => {
+                    // Nothing to process right now: reap spawned children and
+                    // wait out the idle back-off before looking again.
+                    self.reap_children();
+                    std::thread::sleep(IDLE_POLL_INTERVAL);
+                }
                 Err(err) => {
                     // Transport-level failure (connection closed, I/O error):
                     // nothing sensible is left to do — report and stop.
@@ -329,12 +622,12 @@ impl X11Backend {
     /// the loop demonstrably survives it.
     ///
     /// Ends with an explicit `flush()`: x11rb buffers requests in its write
-    /// buffer, and `wait_for_event()` does **not** flush it before blocking
-    /// (only reply-awaiting calls do). Without this flush, every layout
-    /// request the handler just issued (`configure_window`, `map_window`,
-    /// `set_input_focus`) would sit in the buffer until some later call
-    /// happens to wait for a reply - windows would stay unmapped or stuck at
-    /// their 1x1 creation size.
+    /// buffer, and `poll_for_event()` does **not** flush it (only
+    /// reply-awaiting calls do). Without this flush, every layout request the
+    /// handler just issued (`configure_window`, `map_window`,
+    /// `set_input_focus`) would sit in the buffer until some later call happens
+    /// to wait for a reply — windows would stay unmapped or stuck at their 1x1
+    /// creation size.
     fn handle_event_safely(&mut self, event: &Event) {
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             self.handle_event(event);
@@ -343,9 +636,9 @@ impl X11Backend {
         if result.is_err() {
             tracing::error!("event handler panicked; continuing with the next event");
         }
-        // A flush failure is a transport-level problem; the next
-        // `wait_for_event()` will report it and end the loop. Until then we
-        // keep serving events, so just log.
+        // A flush failure is a transport-level problem; the next loop iteration
+        // will report it and end the loop. Until then we keep serving events,
+        // so just log.
         if let Err(err) = self.conn.flush() {
             tracing::error!(%err, "failed to flush X11 requests to the server");
         }
@@ -356,8 +649,8 @@ impl X11Backend {
     /// [`PANIC_HOOK_ENV_VAR`]).
     #[cfg(feature = "test-hooks")]
     fn panic_hook_after_event(&self) {
-        static EVENTS_PROCESSED: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::AtomicU64;
+        static EVENTS_PROCESSED: AtomicU64 = AtomicU64::new(0);
         let Ok(after) = std::env::var(PANIC_HOOK_ENV_VAR) else {
             return;
         };
@@ -382,9 +675,11 @@ impl X11Backend {
             Event::PropertyNotify(notify) => self.on_property_notify(notify),
             Event::ClientMessage(msg) => self.on_client_message(msg),
             Event::ConfigureRequest(req) => self.on_configure_request(req),
+            Event::KeyPress(press) => self.on_key_press(press),
+            Event::MappingNotify(notify) => self.on_mapping_notify(notify),
             Event::Error(err) => self.on_x11_error(err),
-            // Exposures, focus changes, key presses (later phases) and
-            // anything else are deliberately ignored for now.
+            // Exposures, focus changes and anything else are deliberately
+            // ignored: the tiling layout is authoritative, not the client's idea.
             _ => {}
         }
     }
@@ -404,8 +699,13 @@ impl X11Backend {
         };
         match managed {
             Ok(()) => {
-                self.apply_layout();
+                // Map first, then lay out: `SetInputFocus` on a window that is
+                // not yet viewable fails with a `Match` error, so the layout —
+                // and with it the focus change to the newly managed window —
+                // has to come *after* the map. (Seen live: the focus stayed on
+                // PointerRoot forever because the focus call ran first.)
                 let _ = self.conn.map_window(req.window);
+                self.apply_layout();
                 tracing::debug!(window = req.window, "window managed");
             }
             Err(err) => {
@@ -490,6 +790,325 @@ impl X11Backend {
             tracing::debug!(?err, "tolerated X11 window error");
         } else {
             tracing::warn!(?err, "unexpected X11 error");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Key presses
+    // -----------------------------------------------------------------------
+
+    /// The keyboard layout changed: key codes and modifier assignments may all
+    /// be different now, so every grab is rebuilt from a fresh mapping read.
+    fn on_mapping_notify(&mut self, notify: &MappingNotifyEvent) {
+        if notify.request == Mapping::POINTER {
+            return; // a pointer mapping change cannot affect key grabs
+        }
+        tracing::debug!(
+            first_keycode = notify.first_keycode,
+            count = notify.count,
+            "keyboard mapping changed; re-reading it and re-grabbing the keys"
+        );
+        self.refresh_key_grabs();
+    }
+
+    /// A key was pressed: find the binding that owns it and run its action.
+    fn on_key_press(&mut self, press: &KeyPressEvent) {
+        let Some(keyboard) = self.keyboard.as_ref() else {
+            tracing::debug!("no keyboard mapping; key press ignored");
+            return;
+        };
+        let Some(index) =
+            keyboard
+                .plan
+                .matching(press.detail, press.state.into(), keyboard.lock_bits)
+        else {
+            // Not a bound combination (or no binding matched its modifiers):
+            // nothing to do.
+            return;
+        };
+        // Clone the action and the keys out of the config: running the action
+        // mutates the backend, so it cannot borrow the config while it runs.
+        let Some(binding) = self.config.keybindings.get(index) else {
+            return;
+        };
+        let keys = binding.keys.clone();
+        let action = binding.action.clone();
+        // The keysym goes into the log: it is what makes a "this key does
+        // nothing" report diagnosable without reading the keyboard mapping.
+        let keysym = keyboard
+            .facts
+            .keysym_of(press.detail, 0)
+            .map(keysym::keysym_name);
+        tracing::debug!(keycode = press.detail, ?keysym, keys = %keys, "keybinding triggered");
+        self.run_action(&action);
+    }
+
+    /// Execute one action. Never fatal: a failure is logged and the loop keeps
+    /// running.
+    fn run_action(&mut self, action: &Action) {
+        match action {
+            Action::Spawn { command } | Action::Exec { command } => self.spawn_command(command),
+            Action::Focus { direction } => self.focus_direction(core_direction(*direction)),
+            Action::Move { direction } => self.move_window(core_direction(*direction)),
+            Action::Resize { direction } => self.resize_window(core_direction(*direction)),
+            Action::Kill => self.kill_focused_window(),
+            Action::Reload => self.reload_config(),
+            Action::Workspace { number } => {
+                // Not implemented yet — say so honestly instead of pretending.
+                tracing::warn!(
+                    workspace = number,
+                    "keybinding 'workspace' is not implemented yet (single workspace)"
+                );
+            }
+            Action::ToggleFloat => {
+                tracing::warn!(
+                    "keybinding 'toggle_float' is not implemented yet (no floating support)"
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions
+    // -----------------------------------------------------------------------
+
+    /// Start a command through `sh -c`, detached from the WM.
+    ///
+    /// Both `Spawn` and `Exec` run through a shell. `Spawn` is the action for
+    /// starting an application (today most interestingly a terminal); `Exec`
+    /// is for arbitrary commands and scripts. Since no terminal is tracked
+    /// yet, both end up in the same place — they differ in what a config uses
+    /// them for, not in how they are run.
+    ///
+    /// The child is put into its own process group so that it survives the WM
+    /// (no terminal signals reach it), and its exit status is tracked so it can
+    /// be reaped instead of becoming a zombie.
+    fn spawn_command(&mut self, command: &str) {
+        let mut child = Command::new("sh");
+        child
+            .arg("-c")
+            .arg(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // A new process group detaches the child from the WM's session: the
+        // SIGHUP that reaching a stopped WM would send to a terminal's
+        // children does not reach it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            child.process_group(0);
+        }
+        match child.spawn() {
+            Ok(child) => {
+                tracing::info!(command, pid = child.id(), "started command");
+                self.track_child(child);
+            }
+            Err(err) => {
+                // A failing spawn (missing binary, bad command) is a config
+                // problem, not a reason to stop the WM.
+                tracing::error!(%err, command, "could not start the command");
+            }
+        }
+    }
+
+    /// Remember a spawned child so it gets reaped when it exits.
+    ///
+    /// There is deliberately no cap on the number of tracked children: the
+    /// list holds the *live* children, and every idle pass reaps the exited
+    /// ones, so it shrinks back on its own. Dropping a handle instead (to
+    /// bound the list) would leave a zombie behind — the very thing this
+    /// tracking exists to prevent.
+    fn track_child(&mut self, child: Child) {
+        self.spawned.push(child);
+    }
+
+    /// Reap the spawned children that have exited.
+    ///
+    /// A child whose exit status is never collected stays a zombie for the
+    /// rest of the WM's lifetime, so this runs on every idle pass. The handle
+    /// of an exited child is closed with an explicit `wait()` (which reads
+    /// back the status `try_wait()` already collected) — a `Child` dropped
+    /// without ever being waited on is exactly the zombie case.
+    fn reap_children(&mut self) {
+        let mut index = 0;
+        while index < self.spawned.len() {
+            let exited = match self.spawned[index].try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => {
+                    index += 1; // still running: its handle stays
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not reap a spawned command");
+                    // The child was already reaped elsewhere (ECHILD), so it
+                    // cannot become a zombie; wait() answers the same error.
+                    let mut gone = self.spawned.remove(index);
+                    let _ = gone.wait();
+                    continue;
+                }
+            };
+            if let Some(status) = exited {
+                let mut child = self.spawned.remove(index);
+                tracing::debug!(pid = child.id(), %status, "spawned command exited");
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Move focus to the nearest window in the given direction.
+    fn focus_direction(&mut self, direction: Direction) {
+        if self.sess().focused().is_none() {
+            tracing::debug!(?direction, "no window is focused; focus move ignored");
+            return;
+        }
+        // Copy the result out of the lock first: `apply_layout` needs `&mut self`,
+        // which the session guard would still borrow.
+        let result = self.sess().focus_direction(direction);
+        match result {
+            Ok(()) => self.apply_layout(),
+            Err(err) => tracing::debug!(%err, ?direction, "focus move went nowhere"),
+        }
+    }
+
+    /// Move the focused window towards the given direction.
+    fn move_window(&mut self, direction: Direction) {
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!(?direction, "no window is focused; move ignored");
+            return;
+        };
+        let result = self.sess().move_window(window, direction);
+        match result {
+            Ok(()) => self.apply_layout(),
+            Err(err) => tracing::debug!(%err, ?direction, "window move went nowhere"),
+        }
+    }
+
+    /// Resize the container holding the focused window by one step.
+    fn resize_window(&mut self, direction: Direction) {
+        let result = self.sess().resize(direction, RESIZE_STEP);
+        match result {
+            Ok(()) => self.apply_layout(),
+            Err(err) => tracing::debug!(%err, ?direction, "resize went nowhere"),
+        }
+    }
+
+    /// Close the focused window: politely first, forcefully if it does not
+    /// offer the `WM_DELETE_WINDOW` protocol.
+    ///
+    /// A window without a focused window is a no-op, not a crash.
+    fn kill_focused_window(&mut self) {
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!("kill: no window is focused; nothing to close");
+            return;
+        };
+        if self.supports_protocol(window, self.atoms.delete_window) {
+            tracing::debug!(window, "asking the client to close its window");
+            self.request_close(window);
+            return;
+        }
+        // No WM_DELETE_WINDOW: the client cannot be asked, so its connection is
+        // closed and the server destroys its windows.
+        tracing::debug!(
+            window,
+            "closing the window's connection (no WM_DELETE_WINDOW)"
+        );
+        self.force_close(window);
+    }
+
+    /// Whether the window advertises `protocol` in its `WM_PROTOCOLS`.
+    fn supports_protocol(&self, window: Window, protocol: u32) -> bool {
+        if protocol == 0 {
+            return false; // atom never interned
+        }
+        let reply = match self.conn.get_property(
+            false,
+            window,
+            self.atoms.wm_protocols,
+            AtomEnum::ATOM,
+            0,
+            64,
+        ) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply,
+                Err(err) => {
+                    tracing::debug!(window, %err, "could not read WM_PROTOCOLS");
+                    return false;
+                }
+            },
+            Err(err) => {
+                tracing::debug!(window, %err, "could not request WM_PROTOCOLS");
+                return false;
+            }
+        };
+        if reply.format != 32 {
+            return false;
+        }
+        // Format 32 means 4 bytes per atom; x11rb decodes multi-byte values
+        // in native byte order, exactly like its own atom list parsing.
+        // `as_chunks` splits the value into exactly those groups (a trailing
+        // partial group cannot exist for well-formed ATOM data).
+        reply
+            .value
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|chunk| u32::from_ne_bytes(*chunk) == protocol)
+    }
+
+    /// Send the `WM_DELETE_WINDOW` client message, so a well-behaved client can
+    /// clean up and exit.
+    fn request_close(&self, window: Window) {
+        let message = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms.wm_protocols,
+            ClientMessageData::from([self.atoms.delete_window, CURRENT_TIME, 0, 0, 0]),
+        );
+        if let Ok(cookie) = self
+            .conn
+            .send_event(false, window, EventMask::NO_EVENT, message)
+            && let Err(err) = cookie.check()
+        {
+            tracing::debug!(window, %err, "WM_DELETE_WINDOW could not be delivered");
+        }
+    }
+
+    /// Close the connection that owns the window, which destroys its windows.
+    fn force_close(&self, window: Window) {
+        if let Err(err) = self.conn.kill_client(window) {
+            tracing::debug!(window, %err, "closing the client connection failed");
+        }
+    }
+
+    /// Re-read the config file, validate it, and publish it — the same path an
+    /// IPC `reload` request takes, so both reload triggers behave identically.
+    fn reload_config(&mut self) {
+        let Some(paths) = self.config_paths.clone() else {
+            tracing::error!("reload keybinding used, but no config path is known");
+            return;
+        };
+        if self.reload_signal.is_none() {
+            // Nobody else listens (no IPC side attached to this backend): still
+            // publish locally, so this backend applies what it just read.
+            self.reload_signal = Some(Arc::new(ReloadSignal::new(self.config.clone())));
+        }
+        let Some(signal) = self.reload_signal.clone() else {
+            return;
+        };
+        match reload_from_disk(&paths.path, &paths.backup, &signal) {
+            Ok(report) => {
+                tracing::info!(?report.source, "config reloaded by keybinding");
+                // `reload_from_disk` published a new generation, so this can
+                // only find one — apply it right away instead of waiting for the
+                // next event to arrive.
+                self.apply_pending_config();
+            }
+            Err(err) => {
+                // An invalid config is rejected; the running one (and its
+                // grabs) stay untouched.
+                tracing::warn!(%err, "config reload rejected; the running config stays active");
+            }
         }
     }
 

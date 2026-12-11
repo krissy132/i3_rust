@@ -7,6 +7,7 @@
 //! X11 backend (Phase 3) stay isolated.
 
 pub mod client;
+pub mod keysym;
 pub mod server;
 pub mod session;
 pub mod state;

@@ -28,7 +28,12 @@ set -eu
 cd "$(dirname "$0")/.."
 
 # Unique log directory for this check run: timestamp + PID + random suffix
-LOGDIR="${TMPDIR:-/tmp}/i3neu-check-$(date +%s)-$$-${RANDOM}"
+# Unique log directory per check run: timestamp + PID + a POSIX-portable
+# random suffix. `$RANDOM` is a bash extension while this script is `#!/bin/sh`
+# (dash on Debian) — using it aborted the whole gate before gate 0 even ran.
+RANDOM_SUFFIX=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \n')
+[ -n "$RANDOM_SUFFIX" ] || RANDOM_SUFFIX="$$"
+LOGDIR="${TMPDIR:-/tmp}/i3neu-check-$(date +%s)-$$-${RANDOM_SUFFIX}"
 mkdir -p "$LOGDIR"
 echo "Log directory: $LOGDIR"
 

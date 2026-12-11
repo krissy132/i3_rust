@@ -80,6 +80,17 @@ action = { type = "spawn", command = "alacritty" }
 Source of truth is the text file (`~/.config/i3neu/config.toml` via the
 `directories` crate). The GUI and a text editor edit the same file.
 
+### Key names and keybindings
+
+There is exactly **one** key-name → keysym table: `crates/config/src/keysym.rs`
+(a keysym is a plain protocol constant, so the table is X11-free). The window
+manager resolves names through it (`i3neu_wm::keysym::keysym_from_name`) and
+adds one rule of its own: a *modifier* key is not accepted as the key of a
+combination. Because `config --check` and the grab path share that one table,
+a name that validates can always be grabbed. Keycodes are never hard-coded —
+they are read from the server's keyboard mapping at runtime (and re-read on
+`MappingNotify`), and each binding is grabbed for every lock-key combination.
+
 ## Dependency versions
 
 Pinned in the workspace `Cargo.toml`; verified against crates.io on 2026-12-09.
@@ -139,6 +150,11 @@ an incomplete run.
 - Integration tests under Xvfb (not available on the Windows dev box; the `wm`
   crate must still `cargo check`/`clippy` cleanly there — and the X11 tests
   must only ever *skip* there, never on a supported platform).
+- Keybindings are tested end-to-end with **real key presses**: the XTEST
+  extension injects them into a real Xvfb, the real WM binary is grabbed on
+  the root window, and the test verifies the effect over X11 or on the
+  filesystem (`crates/wm/tests/keybindings.rs`). A keybinding that only
+  unit-tests its matching logic is not covered.
 
 ## Working agreement
 

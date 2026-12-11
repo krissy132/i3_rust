@@ -1,5 +1,44 @@
 # Knowledge cache (lazy-coder)
 
+## ETAPPE 2 learnings (keybindings, verified 2026-12-11 on this box)
+- Keybinding integration tests: `crates/wm/tests/keybindings.rs` — real Xvfb, the
+  real WM binary, and **real key presses** via XTEST (`tap_keys` in the harness).
+  The acceptance question ("does Mod4+Return open a terminal?") is proven there:
+  a real xterm window with the configured title appears and is tiled.
+- Orphans deleted: `crates/wm/src/keys.rs` and `crates/wm/src/waker.rs` were never
+  declared in `lib.rs` (never compiled) — keys.rs duplicated `keysym.rs`'s logic
+  with different types (u32 vs u16 masks), waker.rs was obsoleted by the polling
+  event loop (`IDLE_POLL_INTERVAL`, 15 ms — an IPC reload is applied on the next
+  iteration, so no wake-up connection is needed).
+- Keysym name tables had **drifted** (config accepted F13..F35, KP_*, XF86*,
+  Latin-1 supplement, modifier aliases that the wm table rejected → `config
+  --check` accepted names the running WM never grabbed). Fixed structurally:
+  the table lives ONLY in `crates/config/src/keysym.rs` (X11-free), and
+  `i3neu_wm::keysym::keysym_from_name` delegates to it, adding the rule "a
+  modifier key is not a bindable key". Two names were missing in the config
+  table (Shift_Lock, ISO_Lock) — added.
+- **XKB gotcha**: `xkb::get_state` answers an `Access` error unless the
+  connection did the `xkb::use_extension` handshake first. The harness now does
+  it once in `Client::try_connect` (idempotent, cheap). Without it every lock
+  check saw "no lock engaged".
+- **Real WM bug found by the new tests**: on `MapRequest` the WM ran
+  `apply_layout()` (→ `set_input_focus`) *before* `map_window`, so the focus call
+  hit a not-yet-viewable window (`Match` error) and the focus stayed on
+  PointerRoot forever. Fix in `x11.rs`: map first, then lay out.
+- xterm overwrites its `-T` title from the shell's prompt (Debian bash sets the
+  title via an escape sequence) — a spawn test must keep a shell out of the way:
+  `xterm -display :N -T title -e sleep 300` (same trick as the harness's
+  `Xterm::start`), otherwise the title check finds "user@host: …" instead.
+- Xvfb on this box picks display **:0** (no WSLg here — the WSL notes from the
+  old box do not apply); `-displayfd` startup is ~50 ms, so a full X11 test
+  (~200 ms) is dominated by the WM + client startup.
+- clippy 1.100 `zombie_processes`: dropping a `Child` handle without `wait()` is
+  a hard error now. The reap path waits explicitly; the `MAX_TRACKED_CHILDREN`
+  cap was removed (dropping a *live* child's handle was the zombie risk; the idle
+  pass reaps exited children, so the list tracks live children only).
+- Marker-file spawns (`touch <unique path>`) are the cleanest way to prove a
+  keybinding ran a command; marker paths come from `common::unique(tag)`.
+
 ## Xvfb harness quirks found while fixing (WSL/Debian)
 - WSLg occupies display :0, so Xvfb's `-displayfd 2` stderr starts with
   `_XSERVTransSocketUNIXCreateListener: ...` warnings *before* the display

@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateWindowAux, MapState, PropMode, Window, WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, MapState,
+    PropMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -694,6 +695,15 @@ impl Client {
             let info = &conn.setup().roots[screen];
             (info.root, info.root_depth, info.root_visual)
         };
+        // The XKB handshake is what makes `xkb::get_state` (the lock-state
+        // probe the keybinding tests use) answer at all: without it the server
+        // refuses the request with an `Access` error, and every lock check
+        // would then see "no lock" no matter how hard the test tried. It is
+        // idempotent and cheap, so every test connection negotiates it once.
+        use x11rb::protocol::xkb;
+        let _ = xkb::use_extension(&conn, 1, 0)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok());
         Ok(Client {
             conn,
             root,
@@ -709,6 +719,11 @@ impl Client {
             Ok(client) => client,
             Err(err) => panic!("the test client could not connect: {err}"),
         }
+    }
+
+    /// The raw x11rb connection, for requests the helpers below do not cover.
+    pub fn conn(&self) -> &RustConnection {
+        &self.conn
     }
 
     /// Create an InputOutput window at 1x1 (override-redirect optional) with
@@ -742,6 +757,36 @@ impl Client {
             self.set_title(win, title);
         }
         win
+    }
+
+    /// Select an event mask on a window the test client created.
+    ///
+    /// Used to give a test window an ICCCM client's capabilities: a window that
+    /// offers `WM_DELETE_WINDOW` has to be able to see the close request.
+    pub fn change_event_mask(&self, win: Window, mask: EventMask) {
+        self.conn
+            .change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(mask))
+            .expect("change_window_attributes failed")
+            .check()
+            .expect("selecting events errored");
+    }
+
+    /// Set an ATOM property (e.g. `WM_PROTOCOLS`) to the given atoms.
+    pub fn set_atom_property(&self, win: Window, property: u32, atoms: &[u32]) {
+        let bytes: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
+        self.conn
+            .change_property(
+                PropMode::REPLACE,
+                win,
+                property,
+                AtomEnum::ATOM,
+                32,
+                atoms.len() as u32,
+                &bytes,
+            )
+            .expect("change_property failed")
+            .check()
+            .expect("setting the atom property errored");
     }
 
     /// Set the window title (WM_NAME, Latin-1 — titles in tests are ASCII).
@@ -936,6 +981,11 @@ impl Client {
             .map(|reply| reply.atom)
     }
 
+    /// Intern an atom and panic with a clear message if the server refuses.
+    pub fn intern(&self, name: &str) -> Option<u32> {
+        self.intern_atom(name)
+    }
+
     /// Read a string property; `type_` 0 means "any property type".
     fn property_string(&self, win: Window, property: u32, type_: u32) -> Option<String> {
         self.conn
@@ -945,6 +995,213 @@ impl Client {
             .and_then(|reply| String::from_utf8(reply.value).ok())
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
+    }
+}
+/// The modifier bit of the modifier slot that holds `keysym`.
+///
+/// `None` when no slot holds it, so a caller can tell "this key does not
+/// exist on this layout" apart from "it exists but is not a modifier".
+fn slot_bit_for_keysym(client: &Client, keysym: u32) -> Option<u16> {
+    let keycode = keycode_for_keysym(client, keysym)?;
+    let reply = match client.conn().get_modifier_mapping() {
+        Ok(cookie) => cookie.reply().ok()?,
+        Err(_) => return None,
+    };
+    let keycodes = reply.keycodes.as_slice();
+    if keycodes.is_empty() {
+        return None;
+    }
+    let per = (keycodes.len() / 8).max(1);
+    let index = keycodes
+        .chunks(per)
+        .position(|slot| slot.contains(&keycode))?;
+    Some(1u16 << index)
+}
+
+/// The X11 keysyms the keybinding tests bind (see `keysymdef.h`).
+///
+/// Written out instead of imported so the harness stays independent of the
+/// WM's own name table: the test resolves these names through the server's
+/// keyboard mapping, which is exactly what the WM is supposed to do.
+pub mod sym {
+    pub const SUPER_L: u32 = 0xffeb;
+    pub const NUM_LOCK: u32 = 0xff7f;
+    pub const CAPS_LOCK: u32 = 0xffe5;
+}
+
+/// XTEST event types for a synthetic key press / key release.
+const KEY_PRESS: u8 = x11rb::protocol::xproto::KEY_PRESS_EVENT;
+const KEY_RELEASE: u8 = x11rb::protocol::xproto::KEY_RELEASE_EVENT;
+
+/// The modifier slot of this display that carries `Super_L`, as the config's
+/// modifier name.
+///
+/// The tests do not assume that Super is Mod4 — Xvfb happens to map it there,
+/// but the harness reads the server's modifier mapping and names whatever slot
+/// really holds the key.
+pub fn super_modifier(client: &Client) -> &'static str {
+    let super_keycode = match keycode_for_keysym(client, sym::SUPER_L) {
+        Some(keycode) => keycode,
+        None => panic!("this keyboard layout has no Super_L key to bind"),
+    };
+    let reply = client
+        .conn()
+        .get_modifier_mapping()
+        .expect("GetModifierMapping")
+        .reply()
+        .expect("GetModifierMapping reply");
+    let keycodes = reply.keycodes.as_slice();
+    let per = (keycodes.len() / 8).max(1);
+    let slot = keycodes
+        .chunks(per)
+        .position(|slot| slot.contains(&super_keycode))
+        .expect("Super_L is not in any modifier slot");
+    match slot {
+        0 => "Shift",
+        1 => "Lock",
+        2 => "Control",
+        3 => "Mod1",
+        4 => "Mod2",
+        5 => "Mod3",
+        6 => "Mod4",
+        7 => "Mod5",
+        _ => panic!("modifier slot {slot} is out of range"),
+    }
+}
+
+/// The key code that produces `keysym`, per the server's own mapping.
+///
+/// `None` when this keyboard layout has no such key — the caller then knows the
+/// scenario cannot be exercised and must fail with that reason, not with a
+/// confusing side effect.
+pub fn keycode_for_keysym(client: &Client, keysym: u32) -> Option<u8> {
+    let setup = client.conn().setup();
+    let mapping = client
+        .conn()
+        .get_keyboard_mapping(
+            setup.min_keycode,
+            u8::try_from(u16::from(setup.max_keycode) - u16::from(setup.min_keycode) + 1)
+                .unwrap_or(0),
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let per = usize::from(mapping.keysyms_per_keycode.max(1));
+    mapping
+        .keysyms
+        .chunks(per)
+        .enumerate()
+        .find(|(_, chunk)| chunk.contains(&keysym))
+        .map(|(index, _)| setup.min_keycode.saturating_add(index as u8))
+}
+
+/// Push and release one key code, so the server generates a full key press.
+pub fn tap_key(client: &Client, keycode: u8) {
+    fake_input(client, KEY_PRESS, keycode);
+    fake_input(client, KEY_RELEASE, keycode);
+    client.conn().flush().expect("flush after key press");
+}
+
+/// Push a whole key combination: modifiers first, then the key, then release in
+/// reverse order — the order a real hand produces them in.
+pub fn tap_keys(client: &Client, keycodes: &[u8]) {
+    for keycode in keycodes {
+        fake_input(client, KEY_PRESS, *keycode);
+    }
+    for keycode in keycodes.iter().rev() {
+        fake_input(client, KEY_RELEASE, *keycode);
+    }
+    client.conn().flush().expect("flush after key combination");
+}
+
+fn fake_input(client: &Client, event_type: u8, keycode: u8) {
+    x11rb::protocol::xtest::fake_input(
+        client.conn(),
+        event_type,
+        keycode,
+        0, // CurrentTime: as soon as possible
+        0, // root window: not used for key events
+        0,
+        0,
+        0,
+    )
+    .expect("XTEST fake_input")
+    .check()
+    .expect("XTEST fake_input errored");
+}
+
+impl Client {
+    /// The window that currently holds the input focus, as the server reports
+    /// it (`None` when the focus is on the root window / `PointerRoot`).
+    pub fn get_input_focus(&self) -> Option<Window> {
+        self.conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+            .filter(|window| *window != 0 && *window != self.root)
+    }
+
+    /// The XKB locked modifier state of the core keyboard.
+    ///
+    /// This is how a test proves that Num Lock / Caps Lock really is on before
+    /// it asserts that a keybinding still works with them: a test that merely
+    /// toggles a lock key and never checks would pass even if the lock never
+    /// engaged.
+    pub fn locked_modifiers(&self) -> u16 {
+        match x11rb::protocol::xkb::get_state(
+            self.conn(),
+            u16::from(x11rb::protocol::xkb::ID::USE_CORE_KBD),
+        ) {
+            Ok(cookie) => cookie
+                .reply()
+                .map(|reply| u16::from(reply.locked_mods))
+                .unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    /// The modifier bit Num Lock occupies on this display (0 when it has none).
+    pub fn num_lock_bit(&self) -> u16 {
+        slot_bit_for_keysym(self, sym::NUM_LOCK).unwrap_or(0)
+    }
+
+    /// The modifier bit Caps Lock occupies on this display (0 when it has none).
+    pub fn caps_lock_bit(&self) -> u16 {
+        slot_bit_for_keysym(self, sym::CAPS_LOCK).unwrap_or(2)
+    }
+
+    /// Turn Num Lock on or off (it *toggles*, so this only acts when needed).
+    ///
+    /// Returns the modifier bits the server confirms as locked afterwards.
+    pub fn set_num_lock(&self, on: bool) -> u16 {
+        let keycode = keycode_for_keysym(self, sym::NUM_LOCK)
+            .expect("this keyboard layout has no Num_Lock key");
+        self.toggle_lock_until(keycode, self.num_lock_bit(), on)
+    }
+
+    /// Turn Caps Lock on or off. Same contract as [`Self::set_num_lock`].
+    pub fn set_caps_lock(&self, on: bool) -> u16 {
+        let keycode = keycode_for_keysym(self, sym::CAPS_LOCK)
+            .expect("this keyboard layout has no Caps_Lock key");
+        self.toggle_lock_until(keycode, self.caps_lock_bit(), on)
+    }
+
+    /// Press the lock key until `bit` reaches the wanted state.
+    fn toggle_lock_until(&self, keycode: u8, bit: u16, on: bool) -> u16 {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let locked = self.locked_modifiers();
+            if (locked & bit == bit) == on {
+                return locked;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lock key {keycode} never reached the wanted state"
+            );
+            tap_key(self, keycode);
+            std::thread::sleep(POLL_INTERVAL);
+        }
     }
 
     /// Destroy the window (the WM must clean it up without dying).

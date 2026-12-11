@@ -50,7 +50,7 @@ pub fn handle_request(state: &mut WmState, request: Request) -> Reply {
             }
             Err(err) => Reply::error("reload_failed", err.to_string()),
         },
-        Request::GetConfig => match state.config.to_toml_string() {
+        Request::GetConfig => match state.active_config().to_toml_string() {
             Ok(toml) => Reply::Config { toml },
             Err(err) => Reply::error("config_serialize_failed", err.to_string()),
         },

@@ -18,6 +18,20 @@ use std::collections::HashMap;
 
 use i3neu_wm_core::{CoreError, Direction, Orientation, Rect, Tree, WindowId};
 
+/// Translate a config direction into the layout engine's direction.
+///
+/// The two enums stay separate types on purpose: `config` must not depend on
+/// `wm-core` (and `wm-core` not on `config`), so the mapping happens in the
+/// crate that glues the two together.
+pub fn core_direction(direction: i3neu_config::Direction) -> Direction {
+    match direction {
+        i3neu_config::Direction::Left => Direction::Left,
+        i3neu_config::Direction::Right => Direction::Right,
+        i3neu_config::Direction::Up => Direction::Up,
+        i3neu_config::Direction::Down => Direction::Down,
+    }
+}
+
 /// The tiling session for the (single, Phase 1b) workspace.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -198,6 +212,23 @@ mod tests {
         assert_eq!(s.focused(), None);
         assert_eq!(s.screen(), Rect::new(0, 0, 1000, 800));
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn core_direction_maps_every_config_direction() {
+        assert_eq!(
+            core_direction(i3neu_config::Direction::Left),
+            Direction::Left
+        );
+        assert_eq!(
+            core_direction(i3neu_config::Direction::Right),
+            Direction::Right
+        );
+        assert_eq!(core_direction(i3neu_config::Direction::Up), Direction::Up);
+        assert_eq!(
+            core_direction(i3neu_config::Direction::Down),
+            Direction::Down
+        );
     }
 
     #[test]

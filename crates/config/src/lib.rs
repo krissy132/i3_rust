@@ -9,6 +9,7 @@
 pub mod error;
 pub mod fallback;
 pub mod keys;
+pub mod keysym;
 pub mod model;
 pub mod parse;
 pub mod validate;
@@ -19,6 +20,8 @@ pub use fallback::{
     load_with_fallback, save_atomic,
 };
 pub use keys::KeyCombination;
+pub use keysym::lookup as lookup_keysym;
+pub use keysym::{UnresolvableKey, unresolvable_keys};
 pub use model::{Action, Config, Direction, Keybinding, Modifier, Terminal};
 pub use parse::{load, load_str};
-pub use validate::{MAX_WORKSPACE, validate};
+pub use validate::{MAX_WORKSPACE, validate, validate_with_key_names};

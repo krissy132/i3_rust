@@ -15,7 +15,9 @@ use i3neu_wm::client;
 use i3neu_wm::state::resolve_config_path;
 
 #[cfg(unix)]
-use i3neu_wm::state::{WmState, resolve_socket_path};
+use i3neu_wm::state::{ReloadSignal, WmState, resolve_socket_path};
+#[cfg(unix)]
+use i3neu_wm::x11::ConfigPaths;
 
 /// Send a request to the running WM, mapping client errors to plain strings.
 fn send(request: Request) -> Result<Reply, String> {
@@ -107,10 +109,27 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .claim_instance()
         .map_err(|err| format!("X11 backend: {err}"))?;
 
+    // Grab the keybindings of the config the WM starts with, before the event
+    // loop — the first key press must already be served. The reload signal is
+    // shared with the IPC thread, so a reload from either side (keybinding or
+    // IPC request) ends up re-grabbing the keys.
+    let reload_signal = std::sync::Arc::new(ReloadSignal::new(config.clone()));
+    let config_paths = ConfigPaths {
+        path: config_path.clone(),
+        backup: i3neu_config::backup_path(&config_path),
+    };
+    backend.set_config(
+        config.clone(),
+        Some(config_paths),
+        Some(std::sync::Arc::clone(&reload_signal)),
+    );
+
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
-    let state = WmState::new(config, config_path).with_session(backend.session_handle());
+    let state = WmState::new(config, config_path)
+        .with_session(backend.session_handle())
+        .with_reload_signal(std::sync::Arc::clone(&reload_signal));
     std::thread::Builder::new()
         .name("i3neu-ipc".to_owned())
         .spawn(move || {
@@ -218,7 +237,9 @@ fn reload() -> Result<(), String> {
 fn config_check() -> Result<(), String> {
     let path = resolve_config_path(None).ok_or("no config path could be determined")?;
     match i3neu_config::parse::load(&path) {
-        Ok(config) => match i3neu_config::validate::validate(&config) {
+        Ok(config) => match i3neu_config::validate_with_key_names(&config, |key_name| {
+            i3neu_wm::keysym::keysym_from_name(key_name).is_some()
+        }) {
             Ok(()) => {
                 println!(
                     "OK: {} is valid ({} keybindings)",
