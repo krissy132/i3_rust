@@ -31,7 +31,7 @@ use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
-    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, ModMask, PropMode, Property,
+    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, PropMode, Property,
     PropertyNotifyEvent, StackMode, Window,
 };
 use x11rb::protocol::{ErrorKind, Event};
@@ -52,11 +52,6 @@ const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
 /// is no longer alive (crash, kill -9), the property is considered stale and
 /// the display is claimed by the new instance.
 const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
-
-/// `UngrabKey`'s `AnyKey` value: releases the grabs for *every* key.
-///
-/// It is zero because a key code of zero is never a valid key code.
-const ANY_KEY: u8 = 0;
 
 /// One keybinding-triggered resize step, as a share of the screen.
 const RESIZE_STEP: f64 = 0.05;
@@ -203,6 +198,17 @@ struct Keyboard {
     plan: GrabPlan,
 }
 
+/// Whether `grabs` already holds this key code with exactly these modifiers.
+///
+/// The `binding` index is deliberately ignored: the X server routes a grab by
+/// key code and modifier mask only, so a reload that merely renumbers bindings
+/// needs no new `GrabKey` request.
+fn holds_combination(grabs: &[Grab], grab: &Grab) -> bool {
+    grabs
+        .iter()
+        .any(|held| held.keycode == grab.keycode && held.modifiers == grab.modifiers)
+}
+
 /// The X11 side of the window manager: connection, session, and atom cache.
 ///
 /// The session lives in an [`Arc<Mutex<Session>>`] so the IPC server thread can
@@ -225,6 +231,13 @@ pub struct X11Backend {
     seen_generation: u64,
     /// The keyboard mapping, lock bits and grab plan of the active config.
     keyboard: Option<Keyboard>,
+    /// The key combinations this WM currently holds on the root window.
+    ///
+    /// Tracked separately from `keyboard.plan` because a `GrabKey` can fail
+    /// (`BadAccess` when another client holds the combination): the plan says
+    /// what *should* be grabbed, this list says what really is. Refreshes use
+    /// it to touch only the difference — see [`Self::refresh_key_grabs`].
+    installed_grabs: Vec<Grab>,
     /// Spawned children kept only for the fallback path where the dedicated
     /// reaper thread could not be started. Normally empty: every child is
     /// reaped by its own waiter thread, independent of the event loop.
@@ -277,6 +290,7 @@ impl X11Backend {
             reload_signal: None,
             seen_generation: 0,
             keyboard: None,
+            installed_grabs: Vec::new(),
             spawned: Vec::new(),
             wakeup: None,
             wakeup_reader: None,
@@ -533,8 +547,42 @@ impl X11Backend {
         }
 
         let plan = keysym::plan_grabs(&resolved, lock_bits);
-        self.ungrab_all_keys();
-        self.issue_grabs(&plan);
+
+        // Only touch the grabs that actually change. Releasing a combination
+        // and grabbing it again opens a window in which the server routes a
+        // press to the focused client instead of the WM — that press is lost
+        // for the keybinding. `MappingNotify` arrives right after startup with
+        // an unchanged plan, and a reload normally keeps most combinations, so
+        // the difference is usually empty or small.
+        let previous = self.installed_grabs.clone();
+        let added: Vec<Grab> = plan
+            .grabs
+            .iter()
+            .filter(|grab| !holds_combination(&previous, grab))
+            .copied()
+            .collect();
+        let removed: Vec<Grab> = previous
+            .iter()
+            .filter(|grab| !holds_combination(&plan.grabs, grab))
+            .copied()
+            .collect();
+
+        if added.is_empty() && removed.is_empty() {
+            tracing::debug!(
+                grabs = plan.grabs.len(),
+                "keyboard re-read; the grab plan is unchanged"
+            );
+        } else {
+            // Grab first, release afterwards: combinations that stay bound are
+            // never ungrabbed, and a newly bound key is active before an old
+            // one disappears.
+            let installed = self.issue_grabs(&added);
+            let released = self.ungrab_keys(&removed);
+            self.installed_grabs
+                .retain(|grab| !holds_combination(&released, grab));
+            self.installed_grabs.extend(installed);
+        }
+
         self.keyboard = Some(Keyboard {
             facts,
             lock_bits,
@@ -583,43 +631,44 @@ impl X11Backend {
         })
     }
 
-    /// Release every key grab this WM holds on the root window.
+    /// Release the given key grabs on the root window.
     ///
-    /// Two passes on purpose: the bulk `UngrabKey(AnyKey, AnyModifier)`
-    /// releases everything at once, and the per-grab pass then guarantees the
-    /// grabs this WM issued are really gone even on a server whose `AnyKey`
-    /// handling is conservative.
-    fn ungrab_all_keys(&self) {
-        let previous: Vec<Grab> = self
-            .keyboard
-            .as_ref()
-            .map(|keyboard| keyboard.plan.grabs.clone())
-            .unwrap_or_default();
-
-        if let Ok(cookie) = self.conn.ungrab_key(ANY_KEY, self.root, ModMask::ANY)
-            && let Err(err) = cookie.check()
-        {
-            tracing::debug!(%err, "bulk key un-grab reported an error");
-        }
-        for grab in &previous {
-            if let Ok(cookie) = self
+    /// Only the combinations in `grabs` are touched: re-grabbing an unchanged
+    /// combination would briefly release it, and a press in that window is
+    /// routed to the focused client instead of the WM (see
+    /// [`Self::refresh_key_grabs`]). Returns the combinations the server
+    /// confirmed as released, so the caller can update its bookkeeping.
+    fn ungrab_keys(&self, grabs: &[Grab]) -> Vec<Grab> {
+        let mut released = Vec::with_capacity(grabs.len());
+        for grab in grabs {
+            let result = self
                 .conn
                 .ungrab_key(grab.keycode, self.root, grab.modifiers.into())
-                && let Err(err) = cookie.check()
-            {
-                tracing::debug!(keycode = grab.keycode, %err, "un-grabbing a key failed");
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()));
+            match result {
+                Ok(()) => released.push(*grab),
+                Err(err) => tracing::debug!(
+                    keycode = grab.keycode,
+                    modifiers = grab.modifiers,
+                    %err,
+                    "un-grabbing a key failed"
+                ),
             }
         }
+        released
     }
 
-    /// Issue every `GrabKey` of a plan, checking each request.
+    /// Issue the given `GrabKey` requests, checking each one.
     ///
     /// A grab can fail — classically with `BadAccess` when another client
     /// already holds that key combination. That disables exactly one binding,
-    /// so it is logged and the rest keep working.
-    fn issue_grabs(&self, plan: &GrabPlan) {
+    /// so it is logged and the rest keep working. Returns the combinations
+    /// that are now really grabbed.
+    fn issue_grabs(&self, grabs: &[Grab]) -> Vec<Grab> {
+        let mut installed = Vec::with_capacity(grabs.len());
         let mut failed = 0usize;
-        for grab in &plan.grabs {
+        for grab in grabs {
             let result = self
                 .conn
                 .grab_key(
@@ -632,21 +681,26 @@ impl X11Backend {
                 )
                 .map_err(|err| err.to_string())
                 .and_then(|cookie| cookie.check().map_err(|err| err.to_string()));
-            if let Err(err) = result {
-                failed += 1;
-                tracing::warn!(
-                    keycode = grab.keycode,
-                    modifiers = grab.modifiers,
-                    %err,
-                    "could not grab this key combination (another client may hold it)"
-                );
+            match result {
+                Ok(()) => installed.push(*grab),
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        keycode = grab.keycode,
+                        modifiers = grab.modifiers,
+                        %err,
+                        "could not grab this key combination (another client may hold it)"
+                    );
+                }
             }
         }
         tracing::info!(
-            grabs = plan.grabs.len(),
+            grabs = grabs.len(),
+            installed = installed.len(),
             failed,
-            "key grabs installed on the root window"
+            "key grabs updated on the root window"
         );
+        installed
     }
 
     /// Apply a config reload that was published on the shared signal.
@@ -671,6 +725,28 @@ impl X11Backend {
         );
         self.config = config;
         self.refresh_key_grabs();
+    }
+
+    /// Dispatch every event that x11rb has already buffered or can read
+    /// without blocking.
+    ///
+    /// Reply-waiting requests (`GetKeyboardMapping`, `GetProperty`, the
+    /// `.check()` of a grab, …) read *all* available bytes from the socket and
+    /// queue the events they contain inside x11rb. The kernel file descriptor
+    /// is then no longer readable, so a `poll()` that only watches the fd would
+    /// sleep while an event sits in the library's queue. Running this before
+    /// blocking closes that gap.
+    fn drain_pending_events(&mut self) -> Result<(), X11BackendError> {
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(event)) => self.handle_event_safely(&event),
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    tracing::error!(%err, "X11 event stream ended");
+                    return Err(X11BackendError::Stream(err));
+                }
+            }
+        }
     }
 
     /// Run the event loop until the connection dies or the process is killed.
@@ -713,6 +789,11 @@ impl X11Backend {
             loop {
                 self.apply_pending_config();
                 self.reap_children();
+                // `apply_pending_config` can read the keyboard mapping; such a
+                // reply-waiting call may already have pulled events off the
+                // socket into x11rb's queue. Dispatch them before blocking, or
+                // `poll()` would never wake up for them.
+                self.drain_pending_events()?;
 
                 // Block until an fd is ready. Only a child that fell back to
                 // idle reaping needs the loop to wake up periodically.
@@ -734,7 +815,8 @@ impl X11Backend {
                     ));
                 }
 
-                if fds[1].revents & libc::POLLIN != 0 {
+                let wakeup_revents = fds[1].revents;
+                if wakeup_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     // Drain every pending wakeup byte; their content is
                     // irrelevant, only the readability matters.
                     let mut buf = [0u8; 64];
@@ -756,20 +838,23 @@ impl X11Backend {
                     // `apply_pending_config`/`reap_children` run at the top of
                     // the loop, so the reload is applied before the next poll.
                 }
+                if wakeup_revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    // The write end is gone (it lives as long as the backend,
+                    // so this means shutdown). Stop polling the fd, or poll()
+                    // would report the error again and again.
+                    tracing::warn!(
+                        revents = wakeup_revents,
+                        "wakeup socket is gone; IPC reloads will apply on the next X11 event"
+                    );
+                    fds[1].fd = -1;
+                    fds[1].events = 0;
+                    fds[1].revents = 0;
+                }
 
-                if fds[0].revents & libc::POLLIN != 0 {
-                    // Drain all events the server has already sent; otherwise
-                    // `poll` would immediately report the fd readable again.
-                    loop {
-                        match self.conn.poll_for_event() {
-                            Ok(Some(event)) => self.handle_event_safely(&event),
-                            Ok(None) => break,
-                            Err(err) => {
-                                tracing::error!(%err, "X11 event stream ended");
-                                return Err(X11BackendError::Stream(err));
-                            }
-                        }
-                    }
+                if fds[0].revents != 0 {
+                    // Also called for POLLHUP/POLLERR: the read then reports
+                    // the transport error that ends the loop.
+                    self.drain_pending_events()?;
                 }
             }
         }

@@ -66,6 +66,61 @@
   `crates/wm/tests/ipc_e2e.rs`. `xterm_e2e` step 12 now polls IPC windows with
   `STARTUP_TIMEOUT`/`POLL_INTERVAL` instead of a fixed sleep.
 
+## Keybinding regression under the blocking poll loop (fixed 2026-12-11)
+- **Symptom**: with the new `libc::poll` loop, the 8 keybinding tests failed
+  intermittently (different tests per run, 12–40 s of timeouts, "marker never
+  created", "focus never reached"). Reproduced deterministically with
+  `taskset -c 0 cargo test -p i3neu-wm --test keybindings -- --test-threads=1`:
+  2–4 failures per 5 runs on the same box where normal parallel runs passed.
+- **Evidence** (WM `stderr` copied live from the harness's unique capture
+  file, `RUST_LOG=i3neu_wm=debug`): every WM receives two `MappingNotify`
+  events ~25–50 ms after startup (`first_keycode=8 count=248`, then `0/0`).
+  Each one ran `ungrab_all_keys()` → `issue_grabs()`. In failing runs the WM
+  log contains the refresh, but no `keybinding triggered` for the test's first
+  press; the press arrived while the grabs were released.
+- **A/B matrix** (same box, `taskset -c 0`, `--test-threads=1`; the drain is
+  the fix component that dispatches x11rb-buffered events before `poll`):
+
+  | refresh | drain before `poll` | result |
+  |---|---|---|
+  | full `UngrabKey`/`GrabKey` | no (pre-fix) | 2–4 failures / 5 runs |
+  | full `UngrabKey`/`GrabKey` | yes | 5 failures / 6 runs |
+  | delta only | no | 0 failures / 6 runs |
+  | delta only | yes | 0 failures / 5 runs + acceptance 10/10 |
+
+  Also: temporarily skipping the `MappingNotify` refresh entirely was 5/5
+  green. The drain alone does **not** fix the regression; the delta grab alone
+  does. That isolates the cause to the un-grab/re-grab window.
+- **Root cause**: `UngrabKey(AnyKey, AnyModifier)` followed by fresh `GrabKey`
+  requests leaves a window in which the server has no grab for a combination.
+  A press in that window is routed to the focused client (or the root), never
+  to the WM, so the binding is silently lost. The same sequence existed before
+  `7498c5e`; the new loop's timing moved the refresh into the test's first
+  press, which turned the latent race into a reliable regression.
+- **Fix (no test changes)**:
+  1. Track the grabs that are really installed (`installed_grabs`, separate
+     from the desired plan because `GrabKey` can fail with `BadAccess`).
+  2. On refresh, grab only combinations that are new and release only ones
+     that are gone; grab first, release afterwards. An unchanged plan (the
+     normal `MappingNotify` case) issues no X request at all. The bulk
+     `UngrabKey(AnyKey, AnyModifier)` is gone; it could only have removed this
+     client's own grabs, which the delta now does precisely.
+  3. `drain_pending_events()` at the top of each loop iteration dispatches
+     events that a reply-waiting call (`GetKeyboardMapping`, `GetProperty`,
+     grab `.check()`) has already pulled into x11rb's internal queue. Without
+     it, `poll()` can sleep on the fd while an event sits in the queue. This is
+     correctness hardening, not the keybinding fix (delta alone is green).
+  4. `poll()` now also handles `POLLHUP`/`POLLERR`/`POLLNVAL` on the wakeup fd
+     by disabling that fd instead of spinning on the error.
+- Decision: keep `libc::poll` (the `xterm_e2e` gain depends on the blocking
+  loop). A helper reader thread or an X11 `ClientMessage` wakeup is not
+  needed; the socket pair works, and the regression was not in the wakeup
+  mechanism at all.
+- Verification (after the fix): 10/10 keybinding runs green (0.59–0.62 s
+  each), 10/10 `xterm_e2e` runs green, 5/5 full workspace runs green;
+  keybindings back to ~0.6 s parallel / ~2.2 s single-threaded. Numbers per
+  run are in the session report.
+
 ## Xvfb harness quirks found while fixing (WSL/Debian)
 - WSLg occupies display :0, so Xvfb's `-displayfd 2` stderr starts with
   `_XSERVTransSocketUNIXCreateListener: ...` warnings *before* the display
