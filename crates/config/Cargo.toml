@@ -1,0 +1,16 @@
+[package]
+name = "i3neu-config"
+description = "Config model (TOML), parser, validation and fallback logic for the i3-rust window manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+directories = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

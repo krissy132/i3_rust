@@ -1,0 +1,4 @@
+# One line ending everywhere: LF in the repository, no matter what any
+# contributor's core.autocrlf says. This keeps diffs free of phantom
+# whole-file changes (the CRLF noise the Cargo.tomls used to show).
+* text=auto eol=lf

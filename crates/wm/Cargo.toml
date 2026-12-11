@@ -1,0 +1,35 @@
+[package]
+name = "i3neu-wm"
+description = "The window manager binary: x11rb event loop, EWMH, keybindings, CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+i3neu-config = { path = "../config" }
+i3neu-wm-core = { path = "../wm-core" }
+i3neu-protocol = { path = "../protocol" }
+x11rb = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[features]
+# Test-only hooks (e.g. the injected-panic hook in the X11 event loop). Off by
+# default so production and release builds never contain them; the integration
+# tests enable it through the dev-dependency on this package below.
+test-hooks = []
+
+[dev-dependencies]
+# Integration tests drive the WM as a real process against Xvfb and talk to
+# it with an x11rb client and the IPC CLI, so they need the X11 bindings and
+# a property-test library for the layout state machine.
+x11rb = { workspace = true }
+proptest = { workspace = true }
+# Self dev-dependency: enables `test-hooks` while building this package's test
+# targets (including the binary the integration tests spawn), without the
+# feature being active for normal builds.
+i3neu-wm = { path = ".", features = ["test-hooks"] }

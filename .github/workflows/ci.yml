@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The X11 integration tests need a real X server (Xvfb) and a real
+      # terminal client (xterm) — never a mock or an alternative mode: the
+      # tests run the real WM binary against the real X server with real
+      # client processes, so both must be installed here.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xterm
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Compile (including all test targets)
+        run: cargo test --workspace --no-run
+
+      # The two full test runs are independent. A run that skipped the X11
+      # tests (only possible on platforms without X11 support — never on this
+      # runner) must fail: a skipped integration test is not a passed one.
+      - name: Full test suite (run 1 of 2)
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/test-run-1.log
+          ! grep -q "X11-TESTS-SKIPPED" /tmp/test-run-1.log
+          ! grep -q "PERMISSION-TEST-SKIPPED" /tmp/test-run-1.log
+
+      - name: Full test suite (run 2 of 2)
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/test-run-2.log
+          ! grep -q "X11-TESTS-SKIPPED" /tmp/test-run-2.log
+          ! grep -q "PERMISSION-TEST-SKIPPED" /tmp/test-run-2.log
+
+      - name: Release build
+        run: cargo build --workspace --release
+
+      # --all-features includes the wm crate's test-only hooks (they must
+      # compile cleanly too — the integration tests are built with them).
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings

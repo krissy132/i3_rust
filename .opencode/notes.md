@@ -1,0 +1,155 @@
+# Knowledge cache (lazy-coder)
+
+## Xvfb harness quirks found while fixing (WSL/Debian)
+- WSLg occupies display :0, so Xvfb's `-displayfd 2` stderr starts with
+  `_XSERVTransSocketUNIXCreateListener: ...` warnings *before* the display
+  number line. The harness must scan stderr lines for the first parseable
+  number, not read line 1 (on plain Linux/CI the number comes first; both
+  work now).
+- Xvfb socket check: `/tmp/.X11-unix/X<display>` appears once the server is up.
+- WSL drvfs (`/mnt/c`, 9p) currently has a broken chdir(): stat/ls/open work,
+  `cd` (and WSL's own --cd) fail with ENOENT, session-dependent and decaying
+  over time; `wsl --shutdown` only helps briefly. Files created by root under
+  the `uid=1000` mount still appear as kris. Workaround used: robocopy the
+  workspace to `\\wsl.localhost\Debian\home\kris\i3run` (ext4) and run the
+  heavy verification natively there.
+- Test screen size is 1280x720 (matches the fixes.md acceptance table; was
+  1280x1024 before).
+
+## Verified mechanism: cargo feature for integration tests only
+- `[features] test-hooks = []` plus a **self dev-dependency**
+  (`i3neu-wm = { path = ".", features = ["test-hooks"] }`) DOES propagate the
+  feature to the bin target that integration tests spawn: the debug test build
+  of `target/debug/i3neu-wm` contains the hook string; the release build does
+  not (grep count 0). cargo maintainers' advice (cfg(test) doesn't reach
+  integration tests; required-features only disables targets) confirmed by
+  experiment, not by docs.
+
+## Environment
+
+Repo state: i3_neu git HEAD = `992581a` (repaired commit). Uncommitted user work kept:
+`crates/wm/Cargo.toml` (dev-deps x11rb+proptest), `crates/wm/src/x11.rs` (SUBSTRUCTURE_REDIRECT
+added to subscribe mask), untracked `crates/wm/tests/*` (~1200 lines Xvfb harness).
+`x11-flush-fix.patch` does NOT exist anywhere (not on disk, not in i3_neu.zip) — the two
+changes it describes are implemented manually from the description in fixes.md §2.
+
+Root cause of the X11 flush bug (verified in x11rb-0.14.0 registry source):
+`RustConnection::wait_for_raw_event_with_sequence` does NOT flush the write buffer before
+blocking on read (only `wait_for_reply` calls `flush_impl`). So all VoidCookie requests
+issued by event handlers (map_window/configure_window/set_input_focus) stay buffered.
+=> an earlier `.check()`-only attempt flushed the MapRequest (check waits for the error
+reply -> flush) producing mapped-but-1x1 windows; the following configure_window stayed
+buffered. Fix = BOTH `.check()` in subscribe() AND explicit `flush()` after every event.
+
+x11rb 0.14 API facts (verified in registry, not guessed):
+- `CreateWindowAux::override_redirect<I: Into<Option<u32>>>` (Bool32 = u32!) — passing a
+  `bool` fails to compile; use `u32::from(flag)`.
+- `WindowClass::INPUT_OUTPUT` is SCREAMING_CASE (struct with consts, not an enum variant).
+- Window ids must come from `conn.generate_id()`; `0` is not a valid XID.
+- `VoidCookie::check() -> Result<(), ReplyError>`; `Connection::flush() -> Result<(), _>`.
+- `ConnectionExt` must be imported for create_window/change_property/map_window/... .
+- cargo env var for the bin is `CARGO_BIN_EXE_i3neu-wm` (dash kept, not underscore).
+- Cargo docs/maintainers (users.rust-lang.org 40593): `cfg(test)` does NOT apply to
+  integration tests; `required-features` only *disables* a target. Plan for §6 test-hook:
+  cargo feature `test-hooks` (default off) + self dev-dependency enabling it for tests;
+  verify empirically that release keeps it compiled out.
+
+Platform: WSL Debian 2 has Xvfb + cargo + rustc (no xterm) — X11 integration tests can be
+really executed there. Windows box: X11 tests skip via SKIP_MSG.
+
+## Environment
+- Windows dev box, Rust 1.100.1, no X server / Xvfb here.
+- No `gh` CLI; GitHub creds available via git credential manager (user `krissy132`).
+- crates.io versions verified 2026-12-09, match plan.md pins exactly:
+  x11rb 0.14.0, serde 1.0.230, serde_json 1.0.157, toml 1.2.3, thiserror 2.0.21,
+  clap 4.6.10, eframe/egui 0.38.0, tracing 0.1.44, tracing-subscriber 0.3.23,
+  directories 6.0.0, proptest 1.12.0.
+
+## Decisions
+- New code: MIT license; attribution watermark for i3 (BSD-3-Clause, © 2009
+  Michael Stapelberg and contributors) in README + LICENSE.
+- All docs/comments/commits in English (user request), plan.md stays German (user's file).
+- Config: TOML via `toml` crate, action enum internally tagged (`#[serde(tag = "type")]`).
+- wm-core: index/arena-based tree (Vec<Node> + u32 ids), no Rc/RefCell, no x11rb types.
+- X11 runtime work (integration tests, real display) is not possible on this Windows
+  box; wm crate code must still `cargo check` cleanly here. x11rb compiles on Windows
+  (connection setup gated to unix cfg at runtime, compile is fine).
+- IPC: JSON over Unix socket (cfg(unix) for the socket transport; message types are
+  platform-independent and fully testable).
+
+## i3 reference notes (from i3_alt/i3-next, BSD-3)
+- tree_split.c: splitting a container into two creates a new split container,
+  orientation alternates/half-splits; focus moves into the new container.
+- Geometry: children get rect computed from parent rect, split percentage 0.5 default.
+- BadWindow on events is tolerated everywhere; WM never exits on a bad window.
+
+## Phase 1a learnings (wm-core)
+- Arena dealloc MUST set the slot to `None` (tombstone), not just push onto the
+  free list — otherwise live-node counts and invariant checks see stale nodes.
+  (`free.push(id)` alone kept `node_count()` wrong and `check_invariants` failed.)
+- `split_rect` clamps percent to [MIN_PERCENT, MAX_PERCENT] = [0.05, 0.95] and
+  guarantees ≥1 px per child for sizes ≥2 px; children always tile exactly.
+- Rects are derived from the root on demand (`Tree::rects()`), never stored —
+  structure and geometry can never drift apart.
+- Focus-direction neighbor search: lexicographic score (primary distance *1000 +
+  perpendicular distance); iteration order is tree order, so ties are deterministic.
+- `move_window` swaps the two leaf *window ids* (not node positions) — simple and
+  keeps tree structure valid; a later phase may want true i3-style reordering.
+- `check_invariants()` verifies reachability, no cycles, no duplicate windows,
+  focus validity — call it after every mutating op in tests.
+- Test count so far: config 44, wm-core 27 (5 unit + 22 integration incl. proptest).
+
+## Phase 1b/2 learnings (protocol + wm)
+- wm crate is split lib+bin so platform-independent logic (state, request
+  handling, client) is public and testable on Windows; the unix socket
+  server stays cfg(unix)-gated.
+- `handle_request` is a pure fn over `&mut WmState` — the accept loop just
+  feeds it decoded requests from detached per-connection threads.
+- Server robustness: malformed line -> error reply; poisoned state mutex ->
+  `into_inner()` recover; serialization failure -> logged fallback error
+  reply. One bad client can never kill the server.
+- Socket path resolution order: CLI arg -> `$I3NEU_IPC_SOCKET` ->
+  `$XDG_RUNTIME_DIR/i3neu/ipc.sock`; if all None the WM exits asking for
+  `--socket` (no libc/uid fallback, no unsafe).
+- `WmState::reload` uses `load_with_fallback` (user config -> backup ->
+  builtin default) so a broken file can never break the running session.
+- clap: `Cli.command` is `Option<Command>`; `None` == run the WM.
+- Windows gotchas hit: `is_finished` on JoinHandle and `PoisonError::get_mut`
+  are unstable; `Set-Content` rewrote line endings (cargo fmt fixed);
+  clippy flags `const` assertions and redundant same-type casts.
+- Test count so far: config 44, wm-core 27, protocol 14, wm 13. Workspace
+  total 96 tests green; `cargo clippy --workspace --all-targets -D warnings`
+  clean; `cargo fmt --all --check` clean.
+- GitHub: repo `i3_rust` (user krissy132) NOT yet created/pushed. Token via
+  `"protocol=https\nhost=github.com\n\n" | git credential fill` (never print).
+
+## Phase 1b learnings (x11rb backend, session glue)
+- `crates/wm/src/session.rs`: platform-independent `Session` wrapping `Tree` +
+  title map + alternating split orientation; `crates/wm/src/x11.rs`: the only
+  `x11rb` talker. Both compile on Windows (no `#[cfg(unix)]` gating needed —
+  the connection just fails at runtime there).
+- x11rb 0.14 API gotchas (verified in the local registry):
+  - `EventMask` masks combine with `|` at runtime only (`bitmask!` macro, not
+    const fn) — compute the root mask inside `subscribe()`, never in a `const`.
+  - `RustConnection::connect(Option<&str>)` returns `(Self, screen_index)`;
+    `conn.setup().roots[screen]` gives root + pixel size (u16 — cast to u32).
+  - `set_input_focus(revert_to, focus, time)`; there is no `change_active_window`
+    (that's WM hints) — raise focused windows with `configure_window` +
+    `StackMode::ABOVE` instead.
+  - Replies come via `Cookie::reply()` (not `query()`); `VoidCookie` drops
+    errors silently — request failures (e.g. BadWindow) then surface as
+    `Event::Error` in the stream, which is exactly where we tolerate them.
+  - `ErrorKind` lives in `x11rb::protocol` (not `x11_utils`); `X11Error` in
+    `x11rb::x11_utils`. `intern_atom` wants `&[u8]`; `get_property`'s generic
+    type params need concrete atoms (`AtomEnum::STRING`, not `.into()`).
+  - `PropertyNotifyEvent.state != Property::NEW_VALUE` means delete.
+  - `CURRENT_TIME` is re-exported at the `x11rb` crate root.
+- Session layout: first window = tree root, so `next_orientation` starts at
+  `Vertical` — the first *actual* split is horizontal, matching the i3 feel.
+- Focus follows manage: `manage` sets focus to the new window, so
+  `resize(Right)` grows the new window's side — tests must focus explicitly
+  before asserting resize direction.
+- IPC server thread + X11 loop on main thread: server thread is detached
+  (JoinHandle dropped); process exits when the event loop returns.
+- Test count after Phase 1b: config 44 (39+5), wm-core 28 (5+23), protocol 14
+  (6+8), wm 26 (21 lib + 5 bin), gui 0 → workspace 112 green.
