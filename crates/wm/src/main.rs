@@ -124,12 +124,17 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         Some(std::sync::Arc::clone(&reload_signal)),
     );
 
+    // Get the wakeup sender for the IPC thread to wake up the event loop
+    // after a config reload.
+    let wakeup = backend.wakeup_sender();
+
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
     let state = WmState::new(config, config_path)
         .with_session(backend.session_handle())
-        .with_reload_signal(std::sync::Arc::clone(&reload_signal));
+        .with_reload_signal(std::sync::Arc::clone(&reload_signal))
+        .with_wakeup(wakeup);
     std::thread::Builder::new()
         .name("i3neu-ipc".to_owned())
         .spawn(move || {

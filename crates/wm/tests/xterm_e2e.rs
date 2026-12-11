@@ -231,17 +231,24 @@ fn three_real_xterms_tile_the_screen_and_are_reported_over_ipc() {
     }
     #[cfg(unix)]
     {
-        let mut conn =
-            socket::connect(&env.wm.socket).expect("connect to the WM's real IPC socket");
-        let Reply::Windows { windows } =
-            request(&mut conn, &Request::GetWindows { workspace: None })
-        else {
-            panic!("expected a Windows reply from the real IPC socket");
-        };
-        assert!(
-            windows.is_empty(),
-            "the WM still reports windows after the clients exited: {windows:?}"
-        );
+        let deadline = std::time::Instant::now() + common::STARTUP_TIMEOUT;
+        loop {
+            let mut conn =
+                socket::connect(&env.wm.socket).expect("connect to the WM's real IPC socket");
+            let Reply::Windows { windows } =
+                request(&mut conn, &Request::GetWindows { workspace: None })
+            else {
+                panic!("expected a Windows reply from the real IPC socket");
+            };
+            if windows.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the WM still reports windows after the clients exited: {windows:?}"
+            );
+            std::thread::sleep(common::POLL_INTERVAL);
+        }
     }
     assert!(env.wm.alive(), "the WM died after the clients exited");
 

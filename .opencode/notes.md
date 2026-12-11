@@ -7,9 +7,8 @@
   a real xterm window with the configured title appears and is tiled.
 - Orphans deleted: `crates/wm/src/keys.rs` and `crates/wm/src/waker.rs` were never
   declared in `lib.rs` (never compiled) — keys.rs duplicated `keysym.rs`'s logic
-  with different types (u32 vs u16 masks), waker.rs was obsoleted by the polling
-  event loop (`IDLE_POLL_INTERVAL`, 15 ms — an IPC reload is applied on the next
-  iteration, so no wake-up connection is needed).
+  with different types (u32 vs u16 masks). waker.rs was an early wakeup sketch;
+  the mechanism actually used is described under "Event loop" below.
 - Keysym name tables had **drifted** (config accepted F13..F35, KP_*, XF86*,
   Latin-1 supplement, modifier aliases that the wm table rejected → `config
   --check` accepted names the running WM never grabbed). Fixed structurally:
@@ -38,6 +37,34 @@
   pass reaps exited children, so the list tracks live children only).
 - Marker-file spawns (`touch <unique path>`) are the cleanest way to prove a
   keybinding ran a command; marker paths come from `common::unique(tag)`.
+
+## Event loop: blocking `poll()` with a socket-pair wakeup (2026-12-11)
+- The loop no longer wakes every 15 ms (`IDLE_POLL_INTERVAL` removed). It blocks
+  in `libc::poll()` on two fds: the X11 connection (`conn.stream().as_raw_fd()`)
+  and the read end of a `UnixStream::pair()`.
+- IPC reload wakeup: `WmState::with_wakeup` holds the callback from
+  `X11Backend::wakeup_sender()`; `reload()` calls it only after the config was
+  parsed, validated and published on the `ReloadSignal`. The callback writes one
+  byte to the socket pair; the loop drains all bytes and
+  `apply_pending_config()` re-grabs the keys on the next iteration.
+- Why not an X11 `ClientMessage`: `SendEvent` from a second connection to a
+  helper window (tried with `propagate=true` and with the root as target) did not
+  reliably reach the primary connection's event queue, and `EventMask` has no
+  `CLIENT_MESSAGE` variant. A process-local socket pair has no event-mask
+  semantics and needs no X round trip. It costs one `libc` dependency (0.2.191)
+  for `poll(2)`; the single `unsafe` block is the `poll` call itself and is
+  justified in the code.
+- No busy loop: `timeout = -1` unless a spawned child had to fall back to idle
+  reaping (thread creation failed, extremely rare) — then 250 ms.
+- Zombies: every `Spawn`/`Exec` child gets a waiter thread that calls
+  `Child::wait()`, so the exit status is collected the instant the process exits
+  even while the loop is blocked. `reap_children()` remains as the fallback for
+  the (rare) case where the thread cannot be started.
+- Regression tests: `reload_via_ipc_switches_keybindings` (IPC reload changes
+  grabs: new binding works, old one does not) and `no_zombie_processes_after_spawn`
+  (polls `/proc/<pid>/task/<pid>/children`, asserts no `Z` state), both in
+  `crates/wm/tests/ipc_e2e.rs`. `xterm_e2e` step 12 now polls IPC windows with
+  `STARTUP_TIMEOUT`/`POLL_INTERVAL` instead of a fixed sleep.
 
 ## Xvfb harness quirks found while fixing (WSL/Debian)
 - WSLg occupies display :0, so Xvfb's `-displayfd 2` stderr starts with

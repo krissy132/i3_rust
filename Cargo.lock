@@ -322,6 +322,7 @@ dependencies = [
  "i3neu-protocol",
  "i3neu-wm",
  "i3neu-wm-core",
+ "libc",
  "proptest",
  "serde_json",
  "thiserror",

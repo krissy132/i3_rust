@@ -175,17 +175,23 @@ fn wait_for_window_with_title(client: &Client, title: &str) -> Window {
 }
 
 /// Wait until `win` is gone from the root window's children (destroyed).
-fn wait_window_gone(client: &Client, win: Window) {
+///
+/// On timeout the WM's stderr is part of the failure: it distinguishes "the
+/// kill never ran" from "the client ignored the close request" and from a WM
+/// that died or panicked.
+fn wait_window_gone(client: &Client, win: Window, wm: &Wm) {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         if !client.root_children().contains(&win) {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "window {win} was never destroyed (still among {:?})",
-            client.root_children()
-        );
+        if Instant::now() >= deadline {
+            panic!(
+                "window {win} was never destroyed (still among {:?}); WM stderr:\n{}",
+                client.root_children(),
+                wm.stderr()
+            );
+        }
         sleep(POLL_INTERVAL);
     }
 }
@@ -339,7 +345,7 @@ action = { type = "kill" }
 
     // The WM asks the client politely (WM_DELETE_WINDOW); xterm closes its
     // window and exits. Verified through the server, not through internals.
-    wait_window_gone(&env.client, win);
+    wait_window_gone(&env.client, win, &env.wm);
     assert!(env.wm.alive(), "the WM died while closing a window");
     drop(xterm);
 }

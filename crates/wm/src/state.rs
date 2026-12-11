@@ -112,7 +112,6 @@ pub fn reload_from_disk(
 }
 
 /// Everything the IPC server needs to answer requests.
-#[derive(Debug)]
 pub struct WmState {
     /// The currently active configuration.
     pub config: Config,
@@ -125,6 +124,9 @@ pub struct WmState {
     /// Publishes reloads to the X11 event loop. Present only once the backend
     /// is attached (`None` in the pure IPC tests).
     reload_signal: Option<Arc<ReloadSignal>>,
+    /// Optional wakeup callback, called after a successful config reload to
+    /// interrupt the blocking X11 event loop. Provided by the X11 backend.
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WmState {
@@ -135,6 +137,7 @@ impl WmState {
             config_path,
             session: None,
             reload_signal: None,
+            wakeup: None,
         }
     }
 
@@ -147,6 +150,13 @@ impl WmState {
     /// Attach the reload signal so an IPC reload also reaches the X11 grabs.
     pub fn with_reload_signal(mut self, signal: Arc<ReloadSignal>) -> Self {
         self.reload_signal = Some(signal);
+        self
+    }
+
+    /// Attach a wakeup callback to be called after a successful reload.
+    /// This is used by the X11 backend to wake up the blocking event loop.
+    pub fn with_wakeup(mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.wakeup = wakeup;
         self
     }
 
@@ -184,6 +194,10 @@ impl WmState {
         let result = reload_from_disk(&self.config_path, &self.backup_path(), &signal);
         if result.is_ok() {
             self.config = signal.config();
+            // Wake up the X11 event loop so it applies the new config immediately.
+            if let Some(wakeup) = &self.wakeup {
+                wakeup();
+            }
         }
         result
     }

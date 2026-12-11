@@ -99,6 +99,7 @@ Pinned in the workspace `Cargo.toml`; verified against crates.io on 2026-12-09.
 | Crate | Version | Purpose |
 |---|---|---|
 | `x11rb` | 0.14.0 | X11 protocol (pure Rust, no libX11/XCB at runtime) |
+| `libc` | 0.2.191 | `poll(2)` in the event loop (X11 fd + IPC wakeup socket) |
 | `serde` | 1.0.230 | serialization |
 | `serde_json` | 1.0.157 | IPC messages |
 | `toml` | 1.2.3 | config parsing |

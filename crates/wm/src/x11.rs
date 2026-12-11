@@ -18,10 +18,10 @@
 //! [`X11Backend::connect`] fails there with a clear message instead of
 //! pretending to work.
 
+use std::io::{Read, Write};
 use std::panic;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
 use i3neu_config::{Action, Config};
 use i3neu_wm_core::{Direction, Rect};
@@ -57,17 +57,6 @@ const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
 ///
 /// It is zero because a key code of zero is never a valid key code.
 const ANY_KEY: u8 = 0;
-
-/// How long the event loop waits before it re-reads the X11 input when there
-/// is nothing to do.
-///
-/// The X11 connection offers a blocking `wait_for_event`, but it offers no way
-/// to be woken up by anything else — and a config reload that arrives through
-/// the IPC thread has to reach the key grabs *without* waiting for the next
-/// key press. So the loop polls with an idle back-off instead of blocking:
-/// this is a sleep, not a busy-wait, and it bounds reload latency without
-/// burning CPU.
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// One keybinding-triggered resize step, as a share of the screen.
 const RESIZE_STEP: f64 = 0.05;
@@ -109,6 +98,65 @@ struct Atoms {
     net_wm_name: u32,
     wm_protocols: u32,
     delete_window: u32,
+}
+
+/// Wakeup mechanism for the blocking event loop: a Unix socket pair.
+///
+/// The IPC thread holds the write end and writes one byte after it published a
+/// config reload. The event loop polls on both the X11 connection fd and the
+/// read end, so it wakes up immediately instead of busy-waiting. Draining the
+/// read end before polling again keeps the socket from filling up.
+///
+/// Rationale for a socket pair instead of an X11 `ClientMessage`: a
+/// `ClientMessage` is only delivered to clients that selected the matching
+/// event on the target window, and `SendEvent` from a *second* connection to a
+/// helper window did not reliably reach the primary connection's queue. The
+/// socket pair is local to the process, needs no X11 round trip and cannot be
+/// lost to event-mask subtleties.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Wakeup {
+    /// Write end of the socket pair, held by the IPC thread.
+    writer: Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+}
+
+#[cfg(unix)]
+impl Wakeup {
+    /// Create a new wakeup mechanism using a Unix socket pair.
+    fn new() -> std::io::Result<(Self, std::os::unix::net::UnixStream)> {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+        // Non-blocking so a drain after `poll()` can never block even if the
+        // readiness was spurious.
+        reader.set_nonblocking(true)?;
+        let wakeup = Self {
+            writer: Arc::new(std::sync::Mutex::new(writer)),
+        };
+        Ok((wakeup, reader))
+    }
+
+    /// Send a wakeup signal by writing a byte to the socket pair.
+    ///
+    /// Failures are ignored on purpose: a wakeup is only a latency
+    /// optimisation. The reload itself is published through the shared
+    /// [`ReloadSignal`] and is applied at the latest on the next loop
+    /// iteration triggered by any other event.
+    fn wake(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.write(&[1]);
+        }
+    }
+}
+
+/// On platforms without Unix file descriptors the IPC side is not available
+/// (the WM binary only runs against X11, which this workspace treats as
+/// Unix), so the wakeup is a no-op and the loop keeps its polling fallback.
+#[cfg(not(unix))]
+#[derive(Clone)]
+struct Wakeup;
+
+#[cfg(not(unix))]
+impl Wakeup {
+    fn wake(&self) {}
 }
 
 /// Why the backend could not run.
@@ -177,9 +225,15 @@ pub struct X11Backend {
     seen_generation: u64,
     /// The keyboard mapping, lock bits and grab plan of the active config.
     keyboard: Option<Keyboard>,
-    /// Processes started by `Spawn`/`Exec` actions, held so they can be reaped
-    /// (an unreaped child stays a zombie until the WM exits).
+    /// Spawned children kept only for the fallback path where the dedicated
+    /// reaper thread could not be started. Normally empty: every child is
+    /// reaped by its own waiter thread, independent of the event loop.
     spawned: Vec<Child>,
+    /// Wakeup mechanism for the blocking event loop.
+    wakeup: Option<Wakeup>,
+    /// Read end of the wakeup socket pair, used for polling in the event loop.
+    #[cfg(unix)]
+    wakeup_reader: Option<Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>>,
 }
 
 impl X11Backend {
@@ -224,8 +278,24 @@ impl X11Backend {
             seen_generation: 0,
             keyboard: None,
             spawned: Vec::new(),
+            wakeup: None,
+            wakeup_reader: None,
         };
         backend.resolve_atoms();
+
+        // Create the wakeup mechanism (Unix socket pair for polling).
+        #[cfg(unix)]
+        {
+            let (wakeup, reader) = Wakeup::new().map_err(|e| {
+                X11BackendError::SingleInstanceProperty(format!("wakeup creation failed: {e}"))
+            })?;
+            backend.wakeup = Some(wakeup);
+            backend.wakeup_reader = Some(Arc::new(std::sync::Mutex::new(reader)));
+        }
+        #[cfg(not(unix))]
+        {
+            backend.wakeup = Some(Wakeup);
+        }
 
         // Set a solid dark background on the root window so the screen isn't
         // the default X11 stipple pattern. #1e1e2e (RGB 30,30,46) — a dark
@@ -259,6 +329,14 @@ impl X11Backend {
     /// Handle to the shared session, for the IPC server to report on.
     pub fn session_handle(&self) -> Arc<Mutex<Session>> {
         Arc::clone(&self.session)
+    }
+
+    /// Get a wakeup callback for the IPC thread.
+    /// The IPC thread uses this to wake up the event loop after a config reload.
+    pub fn wakeup_sender(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wakeup
+            .clone()
+            .map(|w| Arc::new(move || w.wake()) as Arc<dyn Fn() + Send + Sync>)
     }
 
     /// Install a config: remember it, grab its keybindings on the root window,
@@ -596,22 +674,120 @@ impl X11Backend {
     }
 
     /// Run the event loop until the connection dies or the process is killed.
+    ///
+    /// The loop blocks in `poll()` on two file descriptors:
+    ///
+    /// - the X11 connection, which becomes readable when an event arrives,
+    /// - the wakeup socket pair, written by the IPC thread after a config
+    ///   reload (see [`Wakeup`]).
+    ///
+    /// While the WM is idle it consumes no CPU: there is no periodic sleep or
+    /// poll timeout. The only exception is the fallback path where a spawned
+    /// child could not get a reaper thread; then a bounded timeout lets
+    /// [`Self::reap_children`] collect it.
     pub fn run(&mut self) -> Result<(), X11BackendError> {
-        loop {
-            self.apply_pending_config();
-            match self.conn.poll_for_event() {
-                Ok(Some(event)) => self.handle_event_safely(&event),
-                Ok(None) => {
-                    // Nothing to process right now: reap spawned children and
-                    // wait out the idle back-off before looking again.
-                    self.reap_children();
-                    std::thread::sleep(IDLE_POLL_INTERVAL);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let x11_fd = self.conn.stream().as_raw_fd();
+            let wakeup_fd = self
+                .wakeup_reader
+                .as_ref()
+                .and_then(|reader| reader.lock().ok().map(|reader| reader.as_raw_fd()))
+                .unwrap_or(-1);
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: x11_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wakeup_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            loop {
+                self.apply_pending_config();
+                self.reap_children();
+
+                // Block until an fd is ready. Only a child that fell back to
+                // idle reaping needs the loop to wake up periodically.
+                let timeout = if self.spawned.is_empty() { -1 } else { 250 };
+
+                // SAFETY: `fds` is a valid, initialized two-element `pollfd`
+                // array; `poll` only reads and writes its elements during the
+                // call, and the pointer stays valid for exactly that long.
+                let ready =
+                    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue; // a signal interrupted poll(); just retry
+                    }
+                    tracing::error!(%err, "poll failed");
+                    return Err(X11BackendError::Stream(
+                        x11rb::errors::ConnectionError::from(err),
+                    ));
                 }
-                Err(err) => {
-                    // Transport-level failure (connection closed, I/O error):
-                    // nothing sensible is left to do — report and stop.
-                    tracing::error!(%err, "X11 event stream ended");
-                    return Err(X11BackendError::Stream(err));
+
+                if fds[1].revents & libc::POLLIN != 0 {
+                    // Drain every pending wakeup byte; their content is
+                    // irrelevant, only the readability matters.
+                    let mut buf = [0u8; 64];
+                    if let Some(reader) = &self.wakeup_reader
+                        && let Ok(mut reader) = reader.lock()
+                    {
+                        loop {
+                            match reader.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(err) => {
+                                    tracing::warn!(%err, "could not drain the wakeup socket");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // `apply_pending_config`/`reap_children` run at the top of
+                    // the loop, so the reload is applied before the next poll.
+                }
+
+                if fds[0].revents & libc::POLLIN != 0 {
+                    // Drain all events the server has already sent; otherwise
+                    // `poll` would immediately report the fd readable again.
+                    loop {
+                        match self.conn.poll_for_event() {
+                            Ok(Some(event)) => self.handle_event_safely(&event),
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::error!(%err, "X11 event stream ended");
+                                return Err(X11BackendError::Stream(err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            // X11 support in this workspace is Unix-only in practice; keep the
+            // loop compiling elsewhere with the original polling fallback.
+            loop {
+                self.apply_pending_config();
+                self.reap_children();
+                match self.conn.poll_for_event() {
+                    Ok(Some(event)) => self.handle_event_safely(&event),
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                    Err(err) => {
+                        tracing::error!(%err, "X11 event stream ended");
+                        return Err(X11BackendError::Stream(err));
+                    }
                 }
             }
         }
@@ -912,24 +1088,54 @@ impl X11Backend {
         }
     }
 
-    /// Remember a spawned child so it gets reaped when it exits.
+    /// Reap a spawned child on a dedicated waiter thread.
     ///
-    /// There is deliberately no cap on the number of tracked children: the
-    /// list holds the *live* children, and every idle pass reaps the exited
-    /// ones, so it shrinks back on its own. Dropping a handle instead (to
-    /// bound the list) would leave a zombie behind — the very thing this
-    /// tracking exists to prevent.
+    /// The event loop blocks in `poll()` without a timeout while the WM is
+    /// idle, so a child that exits between two X11 events would stay a zombie
+    /// until some unrelated event arrived. `Child::wait()` on a small thread
+    /// collects the exit status the moment the process exits, independent of
+    /// the event loop.
+    ///
+    /// If the thread cannot be started (resource exhaustion), the child stays
+    /// in `spawned`; [`Self::reap_children`] then collects it on the next loop
+    /// iteration, and the loop uses a bounded poll timeout while such a
+    /// fallback child exists.
     fn track_child(&mut self, child: Child) {
-        self.spawned.push(child);
+        let pid = child.id();
+        // The thread takes the child out of the slot. If spawning the thread
+        // fails, the slot still owns the handle, so it is never leaked and can
+        // still be reaped.
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name(format!("i3neu-reap-{pid}"))
+            .spawn(move || {
+                let child = thread_slot.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(mut child) = child {
+                    match child.wait() {
+                        Ok(status) => tracing::debug!(pid, %status, "spawned command exited"),
+                        Err(err) => tracing::warn!(%err, pid, "could not reap a spawned command"),
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            tracing::warn!(
+                %err,
+                pid,
+                "could not start a child reaper; falling back to idle reaping"
+            );
+            if let Some(child) = slot.lock().ok().and_then(|mut slot| slot.take()) {
+                self.spawned.push(child);
+            }
+        }
     }
 
-    /// Reap the spawned children that have exited.
+    /// Reap spawned children that have exited (fallback path).
     ///
-    /// A child whose exit status is never collected stays a zombie for the
-    /// rest of the WM's lifetime, so this runs on every idle pass. The handle
-    /// of an exited child is closed with an explicit `wait()` (which reads
-    /// back the status `try_wait()` already collected) — a `Child` dropped
-    /// without ever being waited on is exactly the zombie case.
+    /// Normally every child is already reaped by its own waiter thread and
+    /// this is a no-op. It only does work for a child whose reaper thread
+    /// could not be started — keeping that child out of the zombie state is
+    /// still guaranteed, just on the next loop iteration instead of instantly.
     fn reap_children(&mut self) {
         let mut index = 0;
         while index < self.spawned.len() {
