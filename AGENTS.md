@@ -94,10 +94,17 @@ The window tree (structure, split ratios, focus) and the session policy state
   back to `data_local_dir()`), overridable with `--state` or
   `$I3NEU_STATE_PATH`. Tests always pass `--state` so they never touch a real
   home directory.
-- Format: versioned JSON `{ version, session_token, next_orientation, tree }`.
-  The tree snapshot is a flat arena with tagged nodes (`leaf`/`split`) and its
-  own `SNAPSHOT_VERSION`. Rects and the screen area are **not** persisted;
-  they are derived from the current screen on restore.
+- Format: versioned JSON. Two versions exist:
+  - **Version 1** (pre-workspaces): `{ version: 1, session_token, next_orientation, tree }`.
+  - **Version 2** (workspaces): `{ version: 2, session_token, current_workspace, workspaces: HashMap<u32, TreeSnapshot>, workspace_policies: HashMap<u32, WorkspacePolicyState> }`.
+    The tree snapshot is a flat arena with tagged nodes (`leaf`/`split`) and its
+    own `SNAPSHOT_VERSION`. Rects and the screen area are **not** persisted;
+    they are derived from the current screen on restore.
+- **Migration**: On startup, `load_state` reads version 1 files and migrates them
+  to version 2: the single tree becomes workspace 1, `current_workspace = 1`,
+  and `next_orientation` becomes the policy for workspace 1. The migrated state
+  is then validated like any version 2 file. Unknown/newer versions are rejected
+  (the WM starts with an empty session, warning logged, file quarantined).
 - Restore only happens on the **same X server**: a random `_I3NEU_SESSION_TOKEN`
   property on the root window scopes window ids to one server lifetime. A state
   file with a different token belongs to another server and is ignored (fresh

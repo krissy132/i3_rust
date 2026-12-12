@@ -151,10 +151,15 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
-    let state = WmState::new(config, config_path)
+    let mut state = WmState::new(config, config_path)
         .with_session(backend.session_handle())
         .with_reload_signal(std::sync::Arc::clone(&reload_signal))
         .with_wakeup(wakeup);
+    // Give the action receiver to the X11 backend so it can process actions
+    // from the IPC thread on the X11 thread.
+    if let Some(receiver) = state.take_action_receiver() {
+        backend.set_action_receiver(receiver);
+    }
     std::thread::Builder::new()
         .name("i3neu-ipc".to_owned())
         .spawn(move || {

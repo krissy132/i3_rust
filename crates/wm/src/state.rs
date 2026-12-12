@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use i3neu_config::Config;
@@ -111,6 +112,22 @@ pub fn reload_from_disk(
     }
 }
 
+/// An action that needs to be performed on the X11 side.
+///
+/// The IPC thread pushes these to the action channel; the X11 event loop
+/// processes them at the top of each iteration. This ensures that X11
+/// operations (window mapping/unmapping, focus changes, layout) happen on
+/// the X11 thread, not the IPC thread.
+#[derive(Debug, Clone)]
+pub enum X11Action {
+    /// Focus a window. If on a different workspace, switch to that workspace first.
+    FocusWindow { window_id: u32 },
+    /// Switch to a workspace.
+    SwitchWorkspace { number: u32 },
+    /// Move the focused window to a workspace.
+    MoveWindowToWorkspace { number: u32 },
+}
+
 /// Everything the IPC server needs to answer requests.
 pub struct WmState {
     /// The currently active configuration.
@@ -126,18 +143,25 @@ pub struct WmState {
     reload_signal: Option<Arc<ReloadSignal>>,
     /// Optional wakeup callback, called after a successful config reload to
     /// interrupt the blocking X11 event loop. Provided by the X11 backend.
-    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Channel for sending X11 actions from the IPC thread to the X11 event loop.
+    action_sender: Option<mpsc::Sender<X11Action>>,
+    /// Receiver for X11 actions, held by the X11 event loop.
+    action_receiver: Option<mpsc::Receiver<X11Action>>,
 }
 
 impl WmState {
     /// Create a state from an already-loaded config.
     pub fn new(config: Config, config_path: PathBuf) -> Self {
+        let (action_sender, action_receiver) = mpsc::channel();
         Self {
             config,
             config_path,
             session: None,
             reload_signal: None,
             wakeup: None,
+            action_sender: Some(action_sender),
+            action_receiver: Some(action_receiver),
         }
     }
 
@@ -158,6 +182,17 @@ impl WmState {
     pub fn with_wakeup(mut self, wakeup: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         self.wakeup = wakeup;
         self
+    }
+
+    /// Get the sender for X11 actions (for the IPC thread).
+    pub fn action_sender(&self) -> Option<mpsc::Sender<X11Action>> {
+        self.action_sender.clone()
+    }
+
+    /// Take the receiver for X11 actions (for the X11 event loop).
+    /// This can only be called once.
+    pub fn take_action_receiver(&mut self) -> Option<mpsc::Receiver<X11Action>> {
+        self.action_receiver.take()
     }
 
     /// The config that is currently in force.

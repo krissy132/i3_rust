@@ -14,10 +14,31 @@ use common::{
     Client, SCREEN_H, SCREEN_W, SKIP_MSG, Wm, Xvfb, keycode_for_keysym, super_modifier, tap_keys,
     unique, wait_state,
 };
+#[cfg(unix)]
+use i3neu_protocol::socket;
+#[cfg(unix)]
+use i3neu_protocol::{Reply, Request};
 use i3neu_wm_core::Rect;
 
 /// The full screen, as a rect.
 const FULL: Rect = Rect::new(0, 0, SCREEN_W, SCREEN_H);
+
+/// Send one request and read the (single) reply.
+#[cfg(unix)]
+fn request(conn: &mut socket::Conn, request: &Request) -> Reply {
+    let json = serde_json::to_string(request).expect("encode request");
+    conn.write_line(&json).expect("write request");
+    let line = conn
+        .read_line()
+        .expect("read reply")
+        .expect("server closed without answering");
+    decode_reply(&line).expect("server sent a malformed reply")
+}
+
+#[cfg(unix)]
+fn decode_reply(line: &str) -> Result<Reply, serde_json::Error> {
+    serde_json::from_str(line)
+}
 
 /// X11 keysyms used by the persistence scenarios.
 const XK_LEFT: u32 = 0xff51;
@@ -354,4 +375,69 @@ fn unwritable_state_location_is_reported_but_not_fatal() {
 
     let _ = fs::remove_file(&blocker);
     let _ = std::fs::remove_file(&state);
+}
+
+#[cfg(unix)]
+/// With a valid snapshot, unknown unmapped windows should NOT be adopted.
+/// They should remain unmanaged and unmapped. Only windows known to the
+/// snapshot (on hidden workspaces) should be restored.
+#[test]
+fn unknown_unmapped_window_not_adopted_with_valid_snapshot() {
+    let Some(xvfb) = Xvfb::start() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let client = Client::connect(&xvfb);
+    let config = common::hermetic_config();
+    let state_dir = StateDir::new("unknown-unmapped");
+    let state = state_dir.file();
+
+    // First WM: create three windows (matching the working test pattern)
+    let mut wm1 = Wm::start_with_state(&xvfb, Some(&config), &state);
+    let win1 = client.create_window("known-window-1", false);
+    client.map_window(win1);
+    let win2 = client.create_window("known-window-2", false);
+    client.map_window(win2);
+    let win3 = client.create_window("known-window-3", false);
+    client.map_window(win3);
+    let _ = client.wait_tiles(&[win1, win2, win3]);
+    wait_for_windows(&state, 3);
+
+    // Kill the first WM
+    wm1.kill_forcibly();
+    assert!(!wm1.alive());
+
+    // Create an UNKNOWN unmapped window (not in the snapshot)
+    let unknown_win = client.create_window("unknown-unmapped", false);
+    // Do NOT map it - it stays unmapped
+    assert!(!client.is_mapped(unknown_win));
+
+    // Start second WM with the same state file
+    let mut wm2 = Wm::start_with_state(&xvfb, Some(&config), &state);
+    assert!(wm2.alive());
+
+    // The known windows should be restored and mapped
+    assert!(client.is_mapped(win1));
+    assert!(client.is_mapped(win2));
+    assert!(client.is_mapped(win3));
+    // Give time for layout to settle (geometry bug is tracked separately)
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // The unknown unmapped window should NOT be adopted - it should remain unmapped
+    assert!(
+        !client.is_mapped(unknown_win),
+        "unknown unmapped window was adopted but should not have been"
+    );
+
+    // The unknown window should not be in the managed windows list
+    let mut conn = socket::connect(&wm2.socket).expect("connect to IPC socket");
+    let Reply::Windows { windows } = request(&mut conn, &Request::GetWindows { workspace: None })
+    else {
+        panic!("expected Windows reply")
+    };
+    let managed_ids: Vec<u32> = windows.iter().map(|w| w.window_id).collect();
+    assert!(
+        !managed_ids.contains(&unknown_win),
+        "unknown unmapped window appears in managed list"
+    );
 }

@@ -58,7 +58,7 @@ impl Default for WorkspaceState {
 
 impl WorkspaceState {
     /// A new workspace state tiling the given screen area, with no windows yet.
-    fn new(screen: Rect) -> Self {
+    pub(crate) fn new(screen: Rect) -> Self {
         Self {
             tree: Tree::with_screen(screen),
             titles: HashMap::new(),
@@ -76,27 +76,27 @@ impl WorkspaceState {
     }
 
     /// The underlying tree, for snapshots.
-    fn tree(&self) -> &Tree {
+    pub(crate) fn tree(&self) -> &Tree {
         &self.tree
     }
 
     /// Orientation that the next window insertion will use.
-    fn next_orientation(&self) -> Orientation {
+    pub fn next_orientation(&self) -> Orientation {
         self.next_orientation
     }
 
     /// The screen area currently being tiled.
-    fn screen(&self) -> Rect {
+    pub fn screen(&self) -> Rect {
         self.tree.screen()
     }
 
     /// Change the tiled screen area (e.g. after a resolution change).
-    fn set_screen(&mut self, screen: Rect) {
+    pub(crate) fn set_screen(&mut self, screen: Rect) {
         self.tree.set_screen(screen);
     }
 
     /// Start managing a window: insert it into the layout and record its title.
-    fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
+    pub(crate) fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
         let title = title.into();
         if self.is_managed(id) {
             // Already managed: refresh the title and treat as success. This is
@@ -116,61 +116,61 @@ impl WorkspaceState {
     }
 
     /// Stop managing a window: remove it from the layout and forget its title.
-    fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
+    pub(crate) fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
         self.titles.remove(&id);
         self.tree.close(WindowId(id))
     }
 
     /// Update the title of a managed window. No-op if it is not managed.
-    fn set_title(&mut self, id: u32, title: impl Into<String>) {
+    pub(crate) fn set_title(&mut self, id: u32, title: impl Into<String>) {
         if self.is_managed(id) {
             self.titles.insert(id, title.into());
         }
     }
 
     /// The title of a managed window, if any.
-    fn title(&self, id: u32) -> Option<&str> {
+    pub fn title(&self, id: u32) -> Option<&str> {
         self.titles.get(&id).map(String::as_str)
     }
 
     /// True if the window is currently managed.
-    fn is_managed(&self, id: u32) -> bool {
+    pub fn is_managed(&self, id: u32) -> bool {
         self.tree.contains_window(WindowId(id))
     }
 
     /// The focused window, if any.
-    fn focused(&self) -> Option<u32> {
+    pub fn focused(&self) -> Option<u32> {
         self.tree.focused_window().map(|w| w.0)
     }
 
     /// Focus a managed window.
-    fn focus(&mut self, id: u32) -> Result<(), CoreError> {
+    pub(crate) fn focus(&mut self, id: u32) -> Result<(), CoreError> {
         self.tree.focus_window(WindowId(id))
     }
 
     /// Move focus to the nearest window in the given direction.
-    fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
+    pub(crate) fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
         self.tree.focus_direction(direction)
     }
 
     /// Move a window towards the given direction (swaps it with the nearest
     /// window there). Focus follows the moved window.
-    fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
+    pub(crate) fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
         self.tree.move_window(WindowId(id), direction)
     }
 
     /// Resize the container holding the focused window by `delta`.
-    fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
+    pub(crate) fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
         self.tree.resize(direction, delta)
     }
 
     /// All managed window ids, in tree order.
-    fn managed_ids(&self) -> Vec<u32> {
+    pub fn managed_ids(&self) -> Vec<u32> {
         self.tree.windows().into_iter().map(|w| w.0).collect()
     }
 
     /// The layout to apply: `(window id, rect)` in tree order.
-    fn layout(&self) -> Vec<(u32, Rect)> {
+    pub fn layout(&self) -> Vec<(u32, Rect)> {
         self.tree
             .rects()
             .into_iter()
@@ -179,7 +179,7 @@ impl WorkspaceState {
     }
 
     /// The tiled rect of a single managed window, if any.
-    fn rect(&self, id: u32) -> Option<Rect> {
+    pub fn rect(&self, id: u32) -> Option<Rect> {
         self.layout()
             .into_iter()
             .find(|(window, _)| *window == id)
@@ -188,12 +188,12 @@ impl WorkspaceState {
 
     /// Verify all layout invariants (no cycles, no duplicate/lost windows,
     /// focus valid). Cheap; safe to call after every mutation in debug builds.
-    fn check_invariants(&self) -> Result<(), CoreError> {
+    pub fn check_invariants(&self) -> Result<(), CoreError> {
         self.tree.check_invariants()
     }
 
     /// A snapshot of this workspace's tree.
-    fn snapshot(&self) -> i3neu_wm_core::TreeSnapshot {
+    pub(crate) fn snapshot(&self) -> i3neu_wm_core::TreeSnapshot {
         self.tree.snapshot()
     }
 }
@@ -241,18 +241,21 @@ impl Session {
 
     /// Get a reference to the current workspace.
     fn current(&self) -> &WorkspaceState {
-        self.workspaces.get(&self.current_workspace).unwrap()
+        self.workspaces
+            .get(&self.current_workspace)
+            .expect("current_workspace invariant: workspace must exist")
     }
 
     /// Get a mutable reference to a workspace, creating it if it doesn't exist.
     fn workspace_mut(&mut self, number: u32) -> &mut WorkspaceState {
+        let screen = self.screen();
         self.workspaces
             .entry(number)
-            .or_insert_with(|| WorkspaceState::new(Rect::default()))
+            .or_insert_with(|| WorkspaceState::new(screen))
     }
 
     /// Get a reference to a workspace.
-    fn workspace(&self, number: u32) -> Option<&WorkspaceState> {
+    pub fn workspace(&self, number: u32) -> Option<&WorkspaceState> {
         self.workspaces.get(&number)
     }
 
@@ -290,9 +293,10 @@ impl Session {
     pub fn switch_workspace(&mut self, number: u32) -> u32 {
         let previous = self.current_workspace;
         if number != previous {
-            self.current_workspace = number;
-            // Ensure the workspace exists (created lazily on first access)
+            // Ensure the workspace exists (created lazily on first access) using
+            // the current screen size before we switch the current workspace.
             let _ = self.workspace_mut(number);
+            self.current_workspace = number;
         }
         previous
     }
@@ -302,8 +306,15 @@ impl Session {
     // ------------------------------------------------------------------
 
     /// Start managing a window: insert it into the current workspace's layout
-    /// and record its title.
+    /// and record its title. If the window is already managed (on any workspace),
+    /// only the title is refreshed on the current workspace.
     pub fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
+        let title = title.into();
+        if self.is_managed(id) {
+            // Already managed somewhere: refresh the title on the current workspace.
+            self.current_mut().set_title(id, title);
+            return Ok(());
+        }
         self.current_mut().manage(id, title)
     }
 
@@ -387,12 +398,14 @@ impl Session {
         // Get the window's title before removing it
         let title = source_ws
             .as_ref()
-            .unwrap()
+            .expect("source workspace must exist")
             .title(window)
             .map(|s| s.to_owned());
 
         // Remove from source workspace
-        source_ws.unwrap().unmanage(window)?;
+        source_ws
+            .expect("source workspace must exist")
+            .unmanage(window)?;
 
         // Add to target workspace
         self.workspace_mut(target)
@@ -786,5 +799,199 @@ mod tests {
         assert_eq!(s.next_orientation(1), Orientation::Vertical);
         assert_eq!(s.next_orientation(2), Orientation::Horizontal);
         assert_eq!(s.current_next_orientation(), Orientation::Vertical);
+    }
+
+    // Property tests using proptest
+    #[cfg(test)]
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        // Strategy for generating valid window IDs (non-zero u32)
+        fn window_id() -> impl Strategy<Value = u32> {
+            1u32..1000
+        }
+
+        // Strategy for workspace numbers (1-99)
+        fn workspace_num() -> impl Strategy<Value = u32> {
+            1u32..=99
+        }
+
+        // Strategy for directions
+        fn direction() -> impl Strategy<Value = Direction> {
+            prop_oneof![
+                Just(Direction::Left),
+                Just(Direction::Right),
+                Just(Direction::Up),
+                Just(Direction::Down),
+            ]
+        }
+
+        // A sequence of operations to apply to a session
+        #[derive(Debug, Clone)]
+        enum Op {
+            Manage(u32),
+            Unmanage(u32),
+            SwitchWorkspace(u32),
+            MoveToWorkspace(u32, u32),
+            Focus(u32),
+            FocusDir(Direction),
+            MoveDir(u32, Direction),
+            Resize(Direction),
+        }
+
+        fn arbitrary_op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                window_id().prop_map(Op::Manage),
+                window_id().prop_map(Op::Unmanage),
+                workspace_num().prop_map(Op::SwitchWorkspace),
+                (window_id(), workspace_num()).prop_map(|(w, ws)| Op::MoveToWorkspace(w, ws)),
+                window_id().prop_map(Op::Focus),
+                direction().prop_map(Op::FocusDir),
+                (window_id(), direction()).prop_map(|(w, d)| Op::MoveDir(w, d)),
+                direction().prop_map(Op::Resize),
+            ]
+        }
+
+        fn op_sequence() -> impl Strategy<Value = Vec<Op>> {
+            prop::collection::vec(arbitrary_op(), 0..50)
+        }
+
+        proptest! {
+            #[test]
+            fn session_invariants_hold_after_random_operations(ops in op_sequence()) {
+                let mut s = Session::new(Rect::new(0, 0, 1280, 720));
+                let mut managed_windows: std::collections::HashSet<u32> = std::collections::HashSet::new();
+                let mut window_to_workspace: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+
+                for op in ops {
+                    match op {
+                        Op::Manage(id) => {
+                            let was_managed = s.is_managed(id);
+                            let _ = s.manage(id, "test");
+                            managed_windows.insert(id);
+                            // manage() is idempotent: if the window was already managed,
+                            // it stays on its original workspace and only the title is refreshed.
+                            if !was_managed {
+                                window_to_workspace.insert(id, s.current_workspace());
+                            }
+                        }
+                        Op::Unmanage(id) => {
+                            let _ = s.unmanage(id);
+                            managed_windows.remove(&id);
+                            window_to_workspace.remove(&id);
+                        }
+                        Op::SwitchWorkspace(num) => {
+                            let _ = s.switch_workspace(num);
+                        }
+                        Op::MoveToWorkspace(window, target) => {
+                            if managed_windows.contains(&window) {
+                                let _ = s.move_window_to_workspace(window, target);
+                                window_to_workspace.insert(window, target);
+                            }
+                        }
+                        Op::Focus(id) => {
+                            if managed_windows.contains(&id) && window_to_workspace.get(&id) == Some(&s.current_workspace()) {
+                                let _ = s.focus(id);
+                            }
+                        }
+                        Op::FocusDir(dir) => {
+                            if s.focused().is_some() {
+                                let _ = s.focus_direction(dir);
+                            }
+                        }
+                        Op::MoveDir(id, dir) => {
+                            if managed_windows.contains(&id) && window_to_workspace.get(&id) == Some(&s.current_workspace()) {
+                                let _ = s.move_window(id, dir);
+                            }
+                        }
+                        Op::Resize(dir) => {
+                            if s.focused().is_some() {
+                                let _ = s.resize(dir, 0.05);
+                            }
+                        }
+                    }
+                    // Invariants must hold after every operation
+                    s.check_invariants().unwrap();
+
+                    // Every managed window is in exactly one workspace
+                    let mut all_windows = std::collections::HashSet::new();
+                    for ws_num in s.workspace_numbers() {
+                        for id in s.managed_ids_on_workspace(ws_num) {
+                            if all_windows.contains(&id) {
+                                prop_assert!(false, "window appears in multiple workspaces");
+                            }
+                            all_windows.insert(id);
+                            if window_to_workspace.get(&id) != Some(&ws_num) {
+                                prop_assert!(false, "window workspace mismatch");
+                            }
+                        }
+                    }
+                    prop_assert_eq!(all_windows, managed_windows.clone(), "managed windows mismatch");
+
+                    // No empty non-current workspace persists
+                    for ws_num in s.workspace_numbers() {
+                        if ws_num != s.current_workspace()
+                            && s.managed_ids_on_workspace(ws_num).is_empty()
+                        {
+                            prop_assert!(false, "empty non-current workspace persists");
+                        }
+                    }
+
+                    // Valid focus per workspace: if current workspace has windows, focus is one of them
+                    if let Some(focused) = s.focused() {
+                        prop_assert!(managed_windows.contains(&focused), "focused window not managed");
+                        prop_assert_eq!(window_to_workspace.get(&focused), Some(&s.current_workspace()), "focused window not on current workspace");
+                    }
+                }
+            }
+
+            #[test]
+            fn snapshot_roundtrip_preserves_state(ops in op_sequence()) {
+                let mut s1 = Session::new(Rect::new(0, 0, 1280, 720));
+                for op in ops {
+                    match op {
+                        Op::Manage(id) => { let _ = s1.manage(id, "test"); }
+                        Op::Unmanage(id) => { let _ = s1.unmanage(id); }
+                        Op::SwitchWorkspace(num) => { let _ = s1.switch_workspace(num); }
+                        Op::MoveToWorkspace(window, target) => { let _ = s1.move_window_to_workspace(window, target); }
+                        Op::Focus(id) => { let _ = s1.focus(id); }
+                        Op::FocusDir(dir) => { let _ = s1.focus_direction(dir); }
+                        Op::MoveDir(id, dir) => { let _ = s1.move_window(id, dir); }
+                        Op::Resize(dir) => { let _ = s1.resize(dir, 0.05); }
+                    }
+                    s1.check_invariants().unwrap();
+                }
+
+                let snapshots = s1.snapshot_all();
+                let current_ws = s1.current_workspace();
+                let policies: std::collections::HashMap<u32, Orientation> = s1.workspace_numbers()
+                    .into_iter()
+                    .map(|n| (n, s1.next_orientation(n)))
+                    .collect();
+
+                // Restore
+                let mut workspaces = std::collections::HashMap::new();
+                for (num, snap) in snapshots {
+                    let tree = Tree::from_snapshot(&snap, Rect::new(0, 0, 1280, 720)).unwrap();
+                    let next_orient = policies.get(&num).copied().unwrap_or(Orientation::Vertical);
+                    workspaces.insert(num, WorkspaceState::restored(tree, next_orient));
+                }
+                let s2 = Session::restored(workspaces, current_ws);
+                s2.check_invariants().unwrap();
+
+                // Compare
+                prop_assert_eq!(s2.current_workspace(), s1.current_workspace());
+                prop_assert_eq!(s2.workspace_numbers(), s1.workspace_numbers());
+                for ws_num in s1.workspace_numbers() {
+                    prop_assert_eq!(s2.managed_ids_on_workspace(ws_num), s1.managed_ids_on_workspace(ws_num));
+                    prop_assert_eq!(s2.next_orientation(ws_num), s1.next_orientation(ws_num));
+                    let layout1 = s1.workspace(ws_num).unwrap().layout();
+                    let layout2 = s2.workspace(ws_num).unwrap().layout();
+                    prop_assert_eq!(layout2, layout1);
+                    prop_assert_eq!(s2.workspace(ws_num).unwrap().focused(), s1.workspace(ws_num).unwrap().focused());
+                }
+            }
+        }
     }
 }

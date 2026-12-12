@@ -20,9 +20,6 @@ use std::path::Path;
 use crate::session::Session;
 use crate::state::WmState;
 
-/// The single workspace of Phase 1b: everything tiles onto screen "1".
-const WORKSPACE_NAME: &str = "1";
-
 /// Handle one request against the current state.
 ///
 /// Pure: no I/O beyond the config re-read performed by [`WmState::reload`].
@@ -40,7 +37,7 @@ pub fn handle_request(state: &mut WmState, request: Request) -> Reply {
         Request::GetWindows { workspace } => Reply::Windows {
             windows: windows(state, workspace.as_deref()),
         },
-        Request::FocusWindow { .. } => not_yet("focus_window"),
+        Request::FocusWindow { window_id } => focus_window(state, window_id),
         Request::MoveWindow { .. } => not_yet("move_window"),
         Request::ResizeWindow { .. } => not_yet("resize_window"),
         Request::ReloadConfig => match state.reload() {
@@ -64,49 +61,116 @@ fn not_yet(feature: &str) -> Reply {
     )
 }
 
-/// The workspace list as seen by clients: one entry while the X11 backend is
-/// active, empty otherwise (an honest "no backend yet").
+/// The workspace list as seen by clients: all workspaces that have windows
+/// or are the current one, sorted numerically.
 fn workspaces(state: &WmState) -> Vec<WorkspaceInfo> {
     let Some(session) = state.session.as_ref() else {
         return Vec::new();
     };
     let session = lock_session(session);
-    vec![WorkspaceInfo {
-        name: WORKSPACE_NAME.to_owned(),
-        focused: true,
-        urgent: false,
-        window_count: session.managed_ids().len() as u32,
-        rect: rect_info(&session.screen()),
-    }]
+    let current = session.current_workspace();
+    let numbers = session.workspace_numbers();
+    numbers
+        .into_iter()
+        .filter_map(|num| {
+            session.workspace(num).map(|ws| WorkspaceInfo {
+                name: num.to_string(),
+                focused: num == current,
+                urgent: false,
+                window_count: ws.managed_ids().len() as u32,
+                rect: rect_info(&ws.screen()),
+            })
+        })
+        .collect()
 }
 
 /// The managed windows as seen by clients, optionally filtered by workspace
-/// name. `None` means all workspaces; a name other than the only workspace
-/// yields an empty list.
+/// name. `None` means all workspaces; an unknown or unparsable name yields
+/// an empty list.
 fn windows(state: &WmState, workspace: Option<&str>) -> Vec<WindowInfo> {
     let Some(session) = state.session.as_ref() else {
         return Vec::new();
     };
-    if !workspace.is_none_or(|name| name == WORKSPACE_NAME) {
-        return Vec::new();
-    }
     let session = lock_session(session);
     let focused = session.focused();
-    session
-        .layout()
-        .into_iter()
-        .map(|(id, rect)| WindowInfo {
-            window_id: id,
-            name: session.title(id).unwrap_or_default().to_owned(),
-            // Window class is not tracked yet; the field stays honestly empty.
-            window_class: String::new(),
-            workspace: WORKSPACE_NAME.to_owned(),
-            focused: focused == Some(id),
-            urgent: false,
-            floating: false,
-            rect: rect_info(&rect),
-        })
-        .collect()
+
+    // If a workspace filter is given, parse it as a number.
+    // If parsing fails, return empty list (unknown/unparsable name).
+    let filter_ws = match workspace {
+        Some(name) => match name.parse::<u32>() {
+            Ok(num) => Some(num),
+            Err(_) => return Vec::new(),
+        },
+        None => None,
+    };
+
+    let mut result = Vec::new();
+    for num in session.workspace_numbers() {
+        if let Some(filter) = filter_ws
+            && num != filter
+        {
+            continue;
+        }
+        if let Some(ws) = session.workspace(num) {
+            for (id, rect) in ws.layout() {
+                result.push(WindowInfo {
+                    window_id: id,
+                    name: ws.title(id).unwrap_or_default().to_owned(),
+                    window_class: String::new(),
+                    workspace: num.to_string(),
+                    focused: focused == Some(id),
+                    urgent: false,
+                    floating: false,
+                    rect: rect_info(&rect),
+                });
+            }
+        }
+    }
+    result
+}
+
+/// Focus a window. If the window is on a different workspace, switch to that
+/// workspace and focus the window there (i3 behavior).
+///
+/// This pushes an X11Action to the action channel so the X11 event loop
+/// performs the actual window management (unmap/map, layout, input focus).
+fn focus_window(state: &mut WmState, window_id: u32) -> Reply {
+    let Some(session) = state.session.as_ref() else {
+        return Reply::error("no_session", "X11 backend not active");
+    };
+    // Check if the window is managed (read-only check on the session)
+    let ws_num = {
+        let session = lock_session(session);
+        session.window_workspace(window_id)
+    };
+    if ws_num.is_none() {
+        return Reply::error(
+            "window_not_found",
+            format!("window {window_id} is not managed"),
+        );
+    }
+    // Send the action to the X11 event loop
+    if let Some(sender) = state.action_sender() {
+        if sender
+            .send(crate::state::X11Action::FocusWindow { window_id })
+            .is_err()
+        {
+            return Reply::error("action_failed", "X11 event loop not accepting actions");
+        }
+        // Wake up the event loop to process the action
+        if let Some(wakeup) = &state.wakeup {
+            tracing::debug!(
+                window = window_id,
+                "IPC: sending FocusWindow action and waking up event loop"
+            );
+            wakeup();
+        } else {
+            tracing::warn!("IPC: no wakeup available for FocusWindow action");
+        }
+        Reply::Ok
+    } else {
+        Reply::error("no_action_channel", "X11 action channel not available")
+    }
 }
 
 /// Lock the shared session, recovering from a poisoned lock — a panic anywhere
@@ -284,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_filter_only_matches_the_only_workspace() {
+    fn workspace_filter_on_single_workspace() {
         let mut state = session_state();
         // No filter and the right name: both windows.
         assert!(matches!(
@@ -302,19 +366,131 @@ mod tests {
         ));
     }
 
+    /// Test with two workspaces: GetWorkspaces returns both sorted with correct focused/window_count.
+    #[test]
+    fn get_workspaces_with_two_workspaces() {
+        let mut state = session_state();
+        // Add a second workspace with a window
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "first").unwrap();
+        session.lock().unwrap().manage(202, "second").unwrap();
+        session.lock().unwrap().switch_workspace(2);
+        session.lock().unwrap().manage(303, "third").unwrap();
+        state = state.with_session(session);
+
+        // GetWorkspaces should return both workspaces, sorted, with correct focused flag
+        match handle_request(&mut state, Request::GetWorkspaces) {
+            Reply::Workspaces { workspaces } => {
+                assert_eq!(workspaces.len(), 2);
+                assert_eq!(workspaces[0].name, "1");
+                assert!(!workspaces[0].focused); // workspace 1 not focused
+                assert_eq!(workspaces[0].window_count, 2);
+                assert_eq!(workspaces[1].name, "2");
+                assert!(workspaces[1].focused); // workspace 2 focused
+                assert_eq!(workspaces[1].window_count, 1);
+            }
+            other => panic!("expected Workspaces, got {other:?}"),
+        }
+    }
+
+    /// GetWindows without filter includes windows from all workspaces (including hidden).
+    #[test]
+    fn get_windows_no_filter_includes_all_workspaces() {
+        let mut state = session_state();
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "first").unwrap();
+        session.lock().unwrap().manage(202, "second").unwrap();
+        session.lock().unwrap().switch_workspace(2);
+        session.lock().unwrap().manage(303, "third").unwrap();
+        state = state.with_session(session);
+
+        // No filter: all windows from all workspaces
+        match handle_request(&mut state, Request::GetWindows { workspace: None }) {
+            Reply::Windows { windows } => {
+                assert_eq!(windows.len(), 3);
+                let ids: std::collections::HashSet<u32> =
+                    windows.iter().map(|w| w.window_id).collect();
+                assert!(ids.contains(&101));
+                assert!(ids.contains(&202));
+                assert!(ids.contains(&303));
+            }
+            other => panic!("expected Windows, got {other:?}"),
+        }
+    }
+
+    /// GetWindows with filter on workspace "2" returns only windows from workspace 2.
+    #[test]
+    fn get_windows_filter_on_workspace_2() {
+        let mut state = session_state();
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "first").unwrap();
+        session.lock().unwrap().manage(202, "second").unwrap();
+        session.lock().unwrap().switch_workspace(2);
+        session.lock().unwrap().manage(303, "third").unwrap();
+        state = state.with_session(session);
+
+        // Filter on workspace 2
+        match handle_request(
+            &mut state,
+            Request::GetWindows {
+                workspace: Some("2".into()),
+            },
+        ) {
+            Reply::Windows { windows } => {
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].window_id, 303);
+                assert_eq!(windows[0].workspace, "2");
+            }
+            other => panic!("expected Windows, got {other:?}"),
+        }
+    }
+
+    /// GetWindows with unknown or unparsable workspace name returns empty list.
+    #[test]
+    fn get_windows_unknown_workspace_returns_empty() {
+        let mut state = session_state();
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "first").unwrap();
+        session.lock().unwrap().manage(202, "second").unwrap();
+        state = state.with_session(session);
+
+        // Unknown workspace name
+        assert!(matches!(
+            handle_request(&mut state, Request::GetWindows { workspace: Some("9".into()) }),
+            Reply::Windows { windows } if windows.is_empty()
+        ));
+        // Unparsable workspace name
+        assert!(matches!(
+            handle_request(&mut state, Request::GetWindows { workspace: Some("not-a-number".into()) }),
+            Reply::Windows { windows } if windows.is_empty()
+        ));
+    }
+
     #[test]
     fn window_operations_report_not_implemented_yet() {
         let mut state = state();
+        // FocusWindow is implemented but requires a session; without one it returns
+        // "no_session" instead of "not_implemented".
         let reply = handle_request(&mut state, Request::FocusWindow { window_id: 1 });
         match reply {
-            Reply::Error { code, .. } => assert_eq!(code, "not_implemented"),
+            Reply::Error { code, .. } => assert_eq!(code, "no_session"),
             other => panic!("expected error, got {other:?}"),
         }
+        // MoveWindow and ResizeWindow are still not implemented.
         let reply = handle_request(
             &mut state,
             Request::MoveWindow {
                 window_id: 1,
                 direction: Direction::Left,
+            },
+        );
+        assert!(matches!(reply, Reply::Error { code, .. } if code == "not_implemented"));
+        let reply = handle_request(
+            &mut state,
+            Request::ResizeWindow {
+                window_id: 1,
+                direction: Direction::Left,
+                delta: 0.1,
             },
         );
         assert!(matches!(reply, Reply::Error { code, .. } if code == "not_implemented"));

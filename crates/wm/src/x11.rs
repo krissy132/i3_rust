@@ -43,7 +43,7 @@ use x11rb::x11_utils::X11Error;
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, Persister, STATE_VERSION};
 use crate::session::{Session, WorkspaceState, core_direction};
-use crate::state::{ReloadSignal, reload_from_disk};
+use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
 const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
@@ -322,6 +322,8 @@ pub struct X11Backend {
     /// Windows that are being intentionally unmapped for workspace switching.
     /// We track these to avoid treating the UnmapNotify as a window close.
     intentional_unmaps: std::collections::HashSet<Window>,
+    /// Receiver for X11 actions from the IPC thread.
+    action_receiver: Option<std::sync::mpsc::Receiver<X11Action>>,
 }
 
 impl X11Backend {
@@ -379,6 +381,7 @@ impl X11Backend {
             persister: None,
             pending_state: None,
             intentional_unmaps: std::collections::HashSet::new(),
+            action_receiver: None,
         };
         backend.resolve_atoms();
 
@@ -436,6 +439,11 @@ impl X11Backend {
         self.wakeup
             .clone()
             .map(|w| Arc::new(move || w.wake()) as Arc<dyn Fn() + Send + Sync>)
+    }
+
+    /// Set the receiver for X11 actions from the IPC thread.
+    pub fn set_action_receiver(&mut self, receiver: std::sync::mpsc::Receiver<X11Action>) {
+        self.action_receiver = Some(receiver);
     }
 
     /// Install a config: remember it, grab its keybindings on the root window,
@@ -658,15 +666,23 @@ impl X11Backend {
     /// `MapRequest`, never in neither. Duplicates are harmless because
     /// [`Session::manage`] is idempotent for an already managed window.
     ///
-    /// With a matching snapshot, the saved trees for all workspaces are rebuilt
-    /// for the windows that still exist; unknown windows are inserted afterwards
-    /// as normal new windows. Without a usable snapshot, every existing window
-    /// is tiled fresh — this also covers "crashed before the state file was
-    /// written".
+    /// With a matching snapshot (valid session token), the saved trees for all
+    /// workspaces are rebuilt for the windows that still exist; unknown windows
+    /// are inserted afterwards as normal new windows. Non-viewable windows
+    /// (on hidden workspaces) are included in the scan and adopted because the
+    /// snapshot knows about them.
+    ///
+    /// **Without a usable snapshot**, only **viewable** (mapped) windows are
+    /// adopted. Withdrawn (unmapped) windows are ignored — they stay unmanaged
+    /// and are not mapped by the WM. This covers "crashed before the state file
+    /// was written" as well as the first start on a display with pre-existing
+    /// withdrawn windows.
     ///
     /// Windows on hidden workspaces are not viewable (they're unmapped), so we
     /// include them in the scan by checking for any top-level window that is
-    /// not override-redirect and not input-only, regardless of map state.
+    /// not override-redirect and not input-only, regardless of map state. The
+    /// map state is recorded and used to decide whether to adopt when there's
+    /// no snapshot.
     pub fn adopt_existing_windows(&mut self) {
         let children = match self.conn.query_tree(self.root) {
             Ok(cookie) => match cookie.reply() {
@@ -682,7 +698,7 @@ impl X11Backend {
             }
         };
 
-        let mut scanned: Vec<(Window, String)> = Vec::new();
+        let mut scanned: Vec<(Window, String, bool)> = Vec::new(); // (window, title, is_viewable)
         for window in children {
             let attributes = match self
                 .conn
@@ -698,12 +714,13 @@ impl X11Backend {
             if attributes.override_redirect || attributes.class == WindowClass::INPUT_ONLY {
                 continue;
             }
+            let is_viewable = attributes.map_state == x11rb::protocol::xproto::MapState::VIEWABLE;
             let title = self.window_title(window).unwrap_or_default();
-            scanned.push((window, title));
+            scanned.push((window, title, is_viewable));
         }
 
         let screen = self.sess().screen();
-        let existing: HashSet<WindowId> = scanned.iter().map(|(w, _)| WindowId(*w)).collect();
+        let existing: HashSet<WindowId> = scanned.iter().map(|(w, _, _)| WindowId(*w)).collect();
 
         let pending = self.pending_state.take();
         let restored = pending.and_then(|state| {
@@ -739,6 +756,7 @@ impl X11Backend {
             Some(Session::restored(workspaces, state.current_workspace))
         });
 
+        let _has_valid_snapshot = restored.is_some();
         let mut session = match restored {
             Some(session) => session,
             None => Session::new(screen),
@@ -749,12 +767,22 @@ impl X11Backend {
             .map(|n| session.managed_ids_on_workspace(*n).len())
             .sum();
 
-        for (window, title) in &scanned {
+        // With a valid snapshot, we adopt:
+        // - All viewable windows (new or restored)
+        // - Non-viewable windows that were restored from the snapshot (already managed)
+        // Without a snapshot, we only adopt viewable windows — withdrawn windows
+        // are not managed.
+        for (window, title, is_viewable) in &scanned {
             if session.is_managed(*window) {
                 session.set_title(*window, title.clone());
                 continue;
             }
-            // New windows go to the current workspace
+            if !*is_viewable {
+                // Non-viewable window not in snapshot: skip it. It stays
+                // unmanaged and the WM doesn't map it.
+                continue;
+            }
+            // New viewable window: manage it on the current workspace.
             if let Err(err) = session.manage(*window, title.clone()) {
                 tracing::warn!(window, %err, "could not adopt an existing window");
             }
@@ -762,7 +790,7 @@ impl X11Backend {
 
         // Map all windows on the current workspace, leave others unmapped
         let current_ws = session.current_workspace();
-        for (window, _) in &scanned {
+        for (window, _, _) in &scanned {
             if session.window_workspace(*window) == Some(current_ws) {
                 let _ = self.conn.map_window(*window);
             } else {
@@ -1103,6 +1131,120 @@ impl X11Backend {
         self.refresh_key_grabs();
     }
 
+    /// Process pending X11 actions from the IPC thread.
+    ///
+    /// This runs on the X11 event loop thread and performs the actual X11
+    /// operations (window mapping/unmapping, focus changes, layout) that the
+    /// IPC thread requested.
+    fn process_pending_actions(&mut self) {
+        let Some(receiver) = &self.action_receiver else {
+            return;
+        };
+        // Collect actions first to avoid borrow checker issues
+        let mut actions = Vec::new();
+        while let Ok(action) = receiver.try_recv() {
+            actions.push(action);
+        }
+        if !actions.is_empty() {
+            tracing::debug!(count = actions.len(), "processing X11 actions");
+        }
+        for action in actions {
+            match action {
+                X11Action::FocusWindow { window_id } => {
+                    tracing::debug!(window = window_id, "handling FocusWindow action");
+                    self.handle_focus_window(window_id);
+                }
+                X11Action::SwitchWorkspace { number } => {
+                    tracing::debug!(workspace = number, "handling SwitchWorkspace action");
+                    self.handle_switch_workspace(number);
+                }
+                X11Action::MoveWindowToWorkspace { number } => {
+                    tracing::debug!(workspace = number, "handling MoveWindowToWorkspace action");
+                    self.handle_move_window_to_workspace(number);
+                }
+            }
+        }
+    }
+
+    /// Handle a FocusWindow action on the X11 thread.
+    fn handle_focus_window(&mut self, window_id: u32) {
+        // Check which workspace the window is on
+        let ws_num = {
+            let session = self.sess();
+            session.window_workspace(window_id)
+        };
+        if let Some(ws_num) = ws_num {
+            let current_ws = self.sess().current_workspace();
+            if ws_num != current_ws {
+                // Switch workspace first
+                self.handle_switch_workspace(ws_num);
+            }
+            // Now focus the window on the current workspace
+            {
+                let mut session = self.sess();
+                if let Err(err) = session.focus(window_id) {
+                    tracing::debug!(window = window_id, %err, "focus failed in action handler");
+                }
+            }
+            // Apply layout and set input focus
+            self.apply_layout();
+        } else {
+            tracing::debug!(window = window_id, "focus_window: window not managed");
+        }
+    }
+
+    /// Handle a SwitchWorkspace action on the X11 thread.
+    fn handle_switch_workspace(&mut self, number: u32) {
+        if number == 0 || number > 99 {
+            tracing::warn!(
+                workspace = number,
+                "invalid workspace number (must be 1-99)"
+            );
+            return;
+        }
+        let previous = {
+            let mut session = self.sess();
+            session.switch_workspace(number)
+        };
+        if previous != number {
+            tracing::debug!(
+                from = previous,
+                to = number,
+                "switched workspace via action"
+            );
+            // Update EWMH _NET_CURRENT_DESKTOP (0-indexed)
+            self.update_current_desktop();
+            // Update _NET_WM_DESKTOP for all managed windows
+            self.update_window_desktop_hints();
+            // Unmap windows from previous workspace, map windows for new workspace
+            self.apply_workspace_switch(previous, number);
+        }
+    }
+
+    /// Handle a MoveWindowToWorkspace action on the X11 thread.
+    fn handle_move_window_to_workspace(&mut self, number: u32) {
+        if number == 0 || number > 99 {
+            tracing::warn!(
+                workspace = number,
+                "invalid workspace number (must be 1-99)"
+            );
+            return;
+        }
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!("move_to_workspace: no window is focused");
+            return;
+        };
+        let result = self.sess().move_window_to_workspace(window, number);
+        match result {
+            Ok(()) => {
+                // Update the window's _NET_WM_DESKTOP hint
+                self.set_window_desktop(window, number);
+                self.apply_layout();
+            }
+            Err(err) => tracing::debug!(%err, "move to workspace failed"),
+        }
+    }
+
     /// Dispatch every event that x11rb has already buffered or can read
     /// without blocking.
     ///
@@ -1165,6 +1307,12 @@ impl X11Backend {
             loop {
                 self.apply_pending_config();
                 self.reap_children();
+                // Process pending X11 actions from the IPC thread.
+                self.process_pending_actions();
+                // Flush any X11 requests issued by action handlers (e.g. set_input_focus).
+                if let Err(err) = self.conn.flush() {
+                    tracing::error!(%err, "failed to flush X11 requests after action processing");
+                }
                 // `apply_pending_config` can read the keyboard mapping; such a
                 // reply-waiting call may already have pulled events off the
                 // socket into x11rb's queue. Dispatch them before blocking, or
@@ -1193,6 +1341,7 @@ impl X11Backend {
 
                 let wakeup_revents = fds[1].revents;
                 if wakeup_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    tracing::debug!("X11 event loop: wakeup received");
                     // Drain every pending wakeup byte; their content is
                     // irrelevant, only the readability matters.
                     let mut buf = [0u8; 64];
