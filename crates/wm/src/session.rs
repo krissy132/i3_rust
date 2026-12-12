@@ -137,6 +137,9 @@ pub struct WorkspaceState {
     fullscreen_saved_geometry: HashMap<u32, Rect>,
     /// Reserved space for docks/panels (struts).
     struts: Struts,
+    /// The currently focused window on this workspace (tiled, floating, or fullscreen).
+    /// This is independent of the tree's internal focus, which only tracks tiled windows.
+    focused: Option<u32>,
 }
 
 impl Default for WorkspaceState {
@@ -157,11 +160,13 @@ impl WorkspaceState {
             fullscreen: HashSet::new(),
             fullscreen_saved_geometry: HashMap::new(),
             struts: Struts::default(),
+            focused: None,
         }
     }
 
     /// A workspace state around an already restored tree (crash recovery).
     pub fn restored(tree: Tree, next_orientation: Orientation) -> Self {
+        let focused = tree.focused_window().map(|w| w.0);
         Self {
             tree,
             titles: HashMap::new(),
@@ -171,6 +176,7 @@ impl WorkspaceState {
             fullscreen: HashSet::new(),
             fullscreen_saved_geometry: HashMap::new(),
             struts: Struts::default(),
+            focused,
         }
     }
 
@@ -250,6 +256,8 @@ impl WorkspaceState {
         };
         self.tree.insert_window(WindowId(id), orientation)?;
         self.titles.insert(id, title);
+        // New window becomes focused
+        self.focused = Some(id);
         Ok(())
     }
 
@@ -260,7 +268,10 @@ impl WorkspaceState {
         self.floating_geometry.remove(&id);
         self.fullscreen.remove(&id);
         self.fullscreen_saved_geometry.remove(&id);
-        self.tree.close(WindowId(id))
+        // tree.close always moves focus to a sibling (if any), so sync our focus
+        self.tree.close(WindowId(id))?;
+        self.focused = self.tree.focused_window().map(|w| w.0);
+        Ok(())
     }
 
     /// Update the title of a managed window. No-op if it is not managed.
@@ -293,6 +304,7 @@ impl WorkspaceState {
             return Err(CoreError::WindowNotFound(WindowId(id)));
         }
         let becoming_floating = !self.floating.contains(&id);
+        let was_focused = self.focused == Some(id);
         if becoming_floating {
             // Store current tiled geometry as floating geometry
             if let Ok(rect) = self.tree.rect_of(WindowId(id)) {
@@ -301,6 +313,10 @@ impl WorkspaceState {
             // Remove from tree so it doesn't affect layout of other windows
             self.tree.close(WindowId(id))?;
             self.floating.insert(id);
+            // Restore focus to this window (tree.close moves focus to sibling)
+            if was_focused {
+                self.focused = Some(id);
+            }
         } else {
             // Becoming tiled: re-insert into tree at the end (next orientation)
             self.floating.remove(&id);
@@ -311,6 +327,10 @@ impl WorkspaceState {
                 Orientation::Vertical => Orientation::Horizontal,
             };
             self.tree.insert_window(WindowId(id), orientation)?;
+            // The inserted window becomes focused in the tree
+            if was_focused {
+                self.focused = Some(id);
+            }
         }
         Ok(())
     }
@@ -321,6 +341,7 @@ impl WorkspaceState {
             return Err(CoreError::WindowNotFound(WindowId(id)));
         }
         let was_floating = self.floating.contains(&id);
+        let was_focused = self.focused == Some(id);
         if floating && !was_floating {
             // Store current tiled geometry as floating geometry
             if let Ok(rect) = self.tree.rect_of(WindowId(id)) {
@@ -329,6 +350,10 @@ impl WorkspaceState {
             // Remove from tree so it doesn't affect layout of other windows
             self.tree.close(WindowId(id))?;
             self.floating.insert(id);
+            // Restore focus to this window
+            if was_focused {
+                self.focused = Some(id);
+            }
         } else if !floating && was_floating {
             // Becoming tiled: re-insert into tree at the end
             self.floating.remove(&id);
@@ -339,6 +364,9 @@ impl WorkspaceState {
                 Orientation::Vertical => Orientation::Horizontal,
             };
             self.tree.insert_window(WindowId(id), orientation)?;
+            if was_focused {
+                self.focused = Some(id);
+            }
         }
         Ok(())
     }
@@ -397,17 +425,29 @@ impl WorkspaceState {
 
     /// The focused window, if any.
     pub fn focused(&self) -> Option<u32> {
-        self.tree.focused_window().map(|w| w.0)
+        self.focused
     }
 
-    /// Focus a managed window.
+    /// Focus a managed window (tiled, floating, or fullscreen).
     pub(crate) fn focus(&mut self, id: u32) -> Result<(), CoreError> {
-        self.tree.focus_window(WindowId(id))
+        if !self.is_managed(id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        // If the window is tiled, also update the tree's focus
+        if self.tree.contains_window(WindowId(id)) {
+            self.tree.focus_window(WindowId(id))?;
+        }
+        self.focused = Some(id);
+        Ok(())
     }
 
     /// Move focus to the nearest window in the given direction.
     pub(crate) fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
-        self.tree.focus_direction(direction)
+        self.tree.focus_direction(direction)?;
+        if let Some(focused) = self.tree.focused_window() {
+            self.focused = Some(focused.0);
+        }
+        Ok(())
     }
 
     /// Move a window towards the given direction (swaps it with the nearest
