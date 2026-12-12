@@ -318,12 +318,14 @@ name = "i3neu-wm"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "directories",
  "i3neu-config",
  "i3neu-protocol",
  "i3neu-wm",
  "i3neu-wm-core",
  "libc",
  "proptest",
+ "serde",
  "serde_json",
  "thiserror",
  "tracing",
@@ -337,6 +339,8 @@ name = "i3neu-wm-core"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

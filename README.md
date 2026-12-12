@@ -89,8 +89,36 @@ action = { type = "kill" }
 Check it before applying:
 
 ```sh
+# the default config (~/.config/i3neu/config.toml)
 wm config --check
+
+# or any other file, without touching the real config
+wm config check --config /path/to/candidate.toml
 ```
+
+The check reports ordinary errors **and** key names that no keyboard can
+produce (a typo such as `Mod4+Retrun`), because the CLI and the grab path share
+one key-name → keysym table. A name that passes the check can always be grabbed
+— the WM reads the key codes from the X server's keyboard mapping at runtime, so
+nothing is hard-coded for one layout.
+
+### Keybindings
+
+Every binding from the active config is grabbed on the root window, in `ASYNC`
+mode, for every combination of the lock modifiers (Caps Lock, and wherever the
+server reports Num Lock). Pressing a bound combination runs its action:
+
+| Action | Status |
+|---|---|
+| `spawn` / `exec` | implemented — starts a command via `sh -c`, detached from the WM in its own process group, and reaps the child so no zombie is left |
+| `focus` / `move` / `resize` | implemented — uses the same layout engine as the rest of the WM, then re-tiles and sets the input focus |
+| `kill` | implemented — asks the client politely with `WM_DELETE_WINDOW` when it offers the protocol, otherwise closes its connection |
+| `reload` | implemented — atomically re-reads the config and re-grabs, from a keybinding *and* from an IPC `reload` request |
+| `workspace`, `toggle_float` | **not implemented yet** — logged as "not implemented yet" per key press, never silently faked (single workspace, no floating support) |
+
+An unknown key name, a key another client already holds, or a command that
+cannot be started is logged and skipped: the rest of the bindings keep working,
+and the WM never stops.
 
 ## Crash recovery
 

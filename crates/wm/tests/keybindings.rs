@@ -26,15 +26,17 @@
 mod common;
 
 use std::fs;
+use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::{
     Client, POLL_INTERVAL, SCREEN_H, SCREEN_W, SKIP_MSG, STARTUP_TIMEOUT, Wm, Xterm, Xvfb,
-    keycode_for_keysym, sym, tap_keys, unique,
+    keycode_for_keysym, sym, tap_keys, unique, wm_bin,
 };
+use i3neu_protocol::SOCKET_ENV_VAR;
 use i3neu_wm_core::Rect;
-use x11rb::protocol::xproto::Window;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 
 /// The whole screen, as a rect: a single managed window fills it.
 const FULL: Rect = Rect::new(0, 0, SCREEN_W, SCREEN_H);
@@ -270,6 +272,36 @@ action = {spawn}
         env.client.wait_tiled(win),
         FULL,
         "the WM did not tile the spawned terminal"
+    );
+    // The window count over X11: exactly one viewable top-level window.
+    assert_eq!(
+        env.client.viewable_children(),
+        vec![win],
+        "the X server reports other top-level windows than the spawned terminal"
+    );
+    // …and over the real IPC status: the same one window, reported by the CLI.
+    let out = Command::new(wm_bin())
+        .arg("status")
+        .env(SOCKET_ENV_VAR, &env.wm.socket)
+        .output()
+        .expect("failed to run the i3neu CLI");
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("window {win} 'kb-terminal'")),
+        "the spawned terminal is not reported over IPC: {stdout}"
+    );
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("  window "))
+            .count(),
+        1,
+        "IPC reports a different number of windows than X11: {stdout}"
     );
     assert!(env.wm.alive(), "the WM died after spawning a terminal");
 
@@ -611,4 +643,362 @@ action = {spawn}
     press(&env.client, &[sym::SUPER_L, RETURN]);
     marker.wait();
     assert!(env.wm.alive());
+}
+
+// ---------------------------------------------------------------------------
+// Kill: the layout really re-tiles, and the fallback path is exercised
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_retiles_the_remaining_windows() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+q"
+action = { type = "kill" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Two real terminals: two side-by-side tiles, focus on one of them.
+    let mut survivor = Xterm::start(&env.xvfb, "kb-kill-a")
+        .unwrap_or_else(|err| panic!("could not start the first xterm: {err}"));
+    let mut victim = Xterm::start(&env.xvfb, "kb-kill-b")
+        .unwrap_or_else(|err| panic!("could not start the second xterm: {err}"));
+    let mut windows: Vec<Window> = vec![
+        wait_for_window_with_title(&env.client, "kb-kill-a"),
+        wait_for_window_with_title(&env.client, "kb-kill-b"),
+    ];
+    let rects = env.client.wait_tiles(&windows);
+    assert_eq!(rects.len(), 2, "two windows must tile the screen");
+
+    // Which of the two is focused is the *WM's* decision (focus follows the
+    // newest managed window); read it from the server instead of assuming an
+    // order, because the two xterms map in whatever order they start up.
+    let killed = env
+        .client
+        .get_input_focus()
+        .unwrap_or_else(|| panic!("no window holds the focus; windows: {windows:?}"));
+    assert!(
+        windows.contains(&killed),
+        "the focused window {killed} is not one of the two: {windows:?}"
+    );
+    let keep = windows.iter().copied().find(|&win| win != killed);
+
+    press(&env.client, &[sym::SUPER_L, Q]);
+
+    // The focused window is the one that gets closed, and its client is really
+    // done. (Which xterm dies is decided by the focus, so both are reaped
+    // below — exactly the one that has to exit does.)
+    wait_window_gone(&env.client, killed, &env.wm);
+
+    // The layout adapts, verified over X11: the survivor fills the screen.
+    if let Some(keep) = keep {
+        windows.retain(|&win| win == keep);
+        let rects = env.client.wait_tiles(&windows);
+        assert_eq!(
+            rects,
+            vec![FULL],
+            "the remaining window did not re-tile to the full screen: {rects:?}"
+        );
+        assert_eq!(
+            env.client.geometry(keep),
+            Some(FULL),
+            "the surviving window was not resized to the full screen"
+        );
+    }
+    assert!(env.wm.alive(), "the WM died while closing a window");
+
+    // Both clients must be reaped, whichever of them the WM killed.
+    for (name, xterm) in [("kb-kill-a", &mut survivor), ("kb-kill-b", &mut victim)] {
+        let status = xterm
+            .terminate()
+            .unwrap_or_else(|| panic!("xterm {name} did not exit after the kill"));
+        println!("xterm {name} exited with {status}");
+    }
+}
+
+#[test]
+fn kill_closes_a_window_without_wm_delete_window() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+q"
+action = { type = "kill" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // A window on a connection of its own, without WM_PROTOCOLS in its
+    // WM_PROTOCOLS property: the WM cannot ask it politely, so it has to fall
+    // back to closing the connection that owns it. A separate connection keeps
+    // that fallback from taking the observing client down with it.
+    let other = Client::connect(&env.xvfb);
+    let win = other.create_window("kb-no-protocol", false);
+    other.map_window(win);
+    assert_eq!(
+        env.client.wait_tiled(win),
+        FULL,
+        "the window was not managed/tiled before the kill"
+    );
+    // No WM_DELETE_WINDOW anywhere in WM_PROTOCOLS (the property is absent).
+    assert!(
+        other.title(win).is_some(),
+        "the test window has to be identifiable"
+    );
+
+    press(&env.client, &[sym::SUPER_L, Q]);
+
+    // The window is destroyed and the WM survives the forced close.
+    wait_window_gone(&env.client, win, &env.wm);
+    assert!(
+        env.client.viewable_children().is_empty(),
+        "other top-level windows survived the forced close: {:?}",
+        env.client.viewable_children()
+    );
+    assert!(env.wm.alive(), "the WM died on the forced close");
+    drop(other);
+}
+
+#[test]
+fn kill_without_a_focused_window_keeps_the_wm_alive() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+q"
+action = { type = "kill" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // No window at all — nothing is focused, so kill has no target.
+    assert!(
+        env.client.viewable_children().is_empty(),
+        "the test starts with no top-level windows"
+    );
+    press(&env.client, &[sym::SUPER_L, Q]);
+    sleep(Duration::from_millis(500));
+
+    assert!(
+        env.wm.alive(),
+        "the WM died on a kill without a focused window"
+    );
+    assert!(
+        !env.wm.stderr().contains("panicked"),
+        "the event loop panicked on a kill without a target: {}",
+        env.wm.stderr()
+    );
+
+    // A window that appears *after* the empty kill is still managed normally.
+    let win = env.client.create_window("kb-after-empty-kill", false);
+    env.client.map_window(win);
+    assert_eq!(
+        env.client.wait_tiled(win),
+        FULL,
+        "the WM stopped managing windows after an empty kill"
+    );
+    assert!(env.wm.alive());
+}
+
+// ---------------------------------------------------------------------------
+// Honest reporting of what is not implemented yet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workspace_and_togglefloat_are_reported_as_not_implemented() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+w"
+action = { type = "workspace", number = 2 }
+
+[[keybinding]]
+keys = "{mod}+f"
+action = { type = "toggle_float" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // A window is managed, so both keys have something to act on.
+    let win = env.client.create_window("kb-unimplemented", false);
+    env.client.map_window(win);
+    assert_eq!(env.client.wait_tiled(win), FULL);
+
+    press(&env.client, &[sym::SUPER_L, 'w' as u32]);
+    press(&env.client, &[sym::SUPER_L, 'f' as u32]);
+    sleep(SETTLE);
+
+    // Both actions are logged as unimplemented — not silently ignored, and
+    // certainly not faked. Waiting for the *second* one first guarantees both
+    // messages are already in the log.
+    let stderr = wait_wm_log(&env.wm, "toggle_float");
+    assert!(
+        stderr.contains("workspace"),
+        "the workspace action was not reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("toggle_float"),
+        "the toggle_float action was not reported: {stderr}"
+    );
+
+    // The layout is untouched, and the WM is alive.
+    assert_eq!(env.client.wait_tiled(win), FULL);
+    assert_eq!(
+        env.client.viewable_children(),
+        vec![win],
+        "an unimplemented action changed the window set"
+    );
+    assert!(env.wm.alive(), "the WM died on an unimplemented action");
+}
+
+// ---------------------------------------------------------------------------
+// The CLI share of the key-name table (`config --check`)
+// ---------------------------------------------------------------------------
+
+/// Run `i3neu config check` on a specific file and return (success, output).
+fn config_check(path: &std::path::Path) -> (bool, String) {
+    let out = Command::new(wm_bin())
+        .arg("config")
+        .arg("check")
+        .arg("--config")
+        .arg(path)
+        .output()
+        .expect("failed to run the i3neu CLI");
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+#[test]
+fn config_check_reports_an_unknown_key_name() {
+    // A typo in a key name is the one config error that neither parsing nor
+    // validation can catch on their own — the name is syntactically fine, it
+    // just does not exist. `config --check` has to name it.
+    let typo = unique("keys-typo.toml");
+    fs::write(
+        &typo,
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "Mod4+Retrun"
+action = { type = "spawn", command = "xterm" }
+"#,
+    )
+    .expect("write the config with a typo");
+    let (ok, output) = config_check(&typo);
+    assert!(!ok, "an unknown key name must fail the check: {output}");
+    assert!(
+        output.contains("Retrun"),
+        "the failure does not name the offending key: {output}"
+    );
+
+    // The same config with a valid name passes — so the failure really was the
+    // name and not something else in the file.
+    let good = unique("keys-good.toml");
+    fs::write(
+        &good,
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "Mod4+Return"
+action = { type = "spawn", command = "xterm" }
+"#,
+    )
+    .expect("write the config with a valid key name");
+    let (ok, output) = config_check(&good);
+    assert!(
+        ok,
+        "a config with known key names must pass the check: {output}"
+    );
+    assert!(output.contains("is valid"), "{output}");
+}
+
+// ---------------------------------------------------------------------------
+// A changed keyboard layout must not cost us the bindings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_changed_keyboard_mapping_keeps_the_bindings() {
+    let (spawn, marker) = spawn_marker("marker-mapping");
+    let Some(mut env) = start(|_| {
+        format!(
+            r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{{mod}}+Return"
+action = {spawn}
+"#
+        )
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // The binding works before anything changes.
+    press(&env.client, &[sym::SUPER_L, RETURN]);
+    marker.wait();
+    marker.remove();
+
+    // Ask the server to install the *same* modifier mapping again. The value is
+    // unchanged — what is under test is that the resulting MappingNotify makes
+    // the WM re-read the keyboard and re-grab, without losing the bindings.
+    let reply = env
+        .client
+        .conn()
+        .get_modifier_mapping()
+        .expect("GetModifierMapping")
+        .reply()
+        .expect("GetModifierMapping reply");
+    env.client
+        .conn()
+        .set_modifier_mapping(&reply.keycodes)
+        .expect("SetModifierMapping")
+        .reply()
+        .expect("SetModifierMapping reply");
+
+    // Give the event loop time to process the notification and re-grab.
+    sleep(SETTLE);
+
+    // The binding still fires.
+    press(&env.client, &[sym::SUPER_L, RETURN]);
+    marker.wait();
+    assert!(
+        env.wm.alive(),
+        "the WM died across a keyboard mapping change"
+    );
 }

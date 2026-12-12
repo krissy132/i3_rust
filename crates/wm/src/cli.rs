@@ -55,7 +55,16 @@ pub struct ConfigArgs {
 #[derive(Debug, clap::Subcommand)]
 pub enum ConfigCommand {
     /// Parse and validate the config file; exit non-zero on errors.
-    Check,
+    Check(ConfigCheckArgs),
+}
+
+#[derive(Debug, Default, clap::Args)]
+pub struct ConfigCheckArgs {
+    /// Check this file instead of the default config path. Makes the check
+    /// usable on any file (a candidate config, a file in another location)
+    /// without touching the user's real config.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -115,7 +124,9 @@ mod tests {
             .unwrap()
             .command
         {
-            Some(Command::Config(args)) => assert!(matches!(args.command, ConfigCommand::Check)),
+            Some(Command::Config(args)) => {
+                assert!(matches!(args.command, ConfigCommand::Check(_)))
+            }
             other => panic!("expected Config, got {other:?}"),
         }
     }
@@ -123,5 +134,39 @@ mod tests {
     #[test]
     fn unknown_subcommand_fails() {
         assert!(Cli::try_parse_from(["i3neu", "frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn config_check_accepts_a_file_to_check() {
+        // Without a path the check reads the XDG default; with one it reads
+        // that file instead — which is what makes it testable and usable on a
+        // candidate config.
+        let cli = Cli::try_parse_from(["i3neu", "config", "check"]).unwrap();
+        match cli.command {
+            Some(Command::Config(args)) => match args.command {
+                ConfigCommand::Check(check) => assert!(check.config.is_none()),
+            },
+            other => panic!("expected Config, got {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "i3neu",
+            "config",
+            "check",
+            "--config",
+            "/tmp/other/i3neu/config.toml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Config(args)) => match args.command {
+                ConfigCommand::Check(check) => {
+                    assert_eq!(
+                        check.config.unwrap(),
+                        PathBuf::from("/tmp/other/i3neu/config.toml")
+                    );
+                }
+            },
+            other => panic!("expected Config, got {other:?}"),
+        }
     }
 }

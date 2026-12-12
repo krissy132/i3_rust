@@ -5,6 +5,7 @@
 
 mod cli;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -58,7 +59,7 @@ fn run(command: Option<Command>) -> Result<(), String> {
         Some(Command::Status) => status(),
         Some(Command::Reload) => reload(),
         Some(Command::Config(args)) => match args.command {
-            ConfigCommand::Check => config_check(),
+            ConfigCommand::Check(check_args) => config_check(check_args.config.as_deref()),
         },
     }
 }
@@ -255,8 +256,8 @@ fn reload() -> Result<(), String> {
 // config check
 // ---------------------------------------------------------------------------
 
-fn config_check() -> Result<(), String> {
-    let path = resolve_config_path(None).ok_or("no config path could be determined")?;
+fn config_check(explicit_path: Option<&Path>) -> Result<(), String> {
+    let path = resolve_config_path(explicit_path).ok_or("no config path could be determined")?;
     match i3neu_config::parse::load(&path) {
         Ok(config) => match i3neu_config::validate_with_key_names(&config, |key_name| {
             i3neu_wm::keysym::keysym_from_name(key_name).is_some()

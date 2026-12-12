@@ -341,3 +341,29 @@ really executed there. Windows box: X11 tests skip via SKIP_MSG.
   variants (empty/truncated/binary/wrong schema/wrong version/cyclic tree/
   oversized) are in `robustness.rs`; atomicity/quarantine/size/coalescing are
   unit-tested in `crates/wm/src/persist.rs`.
+
+## X11/Xvfb facts verified for the keybinding work (2026-12-12)
+- **Xvfb modifier map on this box** (`xmodmap -display :N`): `shift` → Shift_L
+  0x32/0x3e, `lock` → Caps_Lock 0x42, `control` → 0x25/0x69, `mod1` → Alt_L
+  0x40/0x6c, `mod2` → Num_Lock 0x4d, `mod4` → Super_L 0x85/0x86 + Hyper_L 0xcf.
+  The keybinding tests therefore bind `Mod4` **only after reading the map** —
+  `common::super_modifier()` names whichever slot really holds Super_L, so a
+  different Xvfb/Xorg layout cannot silently break every test.
+- **XTEST is available in Xvfb** (`xmodmap`/`xdpyinfo` list XTEST opcode 132,
+  XKEYBOARD opcode 135). `x11rb`'s `xtest` feature is needed only by the tests,
+  so it is enabled in `[dev-dependencies]` only — a plain `cargo build --release`
+  never enables it.
+- **x11rb quirk**: `GetModifierMappingReply` has *no* `keycodes_per_modifier`
+  field (it is parsed but dropped), only the flat `keycodes` list. It is always
+  8 × per-modifier entries, so `per = keycodes.len() / 8` recovers it. Both the
+  WM and the harness derive it that way.
+- **`ClientMessage` with `NoEventMask` reaches a client that selected nothing**:
+  verified experimentally (a window with no event mask selected received the
+  `WM_DELETE_WINDOW` message from `send_event`). That is what makes the WM's
+  polite `kill` work against a plain test window with no event selection.
+- **XKB**: `xkb::get_state` returns `locked_mods`/`base_mods` for the core
+  keyboard (`ID::USE_CORE_KBD`, i.e. 256) — this is how the tests *prove* Num
+  Lock/Caps Lock really engaged instead of hoping they did.
+- `xkeysym` reports names with the `XK_` prefix (`Keysym::name() == Some("XK_Return")`),
+  and has no name → keysym lookup at all, which is why `config/src/keysym.rs`
+  owns the table and `xkeysym::key::*` only supplies the raw values.

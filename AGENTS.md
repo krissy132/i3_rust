@@ -127,9 +127,30 @@ There is exactly **one** key-name → keysym table: `crates/config/src/keysym.rs
 manager resolves names through it (`i3neu_wm::keysym::keysym_from_name`) and
 adds one rule of its own: a *modifier* key is not accepted as the key of a
 combination. Because `config --check` and the grab path share that one table,
-a name that validates can always be grabbed. Keycodes are never hard-coded —
-they are read from the server's keyboard mapping at runtime (and re-read on
-`MappingNotify`), and each binding is grabbed for every lock-key combination.
+a name that validates can always be grabbed. `config --check` accepts
+`--config <path>` so a candidate file can be checked without touching the
+user's real config.
+
+Keycodes are never hard-coded — they are read from the server's keyboard
+mapping at runtime (and re-read on `MappingNotify`), and each binding is
+grabbed for every lock-key combination. Grabs live on the root window with
+`GrabMode::ASYNC` for pointer and keyboard; each `GrabKey` is checked, so a
+`BadAccess` (another client holds the key) is logged and disables exactly one
+binding instead of failing the WM. Re-grabbing releases the old grabs first
+(`UngrabKey` bulk + per-grab).
+
+A reload has two entry points — a `reload` keybinding and an IPC `reload`
+request — and both funnel through `state::reload_from_disk`, which parses &&
+validates and only then publishes the new config on a shared `ReloadSignal`
+(generation counter). The IPC thread wakes the blocking event loop through a
+Unix socket pair so the grabs are rebuilt immediately (a polling fallback
+covers non-Unix platforms). An invalid config publishes nothing, so the old
+grabs stay active.
+
+`workspace` and `toggle_float` are **not implemented** (single workspace, no
+floating): each key press logs "not implemented yet". Nothing about them is
+faked. Everything else — `spawn`, `exec`, `focus`, `move`, `resize`, `kill`,
+`reload` — runs on the real session, re-tiles and sets the input focus.
 
 ## Dependency versions
 
