@@ -93,6 +93,8 @@ pub enum Action {
     MoveToWorkspace { number: u32 },
     /// Toggle whether the focused window floats.
     ToggleFloat,
+    /// Toggle fullscreen state of the focused window.
+    ToggleFullscreen,
     /// Kill the focused window.
     Kill,
     /// Reload the config file (atomic; broken configs are rejected).

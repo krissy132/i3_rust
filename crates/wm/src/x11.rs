@@ -158,6 +158,9 @@ struct Atoms {
     net_supported: u32,
     net_supporting_wm_check: u32,
     net_active_window: u32,
+    // EWMH state atoms (for fullscreen)
+    net_wm_state: u32,
+    net_wm_state_fullscreen: u32,
 }
 
 /// Wakeup mechanism for the blocking event loop: a Unix socket pair.
@@ -380,6 +383,9 @@ impl X11Backend {
                 net_supported: 0,
                 net_supporting_wm_check: 0,
                 net_active_window: 0,
+                // EWMH state atoms (for fullscreen)
+                net_wm_state: 0,
+                net_wm_state_fullscreen: 0,
             },
             default_colormap,
             depth,
@@ -923,6 +929,17 @@ impl X11Backend {
             net_active_window = self.atoms.net_active_window,
             "interned _NET_ACTIVE_WINDOW"
         );
+        // EWMH state atoms — create if they don't exist
+        self.atoms.net_wm_state = self.intern_atom("_NET_WM_STATE", false);
+        tracing::debug!(
+            net_wm_state = self.atoms.net_wm_state,
+            "interned _NET_WM_STATE"
+        );
+        self.atoms.net_wm_state_fullscreen = self.intern_atom("_NET_WM_STATE_FULLSCREEN", false);
+        tracing::debug!(
+            net_wm_state_fullscreen = self.atoms.net_wm_state_fullscreen,
+            "interned _NET_WM_STATE_FULLSCREEN"
+        );
     }
 
     fn intern_atom(&self, name: &str, only_if_exists: bool) -> u32 {
@@ -1102,6 +1119,13 @@ impl X11Backend {
         }
         if self.atoms.delete_window != 0 {
             atoms.push(self.atoms.delete_window);
+        }
+        // Fullscreen state atoms
+        if self.atoms.net_wm_state != 0 {
+            atoms.push(self.atoms.net_wm_state);
+        }
+        if self.atoms.net_wm_state_fullscreen != 0 {
+            atoms.push(self.atoms.net_wm_state_fullscreen);
         }
         atoms
     }
@@ -1901,6 +1925,7 @@ impl X11Backend {
                     "keybinding 'toggle_float' is not implemented yet (no floating support)"
                 );
             }
+            Action::ToggleFullscreen => self.toggle_fullscreen(),
         }
     }
 
@@ -2137,6 +2162,80 @@ impl X11Backend {
             "closing the window's connection (no WM_DELETE_WINDOW)"
         );
         self.force_close(window);
+    }
+
+    /// Toggle fullscreen state of the focused window using EWMH.
+    ///
+    /// Sends a `_NET_WM_STATE` client message to toggle the
+    /// `_NET_WM_STATE_FULLSCREEN` state. The client (if EWMH-compliant) will
+    /// respond with a `PropertyNotify` on `_NET_WM_STATE`, and the window
+    /// manager should then update the window's geometry to fill the screen.
+    /// For now we also re-tile (which puts the window fullscreen if it's the
+    /// only one, or we could implement a dedicated fullscreen layer).
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!("toggle_fullscreen: no window is focused");
+            return;
+        };
+        if self.atoms.net_wm_state == 0 || self.atoms.net_wm_state_fullscreen == 0 {
+            tracing::debug!("toggle_fullscreen: EWMH atoms not available");
+            return;
+        }
+        // Check current fullscreen state
+        let is_fullscreen = self.get_window_fullscreen_state(window);
+        // EWMH _NET_WM_STATE actions: 0 = remove, 1 = add, 2 = toggle
+        let action = if is_fullscreen { 0u32 } else { 1u32 };
+        let message = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms.net_wm_state,
+            ClientMessageData::from([
+                action,
+                self.atoms.net_wm_state_fullscreen,
+                0,
+                1, // source indication: 1 = normal application
+                0,
+            ]),
+        );
+        if let Ok(cookie) = self
+            .conn
+            .send_event(false, window, EventMask::NO_EVENT, message)
+            && let Err(err) = cookie.check()
+        {
+            tracing::debug!(window, %err, "_NET_WM_STATE could not be delivered");
+        }
+        // Re-tile to apply the fullscreen geometry (if the client accepts it)
+        self.apply_layout();
+    }
+
+    /// Check if a window currently has the _NET_WM_STATE_FULLSCREEN state.
+    fn get_window_fullscreen_state(&self, window: Window) -> bool {
+        if self.atoms.net_wm_state == 0 || self.atoms.net_wm_state_fullscreen == 0 {
+            return false;
+        }
+        let reply = match self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            0,
+            64,
+        ) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if reply.format != 32 {
+            return false;
+        }
+        reply
+            .value
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|chunk| u32::from_ne_bytes(*chunk) == self.atoms.net_wm_state_fullscreen)
     }
 
     /// Whether the window advertises `protocol` in its `WM_PROTOCOLS`.

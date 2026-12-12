@@ -96,7 +96,7 @@ fn validate_action(index: usize, action: &Action) -> Result<(), ConfigError> {
             }
         }
         Action::Focus { .. } | Action::Move { .. } | Action::Resize { .. } => {}
-        Action::ToggleFloat | Action::Kill | Action::Reload => {}
+        Action::ToggleFloat | Action::ToggleFullscreen | Action::Kill | Action::Reload => {}
     }
     Ok(())
 }
@@ -111,6 +111,7 @@ fn action_type(action: &Action) -> &'static str {
         Action::Workspace { .. } => "workspace",
         Action::MoveToWorkspace { .. } => "move_to_workspace",
         Action::ToggleFloat => "toggle_float",
+        Action::ToggleFullscreen => "toggle_fullscreen",
         Action::Kill => "kill",
         Action::Reload => "reload",
     }
