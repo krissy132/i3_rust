@@ -160,6 +160,7 @@ Pinned in the workspace `Cargo.toml`; verified against crates.io on 2026-12-09.
 | Crate | Version | Purpose |
 |---|---|---|
 | `x11rb` | 0.14.0 | X11 protocol (pure Rust, no libX11/XCB at runtime) |
+| `xkeysym` | 0.2.1 | raw X11 keysym values (a `keysymdef.h` mirror): the `config` key-name table prints names, `wm` classifies modifier/lock keys |
 | `libc` | 0.2.191 | `poll(2)` in the event loop (X11 fd + IPC wakeup socket) |
 | `serde` | 1.0.230 | serialization (snapshots, state file, IPC) |
 | `serde_json` | 1.0.157 | IPC messages + state file |
@@ -170,6 +171,12 @@ Pinned in the workspace `Cargo.toml`; verified against crates.io on 2026-12-09.
 | `tracing` / `tracing-subscriber` | 0.1.44 / 0.3.23 | logging |
 | `directories` | 6.0.0 | XDG config and state paths |
 | `proptest` | 1.12.0 | property tests |
+
+Note: features on top of these versions are scoped to where they are needed:
+`x11rb`'s `xtest` (used by the keybinding integration tests to inject real key
+presses) is enabled as a **dev-dependency only**, so a `cargo build --release`
+never compiles it; `xkb` (lock-state queries in the tests) is a normal
+dependency.
 
 Note: `egui`/`eframe` are the planned GUI stack (phase 3). They are **not**
 declared as workspace dependencies while `crates/gui` is still a placeholder:
