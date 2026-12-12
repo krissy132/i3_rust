@@ -348,8 +348,11 @@ pub struct X11Backend {
     /// State read at startup, waiting to be applied once the window scan ran.
     pending_state: Option<PersistedState>,
     /// Windows that are being intentionally unmapped for workspace switching.
-    /// We track these to avoid treating the UnmapNotify as a window close.
-    intentional_unmaps: std::collections::HashSet<Window>,
+    /// We track these with a reference count to avoid treating the UnmapNotify as a window close.
+    /// Multiple rapid workspace switches can cause the same window to be intentionally unmapped
+    /// multiple times before the UnmapNotify events arrive; a reference count ensures we only
+    /// ignore exactly as many UnmapNotify events as we intentionally unmapped.
+    intentional_unmaps: std::collections::HashMap<Window, u32>,
     /// Receiver for X11 actions from the IPC thread.
     action_receiver: Option<std::sync::mpsc::Receiver<X11Action>>,
     /// Detected monitors (outputs) from RandR.
@@ -424,7 +427,7 @@ impl X11Backend {
             session_token: None,
             persister: None,
             pending_state: None,
-            intentional_unmaps: std::collections::HashSet::new(),
+            intentional_unmaps: std::collections::HashMap::new(),
             action_receiver: None,
             monitors: Vec::new(),
         };
@@ -1773,7 +1776,7 @@ impl X11Backend {
                 self.set_window_desktop(window, number);
                 // If moving to a different workspace, unmap the window
                 if number != current_ws {
-                    self.intentional_unmaps.insert(window);
+                    *self.intentional_unmaps.entry(window).or_insert(0) += 1;
                     let _ = self.conn.unmap_window(window);
                 }
                 self.apply_layout();
@@ -2061,7 +2064,11 @@ impl X11Backend {
     /// A window was unmapped: drop it from the session and re-tile, unless it
     /// was an intentional unmap for workspace switching.
     fn on_unmap_notify(&mut self, window: Window) {
-        if self.intentional_unmaps.remove(&window) {
+        if let Some(count) = self.intentional_unmaps.get_mut(&window) {
+            *count -= 1;
+            if *count == 0 {
+                self.intentional_unmaps.remove(&window);
+            }
             tracing::debug!(
                 window,
                 "intentional unmap for workspace switch, not unmanaging"
@@ -2515,7 +2522,7 @@ impl X11Backend {
                 self.set_window_desktop(window, number);
                 // If moving to a different workspace, unmap the window
                 if number != current_ws {
-                    self.intentional_unmaps.insert(window);
+                    *self.intentional_unmaps.entry(window).or_insert(0) += 1;
                     let _ = self.conn.unmap_window(window);
                 }
                 self.apply_layout();
@@ -2999,7 +3006,7 @@ impl X11Backend {
         let prev_windows = self.sess().managed_ids_on_workspace(previous);
         tracing::debug!(?prev_windows, "unmapping windows from previous workspace");
         for window in prev_windows {
-            self.intentional_unmaps.insert(window);
+            *self.intentional_unmaps.entry(window).or_insert(0) += 1;
             // Remove border from unmapped windows
             let _ = self
                 .conn
