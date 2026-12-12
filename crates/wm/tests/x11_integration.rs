@@ -156,7 +156,8 @@ fn second_wm_fails_with_a_clean_error() {
 
     // A second WM on the same display must refuse to start.
     let stderr_path = unique("second-wm-stderr");
-    let mut second = wm_command(&env.xvfb, &unique("second-ipc"), None)
+    let second_state = unique("second-state.json");
+    let mut second = wm_command(&env.xvfb, &unique("second-ipc"), None, &second_state)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(
@@ -217,29 +218,23 @@ fn configure_request_for_unmanaged_window_is_fulfilled() {
         return;
     };
 
-    // Map a window *before* any WM exists: the WM never sees the MapRequest,
-    // so the window stays mapped but unmanaged.
     let client = common::Client::connect(&xvfb);
-    let win = client.create_window("pre-wm", false);
-    client.map_window(win);
-    assert!(
-        client.is_mapped(win),
-        "the pre-mapped window should stay mapped"
-    );
-
-    // Start the WM; it must now fulfil a ConfigureRequest for that unmanaged
-    // window exactly as requested (ICCCM: no client may hang on a configure).
     let wm = common::Wm::start(&xvfb);
+
+    // A window that exists but was never mapped is not managed by the WM
+    // (startup takeover only adopts viewable windows). Its ConfigureRequest
+    // must still be fulfilled exactly as requested (ICCCM: no client may hang
+    // on a configure).
+    let win = client.create_window("unmapped", false);
     client.configure(win, 50, 60, 200, 150);
     assert!(
         client.wait_geometry(win, Rect::new(50, 60, 200, 150)),
         "the WM did not fulfil the ConfigureRequest for the unmanaged window"
     );
 
-    // The WM is fully functional: a new window tiles the full screen.
-    let win2 = client.create_window("after-wm", false);
-    client.map_window(win2);
-    assert_eq!(client.wait_tiled(win2), FULL);
+    // Once mapped, the window joins the tiling and fills the screen.
+    client.map_window(win);
+    assert_eq!(client.wait_tiled(win), FULL);
 
     // Keep the WM alive until the display: drop order (wm, then xvfb) matters.
     drop(wm);

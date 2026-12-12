@@ -178,7 +178,6 @@ x11rb 0.14 API facts (verified in registry, not guessed):
 Platform: WSL Debian 2 has Xvfb + cargo + rustc (no xterm) — X11 integration tests can be
 really executed there. Windows box: X11 tests skip via SKIP_MSG.
 
-## Environment
 - Windows dev box, Rust 1.100.1, no X server / Xvfb here.
 - No `gh` CLI; GitHub creds available via git credential manager (user `krissy132`).
 - crates.io versions verified 2026-12-09, match plan.md pins exactly:
@@ -274,3 +273,71 @@ really executed there. Windows box: X11 tests skip via SKIP_MSG.
   (JoinHandle dropped); process exits when the event loop returns.
 - Test count after Phase 1b: config 44 (39+5), wm-core 28 (5+23), protocol 14
   (6+8), wm 26 (21 lib + 5 bin), gui 0 → workspace 112 green.
+
+## Phase 4 learnings (persistence + crash recovery, 2026-12-11)
+- **Snapshot format**: flat arena (`TreeSnapshot { version, nodes, root, focused }`)
+  with `SnapshotNode::{Leaf, Split}` tagged JSON. The flat arena is deliberate:
+  cycles, dangling indices, shared children, orphans and out-of-range focus are
+  *representable* and can therefore be rejected with a typed error instead of a
+  panic. `MAX_SNAPSHOT_NODES`/`MAX_SNAPSHOT_DEPTH` bound hostile input; the
+  depth walk is iterative and the restore recursion is bounded by it.
+- `Tree::snapshot()` is two-pass (allocate all new indices, then translate child
+  references) because a wrap node can sit at a higher arena index than its
+  parent. Tombstones/free slots are dropped and the result is deterministic.
+- `Tree::from_snapshot_with_windows()` rebuilds only surviving leaves, collapses
+  splits whose other side vanished, falls back to the first remaining window if
+  the focused one is gone, and runs `check_invariants()` before returning.
+- **Rects/screen are not persisted**; restore derives them from the current
+  screen. Resolution changes and a different root geometry cannot make the
+  saved layout stale.
+- **`next_orientation` lives in the state file, not in `TreeSnapshot`**: it is
+  session policy, not tree structure. `Session::restored(tree, orientation)`
+  resumes the alternating split rhythm after a crash.
+- **Session token**: `_I3NEU_SESSION_TOKEN` on the root window, 16 random bytes
+  from `/dev/urandom` as 32 hex chars (clock+PID fallback; no new dependency).
+  Root properties live exactly as long as one X server, so a state file whose
+  token differs belongs to another server and is ignored (window ids are not
+  portable). A malformed existing property is replaced.
+- **State file**: `ProjectDirs::from("", "", "i3neu")` → `state_dir()` with
+  `data_local_dir()` fallback, `--state`/`$I3NEU_STATE_PATH` override. Versioned
+  JSON with size-limited reads (1 MiB), user-only temp files (0600).
+- **Writes are latest-wins on a writer thread** (`Mutex<Option<State>> +
+  Condvar`): the event loop never blocks on disk, bursts coalesce, and a write
+  failure is logged once per failure streak. `write_state` = temp + `fsync` +
+  `rename` + directory `fsync` (best effort); the target is never truncated.
+- **Reads never brick startup**: every error except "not found" logs a warning
+  and quarantines the file as `state.json.corrupt`; a missing file is a normal
+  first start. The window is then tiled fresh but existing windows are still
+  adopted.
+- **Startup ordering**: install `SubstructureRedirect` first, then establish the
+  token/load state, then `QueryTree` adoption. A window mapped concurrently is
+  therefore either in the scan or arrives as a `MapRequest`, never lost.
+  Adoption takes only viewable, non-override-redirect, non-InputOnly top-levels,
+  reads titles (`_NET_WM_NAME` as UTF8_STRING, then `WM_NAME`), restores the
+  saved tree for survivors, inserts unknown windows fresh, and flushes.
+- **Adoption bug found by review**: a restored tree has no title map yet, so
+  `Session::is_managed` must treat the **tree** as canonical (not the title
+  map); `manage` must refresh the title of an already-managed tree window and
+  `set_title` must insert it. Otherwise every restored window was reported as a
+  duplicate and lost its title. Unit test:
+  `restored_tree_is_managed_before_titles_are_read`.
+- **Title type bug**: `_NET_WM_NAME` is `UTF8_STRING`, not `STRING`; requesting
+  it as `STRING` makes the server return zero bytes. The atom is now interned
+  and requested with its real type before falling back to `WM_NAME`.
+- **Test-spec changes required by adoption** (explained in the Phase 4 report):
+  1. `kill9_leaves_windows_behind_and_a_new_wm_takes_over` (5g): the old windows
+     are now adopted and tiled, so `fresh` no longer fills the screen and the
+     final assertion checks all four windows tile the screen (old windows are
+     managed, not merely alive).
+  2. `configure_request_for_unmanaged_window_is_fulfilled`: a window mapped
+     before WM startup is now adopted, so the ICCCM scenario creates an
+     *unmapped* window after startup instead; the ConfigureRequest check is
+     unchanged and the map-then-tile check is stronger.
+- **No controlled restart/shutdown IPC yet**: pending state is only flushed on a
+  normal process drop; after `kill -9` the newest complete async write wins.
+- New Xvfb scenarios (`crates/wm/tests/persistence.rs`): kill-9 restore of
+  structure/ratios/focus, window closed while down, window mapped while down,
+  fresh X server ignores old state, unwritable state path non-fatal. Corrupt
+  variants (empty/truncated/binary/wrong schema/wrong version/cyclic tree/
+  oversized) are in `robustness.rs`; atomicity/quarantine/size/coalescing are
+  unit-tested in `crates/wm/src/persist.rs`.

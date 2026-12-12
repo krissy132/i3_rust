@@ -55,12 +55,23 @@ fn kill9_leaves_windows_behind_and_a_new_wm_takes_over() {
         "new WM refused to take over a crashed display"
     );
 
-    // The new WM manages fresh windows normally…
+    // The new WM adopts the windows that survived the crash (Phase 4); they
+    // are tiled again instead of being left unmanaged.
+    let restored_rects = env.client.wait_tiles(&wins);
+    assert_tiles_screen(&restored_rects);
+
+    // The new WM manages fresh windows normally and puts them into the same
+    // tiling as the adopted ones.
     let fresh = env.client.create_window("after-crash", false);
     env.client.map_window(fresh);
-    assert_eq!(env.client.wait_tiled(fresh), FULL);
+    let mut all = wins.clone();
+    all.push(fresh);
+    assert_tiles_screen(&env.client.wait_tiles(&all));
 
-    // …and the old windows are still on screen (unmanaged, but alive).
+    // Deliberate specification change in Phase 4: the old windows are not
+    // merely alive, they are managed by the new WM — which is exactly what
+    // the four rects tiling the screen above prove. The map check stays as a
+    // second, independent observation.
     for &win in &wins {
         assert!(env.client.is_mapped(win));
     }
@@ -172,12 +183,68 @@ fn injected_panic_does_not_kill_the_event_loop() {
 }
 
 /// Phase 4 (persistence): a corrupted state file must not brick startup —
-/// the WM has to come up with an empty session instead. Ignored until
-/// persistence lands; see plan.md.
+/// the WM has to come up with an empty session instead, and the unusable file
+/// is moved aside so the next start does not parse it again.
 #[test]
-#[ignore = "Phase 4 (persistence) not implemented yet: corrupted state files must not brick startup"]
 fn corrupted_persistence_state_starts_empty() {
-    // Once persistence exists: write a corrupted state file next to the
-    // config, start the WM, and assert it starts with an empty session
-    // (no crash, no refusal).
+    let variants: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("truncated", br#"{"version":1,"session_token":"abc""#.to_vec()),
+        (
+            "binary garbage",
+            vec![0x00, 0xff, 0xfe, 0x7f, 0x01, 0x02, 0x03],
+        ),
+        ("valid JSON, wrong schema", br#"{"hello":"world"}"#.to_vec()),
+        (
+            "unsupported version",
+            br#"{"version":999,"session_token":"abc","next_orientation":"vertical","tree":{"version":1,"nodes":[],"root":null,"focused":null}}"#
+                .to_vec(),
+        ),
+        (
+            "invalid tree (cycle)",
+            br#"{"version":1,"session_token":"abc","next_orientation":"vertical","tree":{"version":1,"nodes":[{"type":"split","orientation":"horizontal","percent":0.5,"first":1,"second":1},{"type":"split","orientation":"vertical","percent":0.5,"first":0,"second":0}],"root":0,"focused":null}}"#
+                .to_vec(),
+        ),
+        (
+            "oversized file",
+            vec![b'x'; (i3neu_wm::persist::MAX_STATE_BYTES + 10) as usize],
+        ),
+    ];
+
+    for (name, content) in variants {
+        let Some(xvfb) = common::Xvfb::start() else {
+            println!("{SKIP_MSG}");
+            return;
+        };
+        let client = common::Client::connect(&xvfb);
+        let state_dir = unique(&format!("corrupt-{name}"));
+        fs::create_dir_all(&state_dir).expect("create state directory");
+        let state_path = state_dir.join("state.json");
+        fs::write(&state_path, &content).expect("write corrupt state file");
+
+        let mut wm = common::Wm::start_with_state(&xvfb, Some(&hermetic_config()), &state_path);
+        assert!(
+            wm.alive(),
+            "{name}: WM refused to start with a corrupt state file"
+        );
+        wm.wait_stderr("persisted state is unusable");
+        assert!(
+            state_dir.join("state.json.corrupt").exists(),
+            "{name}: the corrupt file was not moved aside"
+        );
+
+        // Empty session: the first window fills the whole screen instead of
+        // being fitted into a persisted tree.
+        let win = client.create_window(&format!("corrupt-{name}"), false);
+        client.map_window(win);
+        assert_eq!(
+            client.wait_tiled(win),
+            FULL,
+            "{name}: WM did not start with an empty session"
+        );
+
+        drop(wm);
+        drop(xvfb);
+        let _ = fs::remove_dir_all(&state_dir);
+    }
 }

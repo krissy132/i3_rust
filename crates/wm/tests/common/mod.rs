@@ -426,8 +426,14 @@ pub struct Wm {
     /// The config file the WM was started with (robustness tests break this
     /// file to exercise the reload path).
     pub config_path: Option<PathBuf>,
+    /// The crash-recovery state file. Always a unique temp path unless a test
+    /// explicitly reuses one (restart scenarios), so no test ever reads or
+    /// writes the developer's real `~/.local/state/i3neu/state.json`.
+    pub state_path: PathBuf,
     /// Temporary files the harness owns and removes on drop.
     owned_files: Vec<PathBuf>,
+    /// Temporary directories the harness owns and removes on drop.
+    owned_dirs: Vec<PathBuf>,
     stderr_path: PathBuf,
 }
 
@@ -456,9 +462,31 @@ impl Wm {
     /// Like [`Wm::start_with`], but with extra environment variables set on
     /// the WM process — used for test hooks such as the injected-panic hook.
     pub fn start_with_env(xvfb: &Xvfb, config: Option<&Path>, extra_env: &[(&str, &str)]) -> Wm {
+        let state_dir = unique("state");
+        let state_path = state_dir.join("state.json");
+        Wm::start_with_state_and_env(xvfb, config, &state_path, extra_env, true)
+    }
+
+    /// Start the WM with a caller-provided state file (restart scenarios reuse
+    /// the same path for the crashed and the new instance).
+    ///
+    /// The caller owns the state path; the harness does not remove it here so
+    /// it survives the first WM instance.
+    pub fn start_with_state(xvfb: &Xvfb, config: Option<&Path>, state_path: &Path) -> Wm {
+        Wm::start_with_state_and_env(xvfb, config, state_path, &[], false)
+    }
+
+    /// Shared implementation of all start helpers.
+    fn start_with_state_and_env(
+        xvfb: &Xvfb,
+        config: Option<&Path>,
+        state_path: &Path,
+        extra_env: &[(&str, &str)],
+        own_state_dir: bool,
+    ) -> Wm {
         let socket = unique("ipc");
         let stderr_path = unique("wm-stderr");
-        let mut cmd = wm_command(xvfb, &socket, config);
+        let mut cmd = wm_command(xvfb, &socket, config, state_path);
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -473,14 +501,20 @@ impl Wm {
             Ok(child) => child,
             Err(err) => panic!("failed to spawn the WM binary: {err}"),
         };
+        let mut owned_dirs = Vec::new();
+        if own_state_dir && let Some(parent) = state_path.parent() {
+            owned_dirs.push(parent.to_path_buf());
+        }
         let mut wm = Wm {
             child,
             socket,
             config_path: config.map(Path::to_path_buf),
+            state_path: state_path.to_path_buf(),
             stderr_path,
             // The config was created by the harness (unique temp path), so it
             // is ours to clean up.
             owned_files: config.into_iter().map(Path::to_path_buf).collect(),
+            owned_dirs,
         };
         wm.wait_ready();
         wm
@@ -533,6 +567,23 @@ impl Wm {
     pub fn stderr(&self) -> String {
         std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
+
+    /// Wait until the WM's stderr contains `needle`; panics with the full log
+    /// on timeout. Used to prove that a non-fatal problem was actually
+    /// reported instead of silently swallowed.
+    pub fn wait_stderr(&self, needle: &str) -> String {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let stderr = self.stderr();
+            if stderr.contains(needle) {
+                return stderr;
+            }
+            if Instant::now() >= deadline {
+                panic!("WM stderr never contained {needle:?}; stderr: {stderr}");
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
 }
 
 impl Drop for Wm {
@@ -544,19 +595,28 @@ impl Drop for Wm {
         for file in &self.owned_files {
             let _ = std::fs::remove_file(file);
         }
+        let _ = std::fs::remove_file(&self.state_path);
+        let mut corrupt = self.state_path.clone().into_os_string();
+        corrupt.push(".corrupt");
+        let _ = std::fs::remove_file(PathBuf::from(corrupt));
+        for dir in &self.owned_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let _ = std::fs::remove_file(&self.stderr_path);
     }
 }
 
 /// The `i3neu run` command line for the WM. Shared by [`Wm::start_with`] and
 /// by tests that expect startup itself to fail (single-instance check).
-pub fn wm_command(xvfb: &Xvfb, socket: &Path, config: Option<&Path>) -> Command {
+pub fn wm_command(xvfb: &Xvfb, socket: &Path, config: Option<&Path>, state: &Path) -> Command {
     let mut cmd = Command::new(wm_bin());
     cmd.arg("run")
         .arg("--display")
         .arg(xvfb.display_str())
         .arg("--socket")
-        .arg(socket);
+        .arg(socket)
+        .arg("--state")
+        .arg(state);
     if let Some(config) = config {
         cmd.arg("--config").arg(config);
     }
@@ -1239,6 +1299,55 @@ impl Client {
             std::thread::sleep(POLL_INTERVAL);
         }
         false
+    }
+
+    /// Wait until the server reports `expected` as the input focus.
+    pub fn wait_focus(&self, expected: Window) {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if self.get_input_focus() == Some(expected) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "input focus never reached window {expected}; it is on {:?}",
+                    self.get_input_focus()
+                );
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+/// Parse the persisted state file, if it exists and is valid JSON.
+pub fn read_state_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Wait until the state file satisfies `predicate`; returns the matching JSON.
+///
+/// Uses the same deadline/poll policy as every other wait in the harness, so
+/// a test never depends on a fixed sleep after an asynchronous write.
+pub fn wait_state(
+    path: &Path,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Some(value) = read_state_json(path)
+            && predicate(&value)
+        {
+            return value;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "state file {} did not reach the expected content in time; last content: {:?}",
+                path.display(),
+                std::fs::read_to_string(path).ok()
+            );
+        }
+        std::thread::sleep(POLL_INTERVAL);
     }
 }
 
