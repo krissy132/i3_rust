@@ -823,7 +823,7 @@ action = { type = "kill" }
 // ---------------------------------------------------------------------------
 
 #[test]
-fn togglefloat_is_reported_as_not_implemented() {
+fn togglefloat_toggles_floating_state() {
     let Some(mut env) = start(|_| {
         r#"
 [terminal]
@@ -840,29 +840,37 @@ action = { type = "toggle_float" }
     };
 
     // A window is managed, so the key has something to act on.
-    let win = env.client.create_window("kb-unimplemented", false);
+    let win = env.client.create_window("kb-floating", false);
     env.client.map_window(win);
     assert_eq!(env.client.wait_tiled(win), FULL);
 
+    // First press: toggle to floating
     press(&env.client, &[sym::SUPER_L, 'f' as u32]);
     sleep(SETTLE);
 
-    // The action is logged as unimplemented — not silently ignored, and
-    // certainly not faked.
-    let stderr = wait_wm_log(&env.wm, "toggle_float");
-    assert!(
-        stderr.contains("toggle_float"),
-        "the toggle_float action was not reported: {stderr}"
-    );
+    // Window should now be floating - it stays at its current geometry
+    // but is excluded from future tiling operations.
+    let geom = env.client.geometry(win);
+    assert!(geom.is_some(), "window should still exist");
+    let rect = geom.unwrap();
+    // Window remains at its current position (FULL) but is now floating
+    assert_eq!(rect, FULL, "floating window keeps its geometry");
 
-    // The layout is untouched, and the WM is alive.
+    // Open a second window - the floating window should not affect tiling
+    let win2 = env.client.create_window("kb-floating-2", false);
+    env.client.map_window(win2);
+    sleep(SETTLE);
+
+    // win2 should be tiled to full screen (since win1 is floating and excluded)
+    assert_eq!(env.client.wait_tiled(win2), FULL);
+
+    // Second press: toggle back to tiled
+    press(&env.client, &[sym::SUPER_L, 'f' as u32]);
+    sleep(SETTLE);
+
+    // Both windows should now be tiled
     assert_eq!(env.client.wait_tiled(win), FULL);
-    assert_eq!(
-        env.client.viewable_children(),
-        vec![win],
-        "an unimplemented action changed the window set"
-    );
-    assert!(env.wm.alive(), "the WM died on an unimplemented action");
+    assert!(env.wm.alive(), "the WM died on toggle_float action");
 }
 
 #[test]

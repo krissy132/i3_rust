@@ -212,7 +212,22 @@ impl Tree {
             return Ok(());
         };
 
-        let focused = self.focused.ok_or(CoreError::NoFocus)?;
+        // If there's no focused window (e.g., the focused window was made
+        // floating and unfocused), split the root instead.
+        let focused = match self.focused {
+            Some(f) => f,
+            None => {
+                // No focused window: split the root.
+                self.root = Some(self.alloc(Node::Split {
+                    orientation,
+                    percent: 0.5,
+                    first: root,
+                    second: leaf,
+                }));
+                self.focused = Some(window);
+                return Ok(());
+            }
+        };
         let focus_node = self.find_node(focused).ok_or(CoreError::NoFocus)?;
 
         // Find a node with room to host the new window: the focused leaf if it
@@ -494,6 +509,11 @@ impl Tree {
         }
         self.focused = Some(window);
         Ok(())
+    }
+
+    /// Clear the focused window.
+    pub fn unfocus(&mut self) {
+        self.focused = None;
     }
 
     /// Move focus to the nearest window in the given direction (geometric

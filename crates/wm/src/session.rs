@@ -15,7 +15,7 @@
 //! X11 backend (`x11.rs`) is a thin layer that calls these methods and applies
 //! the returned rects to the real server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use i3neu_wm_core::{CoreError, Direction, Orientation, Rect, Tree, WindowId};
 
@@ -48,6 +48,8 @@ pub struct WorkspaceState {
     /// (when the second window arrives) is then `Horizontal`, and the
     /// orientation alternates from there.
     next_orientation: Orientation,
+    /// Set of floating window ids on this workspace.
+    floating: HashSet<u32>,
 }
 
 impl Default for WorkspaceState {
@@ -63,6 +65,7 @@ impl WorkspaceState {
             tree: Tree::with_screen(screen),
             titles: HashMap::new(),
             next_orientation: Orientation::Vertical,
+            floating: HashSet::new(),
         }
     }
 
@@ -72,6 +75,7 @@ impl WorkspaceState {
             tree,
             titles: HashMap::new(),
             next_orientation,
+            floating: HashSet::new(),
         }
     }
 
@@ -118,6 +122,7 @@ impl WorkspaceState {
     /// Stop managing a window: remove it from the layout and forget its title.
     pub(crate) fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
         self.titles.remove(&id);
+        self.floating.remove(&id);
         self.tree.close(WindowId(id))
     }
 
@@ -136,6 +141,59 @@ impl WorkspaceState {
     /// True if the window is currently managed.
     pub fn is_managed(&self, id: u32) -> bool {
         self.tree.contains_window(WindowId(id))
+    }
+
+    /// True if the window is currently floating.
+    pub fn is_floating(&self, id: u32) -> bool {
+        self.floating.contains(&id)
+    }
+
+    /// Toggle the floating state of a managed window.
+    /// When a window becomes floating, it is removed from the tiling tree.
+    /// When it becomes tiled again, it is re-inserted into the tree.
+    pub fn toggle_floating(&mut self, id: u32) -> Result<(), CoreError> {
+        if !self.is_managed(id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        let becoming_floating = !self.floating.contains(&id);
+        if becoming_floating {
+            // Remove from tiling tree
+            self.tree.close(WindowId(id))?;
+            self.floating.insert(id);
+        } else {
+            // Re-insert into tiling tree
+            self.floating.remove(&id);
+            let orientation = self.next_orientation;
+            self.next_orientation = match orientation {
+                Orientation::Horizontal => Orientation::Vertical,
+                Orientation::Vertical => Orientation::Horizontal,
+            };
+            self.tree.insert_window(WindowId(id), orientation)?;
+        }
+        Ok(())
+    }
+
+    /// Set the floating state of a managed window.
+    pub fn set_floating(&mut self, id: u32, floating: bool) -> Result<(), CoreError> {
+        if !self.is_managed(id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        let was_floating = self.floating.contains(&id);
+        if floating && !was_floating {
+            // Remove from tiling tree
+            self.tree.close(WindowId(id))?;
+            self.floating.insert(id);
+        } else if !floating && was_floating {
+            // Re-insert into tiling tree
+            self.floating.remove(&id);
+            let orientation = self.next_orientation;
+            self.next_orientation = match orientation {
+                Orientation::Horizontal => Orientation::Vertical,
+                Orientation::Vertical => Orientation::Horizontal,
+            };
+            self.tree.insert_window(WindowId(id), orientation)?;
+        }
+        Ok(())
     }
 
     /// The focused window, if any.
@@ -169,11 +227,12 @@ impl WorkspaceState {
         self.tree.windows().into_iter().map(|w| w.0).collect()
     }
 
-    /// The layout to apply: `(window id, rect)` in tree order.
+    /// The layout to apply: `(window id, rect)` in tree order (excluding floating windows).
     pub fn layout(&self) -> Vec<(u32, Rect)> {
         self.tree
             .rects()
             .into_iter()
+            .filter(|(w, _)| !self.floating.contains(&w.0))
             .map(|(w, r)| (w.0, r))
             .collect()
     }
@@ -384,6 +443,27 @@ impl Session {
     /// True if the window is currently managed (in any workspace).
     pub fn is_managed(&self, id: u32) -> bool {
         self.workspaces.values().any(|ws| ws.is_managed(id))
+    }
+
+    /// True if the window is currently floating (in any workspace).
+    pub fn is_floating(&self, id: u32) -> bool {
+        self.workspaces.values().any(|ws| ws.is_floating(id))
+    }
+
+    /// Toggle the floating state of a managed window (on whatever workspace it is on).
+    pub fn toggle_floating(&mut self, id: u32) -> Result<(), CoreError> {
+        let ws_num = self
+            .window_workspace(id)
+            .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
+        self.workspace_mut(ws_num).toggle_floating(id)
+    }
+
+    /// Set the floating state of a managed window (on whatever workspace it is on).
+    pub fn set_floating(&mut self, id: u32, floating: bool) -> Result<(), CoreError> {
+        let ws_num = self
+            .window_workspace(id)
+            .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
+        self.workspace_mut(ws_num).set_floating(id, floating)
     }
 
     /// The workspace number a window is on, if managed.

@@ -1940,6 +1940,13 @@ impl X11Backend {
         };
         match managed {
             Ok(()) => {
+                // Check if this is a dialog window (WM_TRANSIENT_FOR set)
+                let is_dialog = self.is_dialog_window(req.window);
+                if is_dialog {
+                    // Auto-float dialog windows
+                    let _ = self.sess().set_floating(req.window, true);
+                    tracing::debug!(window = req.window, "dialog window auto-floated");
+                }
                 // Select PropertyChange on the client window to track title changes
                 let _ = self.conn.change_window_attributes(
                     req.window,
@@ -2109,11 +2116,7 @@ impl X11Backend {
             Action::Reload => self.reload_config(),
             Action::Workspace { number } => self.switch_workspace(*number),
             Action::MoveToWorkspace { number } => self.move_window_to_workspace(*number),
-            Action::ToggleFloat => {
-                tracing::warn!(
-                    "keybinding 'toggle_float' is not implemented yet (no floating support)"
-                );
-            }
+            Action::ToggleFloat => self.toggle_floating(),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
         }
     }
@@ -2439,6 +2442,45 @@ impl X11Backend {
             .0
             .iter()
             .any(|chunk| u32::from_ne_bytes(*chunk) == self.atoms.net_wm_state_fullscreen)
+    }
+
+    /// Toggle floating state of the focused window.
+    fn toggle_floating(&mut self) {
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!("toggle_floating: no window is focused");
+            return;
+        };
+        if let Err(err) = self.sess().toggle_floating(window) {
+            tracing::debug!(window, %err, "toggle_floating failed");
+            return;
+        }
+        // Re-apply layout (floating windows are excluded from tiling)
+        self.apply_layout();
+    }
+
+    /// Check if a window is a dialog (has WM_TRANSIENT_FOR set).
+    fn is_dialog_window(&self, window: Window) -> bool {
+        let atom = match self.conn.intern_atom(true, b"WM_TRANSIENT_FOR") {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply.atom,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if atom == 0 {
+            return false;
+        }
+        let reply = match self
+            .conn
+            .get_property(false, window, atom, AtomEnum::WINDOW, 0, 1)
+        {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        reply.format == 32 && !reply.value.is_empty()
     }
 
     /// Whether the window advertises `protocol` in its `WM_PROTOCOLS`.
