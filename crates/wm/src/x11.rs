@@ -43,7 +43,7 @@ use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, Persister, STATE_VERSION};
-use crate::session::{Session, WorkspaceState, core_direction};
+use crate::session::{Session, Struts, WorkspaceState, core_direction};
 use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
@@ -162,6 +162,9 @@ struct Atoms {
     // EWMH state atoms (for fullscreen)
     net_wm_state: u32,
     net_wm_state_fullscreen: u32,
+    // Strut atoms (for dock/panel detection)
+    net_wm_strut: u32,
+    net_wm_strut_partial: u32,
 }
 
 /// A monitor (output) as reported by RandR.
@@ -402,6 +405,9 @@ impl X11Backend {
                 // EWMH state atoms (for fullscreen)
                 net_wm_state: 0,
                 net_wm_state_fullscreen: 0,
+                // Strut atoms (for dock/panel detection)
+                net_wm_strut: 0,
+                net_wm_strut_partial: 0,
             },
             default_colormap,
             depth,
@@ -959,6 +965,17 @@ impl X11Backend {
         tracing::debug!(
             net_wm_state_fullscreen = self.atoms.net_wm_state_fullscreen,
             "interned _NET_WM_STATE_FULLSCREEN"
+        );
+        // Strut atoms (for dock/panel detection)
+        self.atoms.net_wm_strut = self.intern_atom("_NET_WM_STRUT", false);
+        tracing::debug!(
+            net_wm_strut = self.atoms.net_wm_strut,
+            "interned _NET_WM_STRUT"
+        );
+        self.atoms.net_wm_strut_partial = self.intern_atom("_NET_WM_STRUT_PARTIAL", false);
+        tracing::debug!(
+            net_wm_strut_partial = self.atoms.net_wm_strut_partial,
+            "interned _NET_WM_STRUT_PARTIAL"
         );
     }
 
@@ -1988,10 +2005,19 @@ impl X11Backend {
     }
 
     /// A title changed: refresh the cached title for the session.
+    /// Also handles strut changes from dock/panel windows.
     fn on_property_notify(&mut self, notify: &PropertyNotifyEvent) {
         if notify.state != Property::NEW_VALUE {
             return;
         }
+
+        // Handle strut changes
+        if notify.atom == self.atoms.net_wm_strut || notify.atom == self.atoms.net_wm_strut_partial
+        {
+            self.update_window_struts(notify.window);
+            return;
+        }
+
         if notify.atom != self.atoms.wm_name && notify.atom != self.atoms.net_wm_name {
             return;
         }
@@ -2001,6 +2027,74 @@ impl X11Backend {
         if let Some(title) = self.window_title(notify.window) {
             self.sess().set_title(notify.window, title);
         }
+    }
+
+    /// Update struts for a window (dock/panel) and re-apply layout.
+    fn update_window_struts(&mut self, window: Window) {
+        let struts = self.read_window_struts(window);
+        if struts == Struts::default() {
+            return;
+        }
+        // Find which workspace this window is on (drop the lock before mutable ops)
+        let ws_num = { self.sess().window_workspace(window) };
+        if let Some(ws_num) = ws_num {
+            self.sess().set_workspace_struts(ws_num, struts);
+            // Re-apply layout with new struts
+            self.apply_layout();
+        }
+    }
+
+    /// Read struts from a window's _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL property.
+    fn read_window_struts(&self, window: Window) -> Struts {
+        // Try _NET_WM_STRUT_PARTIAL first (12 values)
+        if self.atoms.net_wm_strut_partial != 0 {
+            if let Ok(reply) = self.conn.get_property(
+                false,
+                window,
+                self.atoms.net_wm_strut_partial,
+                AtomEnum::CARDINAL,
+                0,
+                12,
+            ) {
+                if let Ok(reply) = reply.reply() {
+                    if reply.format == 32 && reply.value.len() >= 48 {
+                        let values: Vec<u32> = reply
+                            .value
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| u32::from_ne_bytes(*chunk))
+                            .collect();
+                        return Struts::from_wm_strut_partial(&values);
+                    }
+                }
+            }
+        }
+        // Fallback to _NET_WM_STRUT (4 values)
+        if self.atoms.net_wm_strut != 0 {
+            if let Ok(reply) = self.conn.get_property(
+                false,
+                window,
+                self.atoms.net_wm_strut,
+                AtomEnum::CARDINAL,
+                0,
+                4,
+            ) {
+                if let Ok(reply) = reply.reply() {
+                    if reply.format == 32 && reply.value.len() >= 16 {
+                        let values: Vec<u32> = reply
+                            .value
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|chunk| u32::from_ne_bytes(*chunk))
+                            .collect();
+                        return Struts::from_wm_strut(&values);
+                    }
+                }
+            }
+        }
+        Struts::default()
     }
 
     /// Client messages: for now only `WM_DELETE_WINDOW` matters — the user
@@ -2774,6 +2868,10 @@ impl X11Backend {
         tracing::debug!(?prev_windows, "unmapping windows from previous workspace");
         for window in prev_windows {
             self.intentional_unmaps.insert(window);
+            // Remove border from unmapped windows
+            let _ = self
+                .conn
+                .configure_window(window, &ConfigureWindowAux::new().border_width(0));
             let _ = self.conn.unmap_window(window);
         }
 
@@ -2815,10 +2913,16 @@ impl X11Backend {
             }
             (focused, current_ws, layouts)
         };
+        const FOCUSED_BORDER_WIDTH: u32 = 2;
+        const FOCUSED_BORDER_PIXEL: u32 = 0x00ff00; // Green border for focused
+        const UNFOCUSED_BORDER_PIXEL: u32 = 0x333333; // Dark grey for unfocused
+
         // Apply layout for each workspace
         for (ws_num, layout) in workspace_layouts {
             for (window, rect) in layout {
                 let focused_here = Some(window) == focused && current_ws == ws_num;
+
+                // Set geometry and border width
                 let aux = ConfigureWindowAux::new()
                     .x(rect.x)
                     .y(rect.y)
@@ -2826,12 +2930,21 @@ impl X11Backend {
                     .height(rect.height);
                 let aux = if focused_here {
                     aux.stack_mode(StackMode::ABOVE)
+                        .border_width(FOCUSED_BORDER_WIDTH)
                 } else {
-                    aux
+                    aux.border_width(0)
                 };
                 // VoidCookies drop their errors silently; BadWindow races show up
                 // later in the event stream and are tolerated there.
                 let _ = self.conn.configure_window(window, &aux);
+
+                // Set border color via ChangeWindowAttributes
+                let attr_aux = if focused_here {
+                    ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
+                } else {
+                    ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
+                };
+                let _ = self.conn.change_window_attributes(window, &attr_aux);
             }
         }
         // Focus the focused window on the current workspace

@@ -19,6 +19,84 @@ use std::collections::{HashMap, HashSet};
 
 use i3neu_wm_core::{CoreError, Direction, Orientation, Rect, Tree, WindowId};
 
+/// Reserved space at screen edges for docks/panels (struts).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Struts {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+    // Partial struts (for panels that don't span the full edge)
+    pub left_start_y: u32,
+    pub left_end_y: u32,
+    pub right_start_y: u32,
+    pub right_end_y: u32,
+    pub top_start_x: u32,
+    pub top_end_x: u32,
+    pub bottom_start_x: u32,
+    pub bottom_end_x: u32,
+}
+
+impl Struts {
+    /// Create struts from _NET_WM_STRUT (4 values: left, right, top, bottom).
+    pub fn from_wm_strut(values: &[u32]) -> Self {
+        if values.len() >= 4 {
+            Struts {
+                left: values[0],
+                right: values[1],
+                top: values[2],
+                bottom: values[3],
+                ..Default::default()
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Create struts from _NET_WM_STRUT_PARTIAL (12 values).
+    /// Order: left, right, top, bottom, left_start_y, left_end_y, right_start_y, right_end_y, top_start_x, top_end_x, bottom_start_x, bottom_end_x
+    pub fn from_wm_strut_partial(values: &[u32]) -> Self {
+        if values.len() >= 12 {
+            Struts {
+                left: values[0],
+                right: values[1],
+                top: values[2],
+                bottom: values[3],
+                left_start_y: values[4],
+                left_end_y: values[5],
+                right_start_y: values[6],
+                right_end_y: values[7],
+                top_start_x: values[8],
+                top_end_x: values[9],
+                bottom_start_x: values[10],
+                bottom_end_x: values[11],
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Apply struts to a screen rect, returning the available area for tiling.
+    pub fn apply(&self, screen: Rect) -> Rect {
+        let mut rect = screen;
+        if self.left > 0 {
+            rect.x = rect.x.saturating_add(self.left as i32);
+            rect.width = rect.width.saturating_sub(self.left);
+        }
+        if self.right > 0 {
+            rect.width = rect.width.saturating_sub(self.right);
+        }
+        if self.top > 0 {
+            rect.y = rect.y.saturating_add(self.top as i32);
+            rect.height = rect.height.saturating_sub(self.top);
+        }
+        if self.bottom > 0 {
+            rect.height = rect.height.saturating_sub(self.bottom);
+        }
+        rect
+    }
+}
+
 /// Translate a config direction into the layout engine's direction.
 ///
 /// The two enums stay separate types on purpose: `config` must not depend on
@@ -50,6 +128,8 @@ pub struct WorkspaceState {
     next_orientation: Orientation,
     /// Set of floating window ids on this workspace.
     floating: HashSet<u32>,
+    /// Reserved space for docks/panels (struts).
+    struts: Struts,
 }
 
 impl Default for WorkspaceState {
@@ -66,6 +146,7 @@ impl WorkspaceState {
             titles: HashMap::new(),
             next_orientation: Orientation::Vertical,
             floating: HashSet::new(),
+            struts: Struts::default(),
         }
     }
 
@@ -76,6 +157,7 @@ impl WorkspaceState {
             titles: HashMap::new(),
             next_orientation,
             floating: HashSet::new(),
+            struts: Struts::default(),
         }
     }
 
@@ -89,14 +171,31 @@ impl WorkspaceState {
         self.next_orientation
     }
 
-    /// The screen area currently being tiled.
+    /// The screen area currently being tiled (without struts).
     pub fn screen(&self) -> Rect {
         self.tree.screen()
+    }
+
+    /// The available area for tiling (screen minus struts).
+    pub fn tiling_area(&self) -> Rect {
+        self.struts.apply(self.tree.screen())
     }
 
     /// Change the tiled screen area (e.g. after a resolution change).
     pub(crate) fn set_screen(&mut self, screen: Rect) {
         self.tree.set_screen(screen);
+    }
+
+    /// Get the current struts.
+    pub fn struts(&self) -> Struts {
+        self.struts
+    }
+
+    /// Update struts for this workspace.
+    pub fn set_struts(&mut self, struts: Struts) {
+        self.struts = struts;
+        // Update the tree's screen to the tiling area
+        self.tree.set_screen(self.tiling_area());
     }
 
     /// Start managing a window: insert it into the layout and record its title.
@@ -373,6 +472,18 @@ impl Session {
         } else {
             // Create workspace with the given screen
             self.workspaces.insert(number, WorkspaceState::new(screen));
+        }
+    }
+
+    /// Get the current struts for a workspace.
+    pub fn workspace_struts(&self, number: u32) -> Option<Struts> {
+        self.workspace(number).map(|ws| ws.struts())
+    }
+
+    /// Set struts for a workspace (for dock/panel detection).
+    pub fn set_workspace_struts(&mut self, number: u32, struts: Struts) {
+        if let Some(ws) = self.workspaces.get_mut(&number) {
+            ws.set_struts(struts);
         }
     }
 
