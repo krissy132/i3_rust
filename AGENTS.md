@@ -143,8 +143,10 @@ mapping at runtime (and re-read on `MappingNotify`), and each binding is
 grabbed for every lock-key combination. Grabs live on the root window with
 `GrabMode::ASYNC` for pointer and keyboard; each `GrabKey` is checked, so a
 `BadAccess` (another client holds the key) is logged and disables exactly one
-binding instead of failing the WM. Re-grabbing releases the old grabs first
-(`UngrabKey` bulk + per-grab).
+binding instead of failing the WM. Re-grabbing computes the delta between the
+previous and the new grab plan: new combinations are grabbed first, then stale
+combinations are released. Combinations that stay bound are never ungrabbed,
+so no key press is lost during a reload.
 
 A reload has two entry points — a `reload` keybinding and an IPC `reload`
 request — and both funnel through `state::reload_from_disk`, which parses &&

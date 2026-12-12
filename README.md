@@ -17,9 +17,9 @@ An i3-like tiling window manager written in Rust, built around two principles:
 
 ## Status
 
-Phase 4 (persistence and crash recovery) is implemented. The layout engine,
-config model, IPC protocol, X11 backend, keybindings and crash recovery are
-tested; the GUI is still work in progress.
+Workspaces (multi-workspace tiling with crash recovery across workspaces) are
+implemented. The layout engine, config model, IPC protocol, X11 backend,
+keybindings and crash recovery are tested; the GUI is still work in progress.
 
 Crash recovery is real, not a plan: the WM persists the window tree on every
 layout change and, after a `kill -9` or restart on the **same X server**,
@@ -53,7 +53,7 @@ that reached disk.
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace -- -- -D warnings
+cargo clippy --workspace -- -D warnings
 ```
 
 For the full, reproducible quality gate (the same one CI runs: formatting,
@@ -90,10 +90,10 @@ Check it before applying:
 
 ```sh
 # the default config (~/.config/i3neu/config.toml)
-wm config --check
+i3neu config check
 
 # or any other file, without touching the real config
-wm config check --config /path/to/candidate.toml
+i3neu config check --config /path/to/candidate.toml
 ```
 
 The check reports ordinary errors **and** key names that no keyboard can

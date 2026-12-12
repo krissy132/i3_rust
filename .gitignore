@@ -6,3 +6,6 @@
 
 # German-language planning doc, kept local (public repo is English-only)
 /plan.md
+
+# opencode notes, not part of the project
+/opencode/notes.md
