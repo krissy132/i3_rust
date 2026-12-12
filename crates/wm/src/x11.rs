@@ -795,6 +795,10 @@ impl X11Backend {
                         if let Some(floating_state) = state.workspace_floating.get(&ws_num) {
                             ws.restore_floating(floating_state.windows.clone());
                         }
+                        // Restore fullscreen window state
+                        if let Some(fullscreen_state) = state.workspace_fullscreen.get(&ws_num) {
+                            ws.restore_fullscreen(fullscreen_state.windows.clone());
+                        }
                         workspaces.insert(ws_num, ws);
                         restored_any = true;
                     }
@@ -921,6 +925,24 @@ impl X11Backend {
                             None
                         } else {
                             Some((n, persist::WorkspaceFloatingState { windows: floating }))
+                        }
+                    })
+                    .collect(),
+                workspace_fullscreen: session
+                    .workspace_numbers()
+                    .into_iter()
+                    .filter_map(|n| {
+                        let ws = session.workspace(n)?;
+                        let fullscreen = ws.fullscreen_windows();
+                        if fullscreen.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                n,
+                                persist::WorkspaceFullscreenState {
+                                    windows: fullscreen,
+                                },
+                            ))
                         }
                     })
                     .collect(),
@@ -2056,7 +2078,7 @@ impl X11Backend {
     }
 
     /// A title changed: refresh the cached title for the session.
-    /// Also handles strut changes from dock/panel windows.
+    /// Also handles strut changes and fullscreen state changes from dock/panel windows.
     fn on_property_notify(&mut self, notify: &PropertyNotifyEvent) {
         if notify.state != Property::NEW_VALUE {
             return;
@@ -2066,6 +2088,20 @@ impl X11Backend {
         if notify.atom == self.atoms.net_wm_strut || notify.atom == self.atoms.net_wm_strut_partial
         {
             self.update_window_struts(notify.window);
+            return;
+        }
+
+        // Handle _NET_WM_STATE changes (e.g., fullscreen state changes from client)
+        if notify.atom == self.atoms.net_wm_state {
+            if !self.sess().is_managed(notify.window) {
+                return;
+            }
+            let fullscreen = self.get_window_fullscreen_state(notify.window);
+            if let Err(err) = self.sess().set_fullscreen(notify.window, fullscreen) {
+                tracing::debug!(window = notify.window, %err, "set_fullscreen from property notify failed");
+            } else {
+                self.apply_layout();
+            }
             return;
         }
 
@@ -2513,12 +2549,9 @@ impl X11Backend {
 
     /// Toggle fullscreen state of the focused window using EWMH.
     ///
-    /// Sends a `_NET_WM_STATE` client message to toggle the
-    /// `_NET_WM_STATE_FULLSCREEN` state. The client (if EWMH-compliant) will
-    /// respond with a `PropertyNotify` on `_NET_WM_STATE`, and the window
-    /// manager should then update the window's geometry to fill the screen.
-    /// For now we also re-tile (which puts the window fullscreen if it's the
-    /// only one, or we could implement a dedicated fullscreen layer).
+    /// Sends a `_NET_WM_STATE` client message to the ROOT window (per EWMH spec)
+    /// to add/remove `_NET_WM_STATE_FULLSCREEN`. The WM manages the fullscreen
+    /// state internally and updates the window geometry accordingly.
     fn toggle_fullscreen(&mut self) {
         let Some(window) = self.sess().focused() else {
             tracing::debug!("toggle_fullscreen: no window is focused");
@@ -2528,13 +2561,20 @@ impl X11Backend {
             tracing::debug!("toggle_fullscreen: EWMH atoms not available");
             return;
         }
-        // Check current fullscreen state
-        let is_fullscreen = self.get_window_fullscreen_state(window);
-        // EWMH _NET_WM_STATE actions: 0 = remove, 1 = add, 2 = toggle
-        let action = if is_fullscreen { 0u32 } else { 1u32 };
+        // Toggle fullscreen state in the session first
+        let is_fullscreen = self.sess().is_fullscreen(window);
+        let action = if is_fullscreen { 0u32 } else { 1u32 }; // 0 = remove, 1 = add
+        // Update session state
+        if let Err(err) = self.sess().toggle_fullscreen(window) {
+            tracing::debug!(window, %err, "toggle_fullscreen failed");
+            return;
+        }
+
+        // Send _NET_WM_STATE client message to ROOT window with SubstructureNotify mask
+        // (per EWMH: client messages for state changes must be sent to root)
         let message = ClientMessageEvent::new(
             32,
-            window,
+            self.root,
             self.atoms.net_wm_state,
             ClientMessageData::from([
                 action,
@@ -2544,15 +2584,60 @@ impl X11Backend {
                 0,
             ]),
         );
-        if let Ok(cookie) = self
-            .conn
-            .send_event(false, window, EventMask::NO_EVENT, message)
-            && let Err(err) = cookie.check()
+        if let Ok(cookie) = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            message,
+        ) && let Err(err) = cookie.check()
         {
             tracing::debug!(window, %err, "_NET_WM_STATE could not be delivered");
         }
-        // Re-tile to apply the fullscreen geometry (if the client accepts it)
+        // Also update the window's _NET_WM_STATE property directly to reflect the state
+        self.update_window_fullscreen_property(window, !is_fullscreen);
+        // Re-apply layout to position/size the fullscreen window
         self.apply_layout();
+    }
+
+    /// Update the _NET_WM_STATE property on a window to reflect fullscreen state.
+    fn update_window_fullscreen_property(&self, window: Window, fullscreen: bool) {
+        if self.atoms.net_wm_state == 0 || self.atoms.net_wm_state_fullscreen == 0 {
+            return;
+        }
+        let mut states = Vec::new();
+        if fullscreen {
+            states.push(self.atoms.net_wm_state_fullscreen);
+        }
+        // Read existing states and preserve non-fullscreen ones
+        if let Ok(reply) = self.conn.get_property(
+            false,
+            window,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            0,
+            64,
+        ) && let Ok(reply) = reply.reply()
+            && reply.format == 32
+        {
+            for chunk in reply.value.as_chunks::<4>().0 {
+                let atom = u32::from_ne_bytes(*chunk);
+                if atom != self.atoms.net_wm_state_fullscreen && atom != 0 {
+                    states.push(atom);
+                }
+            }
+        }
+        // Write the updated state list
+        let data: Vec<u8> = states.iter().flat_map(|s| s.to_ne_bytes()).collect();
+        let data_len = (data.len() / 4) as u32; // 4 bytes per u32
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            window,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            32,
+            data_len,
+            &data,
+        );
     }
 
     /// Check if a window currently has the _NET_WM_STATE_FULLSCREEN state.
@@ -2968,6 +3053,7 @@ impl X11Backend {
         for (ws_num, layout) in workspace_layouts {
             for (window, rect) in layout {
                 let focused_here = Some(window) == focused && current_ws == ws_num;
+                let is_fullscreen = self.sess().is_fullscreen(window);
 
                 // Set geometry and border width
                 let aux = ConfigureWindowAux::new()
@@ -2975,7 +3061,10 @@ impl X11Backend {
                     .y(rect.y)
                     .width(rect.width)
                     .height(rect.height);
-                let aux = if focused_here {
+                let aux = if is_fullscreen {
+                    // Fullscreen windows are always on top with no border
+                    aux.stack_mode(StackMode::ABOVE).border_width(0)
+                } else if focused_here {
                     aux.stack_mode(StackMode::ABOVE)
                         .border_width(FOCUSED_BORDER_WIDTH)
                 } else {
@@ -2986,7 +3075,10 @@ impl X11Backend {
                 let _ = self.conn.configure_window(window, &aux);
 
                 // Set border color via ChangeWindowAttributes
-                let attr_aux = if focused_here {
+                let attr_aux = if is_fullscreen {
+                    // No border for fullscreen
+                    ChangeWindowAttributesAux::new()
+                } else if focused_here {
                     ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
                 } else {
                     ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)

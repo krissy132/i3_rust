@@ -80,6 +80,13 @@ pub struct WorkspaceFloatingState {
     pub windows: HashMap<u32, Rect>,
 }
 
+/// Fullscreen window state for a workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceFullscreenState {
+    /// Fullscreen window IDs and their saved geometries (before fullscreen).
+    pub windows: HashMap<u32, Rect>,
+}
+
 /// Everything persisted across a WM restart on the same X server.
 ///
 /// Per-workspace `next_orientation` belongs here, not to the tree snapshot: it
@@ -102,6 +109,9 @@ pub struct PersistedState {
     /// Per-workspace floating window state (window IDs and geometries).
     #[serde(default)]
     pub workspace_floating: HashMap<u32, WorkspaceFloatingState>,
+    /// Per-workspace fullscreen window state (window IDs and saved geometries).
+    #[serde(default)]
+    pub workspace_fullscreen: HashMap<u32, WorkspaceFullscreenState>,
 }
 
 impl PersistedState {
@@ -123,6 +133,7 @@ impl PersistedState {
             workspaces,
             workspace_policies,
             workspace_floating: HashMap::new(),
+            workspace_fullscreen: HashMap::new(),
         }
     }
 }
@@ -319,6 +330,12 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
+    // Every fullscreen state must be for a workspace that exists (or can be created)
+    for &num in state.workspace_fullscreen.keys() {
+        if num == 0 || num > 99 {
+            return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+        }
+    }
     // Current workspace must exist (either in workspaces or be creatable)
     // We allow current_workspace without an entry (empty workspace)
     for tree in state.workspaces.values() {
@@ -338,6 +355,14 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
     // Check for duplicate window IDs in floating state (and between floating and tree)
     for floating in state.workspace_floating.values() {
         for &window in floating.windows.keys() {
+            if !seen.insert(window) {
+                return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+            }
+        }
+    }
+    // Check for duplicate window IDs in fullscreen state (and between fullscreen and tree/floating)
+    for fullscreen in state.workspace_fullscreen.values() {
+        for &window in fullscreen.windows.keys() {
             if !seen.insert(window) {
                 return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
             }
@@ -688,6 +713,7 @@ mod tests {
             workspaces,
             workspace_policies,
             workspace_floating: HashMap::new(),
+            workspace_fullscreen: HashMap::new(),
         }
     }
 

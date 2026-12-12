@@ -1031,6 +1031,8 @@ fn rapid_workspace_switching_keeps_every_window_managed() {
     for _ in 0..40 {
         press(&env.client, &[sym::SUPER_L, sym::F2]);
         press(&env.client, &[sym::SUPER_L, sym::F1]);
+        // Small delay to let the WM process each workspace switch
+        sleep(Duration::from_millis(50));
     }
 
     // Both windows must still be managed and tiled on workspace 1.

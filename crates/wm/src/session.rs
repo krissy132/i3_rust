@@ -131,6 +131,10 @@ pub struct WorkspaceState {
     /// Floating window geometries (position + size) for windows currently floating.
     /// This is persisted so floating windows restore to their position/size after restart.
     floating_geometry: HashMap<u32, Rect>,
+    /// Set of fullscreen window ids on this workspace.
+    fullscreen: HashSet<u32>,
+    /// Saved geometry of windows before they entered fullscreen (for restoration).
+    fullscreen_saved_geometry: HashMap<u32, Rect>,
     /// Reserved space for docks/panels (struts).
     struts: Struts,
 }
@@ -150,6 +154,8 @@ impl WorkspaceState {
             next_orientation: Orientation::Vertical,
             floating: HashSet::new(),
             floating_geometry: HashMap::new(),
+            fullscreen: HashSet::new(),
+            fullscreen_saved_geometry: HashMap::new(),
             struts: Struts::default(),
         }
     }
@@ -162,6 +168,8 @@ impl WorkspaceState {
             next_orientation,
             floating: HashSet::new(),
             floating_geometry: HashMap::new(),
+            fullscreen: HashSet::new(),
+            fullscreen_saved_geometry: HashMap::new(),
             struts: Struts::default(),
         }
     }
@@ -173,6 +181,17 @@ impl WorkspaceState {
             if self.tree.contains_window(WindowId(window)) {
                 self.floating.insert(window);
                 self.floating_geometry.insert(window, rect);
+            }
+        }
+    }
+
+    /// Restore fullscreen window state from persisted data.
+    /// Only restores fullscreen state for windows that exist in the tree.
+    pub fn restore_fullscreen(&mut self, fullscreen_windows: HashMap<u32, Rect>) {
+        for (window, rect) in fullscreen_windows {
+            if self.tree.contains_window(WindowId(window)) {
+                self.fullscreen.insert(window);
+                self.fullscreen_saved_geometry.insert(window, rect);
             }
         }
     }
@@ -239,6 +258,8 @@ impl WorkspaceState {
         self.titles.remove(&id);
         self.floating.remove(&id);
         self.floating_geometry.remove(&id);
+        self.fullscreen.remove(&id);
+        self.fullscreen_saved_geometry.remove(&id);
         self.tree.close(WindowId(id))
     }
 
@@ -322,6 +343,58 @@ impl WorkspaceState {
         Ok(())
     }
 
+    /// True if the window is currently fullscreen.
+    pub fn is_fullscreen(&self, id: u32) -> bool {
+        self.fullscreen.contains(&id)
+    }
+
+    /// Toggle the fullscreen state of a managed window.
+    /// When entering fullscreen, saves the current geometry and makes the window fill the screen.
+    /// When exiting fullscreen, restores the saved geometry.
+    pub fn toggle_fullscreen(&mut self, id: u32) -> Result<(), CoreError> {
+        if !self.is_managed(id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        let becoming_fullscreen = !self.fullscreen.contains(&id);
+        if becoming_fullscreen {
+            // Save current geometry before fullscreen
+            if let Some(rect) = self.rect(id) {
+                self.fullscreen_saved_geometry.insert(id, rect);
+            }
+            self.fullscreen.insert(id);
+        } else {
+            // Exiting fullscreen: restore saved geometry
+            self.fullscreen.remove(&id);
+            self.fullscreen_saved_geometry.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Set the fullscreen state of a managed window.
+    pub fn set_fullscreen(&mut self, id: u32, fullscreen: bool) -> Result<(), CoreError> {
+        if !self.is_managed(id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        let was_fullscreen = self.fullscreen.contains(&id);
+        if fullscreen && !was_fullscreen {
+            // Save current geometry before fullscreen
+            if let Some(rect) = self.rect(id) {
+                self.fullscreen_saved_geometry.insert(id, rect);
+            }
+            self.fullscreen.insert(id);
+        } else if !fullscreen && was_fullscreen {
+            // Exiting fullscreen: restore saved geometry
+            self.fullscreen.remove(&id);
+            self.fullscreen_saved_geometry.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Get the saved geometry for a fullscreen window (if any).
+    pub fn fullscreen_saved_geometry(&self, id: u32) -> Option<Rect> {
+        self.fullscreen_saved_geometry.get(&id).copied()
+    }
+
     /// The focused window, if any.
     pub fn focused(&self) -> Option<u32> {
         self.tree.focused_window().map(|w| w.0)
@@ -362,24 +435,35 @@ impl WorkspaceState {
 
     /// The layout to apply: `(window id, rect)` in tree order.
     /// Floating windows use their stored floating geometry instead of the tree's calculated rect.
+    /// Fullscreen windows use the full screen area.
     pub fn layout(&self) -> Vec<(u32, Rect)> {
         let mut result = Vec::new();
+        let screen = self.tree.screen();
         // Add tiled windows
         for (w, r) in self.tree.rects() {
-            if !self.floating.contains(&w.0) {
-                result.push((w.0, r));
+            let id = w.0;
+            if !self.floating.contains(&id) && !self.fullscreen.contains(&id) {
+                result.push((id, r));
             }
         }
         // Add floating windows with their stored geometry
         for (window, &rect) in &self.floating_geometry {
             result.push((*window, rect));
         }
+        // Add fullscreen windows with full screen geometry
+        for id in &self.fullscreen {
+            result.push((*id, screen));
+        }
         result
     }
 
-    /// The rect of a managed window (tiled or floating).
+    /// The rect of a managed window (tiled, floating, or fullscreen).
     pub fn rect(&self, id: u32) -> Option<Rect> {
-        // Check floating geometry first
+        // Check fullscreen first (fullscreen windows fill the screen)
+        if self.fullscreen.contains(&id) {
+            return Some(self.tree.screen());
+        }
+        // Check floating geometry
         if let Some(&rect) = self.floating_geometry.get(&id) {
             return Some(rect);
         }
@@ -397,6 +481,18 @@ impl WorkspaceState {
         self.floating
             .iter()
             .filter_map(|id| self.floating_geometry.get(id).map(|rect| (*id, *rect)))
+            .collect()
+    }
+
+    /// Get all fullscreen windows with their saved geometries.
+    pub fn fullscreen_windows(&self) -> HashMap<u32, Rect> {
+        self.fullscreen
+            .iter()
+            .filter_map(|id| {
+                self.fullscreen_saved_geometry
+                    .get(id)
+                    .map(|rect| (*id, *rect))
+            })
             .collect()
     }
 
@@ -631,6 +727,27 @@ impl Session {
             .window_workspace(id)
             .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
         self.workspace_mut(ws_num).set_floating(id, floating)
+    }
+
+    /// True if the window is currently fullscreen (in any workspace).
+    pub fn is_fullscreen(&self, id: u32) -> bool {
+        self.workspaces.values().any(|ws| ws.is_fullscreen(id))
+    }
+
+    /// Toggle the fullscreen state of a managed window (on whatever workspace it is on).
+    pub fn toggle_fullscreen(&mut self, id: u32) -> Result<(), CoreError> {
+        let ws_num = self
+            .window_workspace(id)
+            .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
+        self.workspace_mut(ws_num).toggle_fullscreen(id)
+    }
+
+    /// Set the fullscreen state of a managed window (on whatever workspace it is on).
+    pub fn set_fullscreen(&mut self, id: u32, fullscreen: bool) -> Result<(), CoreError> {
+        let ws_num = self
+            .window_workspace(id)
+            .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
+        self.workspace_mut(ws_num).set_fullscreen(id, fullscreen)
     }
 
     /// The workspace number a window is on, if managed.
