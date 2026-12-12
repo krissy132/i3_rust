@@ -10,7 +10,7 @@ repository.workspace = true
 i3neu-config = { path = "../config" }
 i3neu-wm-core = { path = "../wm-core" }
 i3neu-protocol = { path = "../protocol" }
-x11rb = { workspace = true }
+x11rb = { workspace = true, features = ["randr"] }
 xkeysym = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }

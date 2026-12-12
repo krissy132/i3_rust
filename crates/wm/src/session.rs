@@ -205,6 +205,9 @@ pub struct Session {
     workspaces: HashMap<u32, WorkspaceState>,
     /// The currently visible workspace number.
     current_workspace: u32,
+    /// Optional monitor index assigned to each workspace (for multi-monitor).
+    /// None means the workspace uses the default screen.
+    workspace_monitors: HashMap<u32, usize>,
 }
 
 impl Default for Session {
@@ -221,6 +224,7 @@ impl Session {
         Self {
             workspaces,
             current_workspace: 1,
+            workspace_monitors: HashMap::new(),
         }
     }
 
@@ -229,6 +233,7 @@ impl Session {
         Self {
             workspaces,
             current_workspace,
+            workspace_monitors: HashMap::new(),
         }
     }
 
@@ -248,7 +253,12 @@ impl Session {
 
     /// Get a mutable reference to a workspace, creating it if it doesn't exist.
     fn workspace_mut(&mut self, number: u32) -> &mut WorkspaceState {
-        let screen = self.screen();
+        // Use the default screen (first workspace's screen) as fallback
+        let screen = self
+            .workspaces
+            .get(&1)
+            .map(|ws| ws.screen())
+            .unwrap_or(Rect::default());
         self.workspaces
             .entry(number)
             .or_insert_with(|| WorkspaceState::new(screen))
@@ -276,16 +286,46 @@ impl Session {
         numbers
     }
 
-    /// The screen area currently being tiled.
+    /// The screen area currently being tiled (for the current workspace).
     pub fn screen(&self) -> Rect {
         self.current().screen()
     }
 
-    /// Change the tiled screen area (e.g. after a resolution change).
+    /// Get the screen rect for a specific workspace.
+    pub fn workspace_screen(&self, number: u32) -> Option<Rect> {
+        self.workspace(number).map(|ws| ws.screen())
+    }
+
+    /// Change the tiled screen area for all workspaces not assigned to a monitor.
+    /// Workspaces with an explicit monitor assignment keep their monitor's rect.
     pub fn set_screen(&mut self, screen: Rect) {
-        for ws in self.workspaces.values_mut() {
-            ws.set_screen(screen);
+        for (num, ws) in self.workspaces.iter_mut() {
+            if !self.workspace_monitors.contains_key(num) {
+                ws.set_screen(screen);
+            }
         }
+    }
+
+    /// Set the screen rect for a specific workspace (for multi-monitor).
+    /// This overrides the default screen for that workspace.
+    pub fn set_workspace_screen(&mut self, number: u32, screen: Rect) {
+        if let Some(ws) = self.workspaces.get_mut(&number) {
+            ws.set_screen(screen);
+        } else {
+            // Create workspace with the given screen
+            self.workspaces.insert(number, WorkspaceState::new(screen));
+        }
+    }
+
+    /// Assign a workspace to a monitor index.
+    /// The workspace will use the monitor's rect (set via `set_workspace_screen`).
+    pub fn set_workspace_monitor(&mut self, number: u32, monitor_index: usize) {
+        self.workspace_monitors.insert(number, monitor_index);
+    }
+
+    /// Get the monitor index assigned to a workspace, if any.
+    pub fn workspace_monitor(&self, number: u32) -> Option<usize> {
+        self.workspace_monitors.get(&number).copied()
     }
 
     /// Switch to a different workspace. Returns the number of the previously

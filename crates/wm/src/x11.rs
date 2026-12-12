@@ -30,6 +30,7 @@ use i3neu_wm_core::{Direction, Orientation, Rect, Tree, WindowId};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
+use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo, NotifyMask};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
@@ -161,6 +162,19 @@ struct Atoms {
     // EWMH state atoms (for fullscreen)
     net_wm_state: u32,
     net_wm_state_fullscreen: u32,
+}
+
+/// A monitor (output) as reported by RandR.
+#[derive(Debug, Clone)]
+struct Monitor {
+    /// RandR output ID
+    output: x11rb::protocol::randr::Output,
+    /// Monitor name (atom)
+    name: u32,
+    /// Whether this is the primary monitor
+    primary: bool,
+    /// Monitor geometry in screen coordinates
+    rect: Rect,
 }
 
 /// Wakeup mechanism for the blocking event loop: a Unix socket pair.
@@ -335,6 +349,8 @@ pub struct X11Backend {
     intentional_unmaps: std::collections::HashSet<Window>,
     /// Receiver for X11 actions from the IPC thread.
     action_receiver: Option<std::sync::mpsc::Receiver<X11Action>>,
+    /// Detected monitors (outputs) from RandR.
+    monitors: Vec<Monitor>,
 }
 
 impl X11Backend {
@@ -404,6 +420,7 @@ impl X11Backend {
             pending_state: None,
             intentional_unmaps: std::collections::HashSet::new(),
             action_receiver: None,
+            monitors: Vec::new(),
         };
         backend.resolve_atoms();
 
@@ -425,6 +442,9 @@ impl X11Backend {
         // the default X11 stipple pattern. #1e1e2e (RGB 30,30,46) — a dark
         // blue-grey that looks clean and modern.
         backend.set_root_background();
+
+        // Detect monitors via RandR
+        backend.detect_monitors();
 
         tracing::debug!(?screen_rect, root, "connected to X server");
         Ok(backend)
@@ -1158,6 +1178,173 @@ impl X11Backend {
             .check()
     }
 
+    /// Subscribe to RandR events for monitor hotplug detection.
+    pub fn subscribe_randr(&self) -> Result<(), ReplyError> {
+        self.conn
+            .randr_select_input(self.root, NotifyMask::SCREEN_CHANGE)
+            .map_err(ReplyError::from)?
+            .check()
+    }
+
+    /// Detect connected monitors via RandR and update workspace assignments.
+    fn detect_monitors(&mut self) {
+        // Try to get monitors via the higher-level GetMonitors API (RandR 1.5+)
+        let monitors = self
+            .conn
+            .randr_get_monitors(self.root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.monitors);
+        if let Some(monitors) = monitors {
+            self.process_monitors(&monitors);
+            return;
+        }
+        // Fallback: use GetScreenResources + GetOutputInfo + GetCrtcInfo
+        self.detect_monitors_fallback();
+    }
+
+    /// Process monitor info from GetMonitors reply.
+    fn process_monitors(&mut self, monitors: &[MonitorInfo]) {
+        let mut new_monitors = Vec::new();
+        for (i, m) in monitors.iter().enumerate() {
+            let rect = Rect::new(m.x as i32, m.y as i32, m.width as u32, m.height as u32);
+            new_monitors.push(Monitor {
+                output: m.outputs.first().copied().unwrap_or_default(),
+                name: m.name,
+                primary: m.primary,
+                rect,
+            });
+            tracing::debug!(
+                index = i,
+                name = ?m.name,
+                primary = m.primary,
+                x = m.x,
+                y = m.y,
+                width = m.width,
+                height = m.height,
+                "detected monitor"
+            );
+        }
+        // Sort monitors by X position (left to right), then Y (top to bottom)
+        new_monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
+        // Deduplicate monitors with identical geometries (can happen in Xvfb)
+        new_monitors.dedup_by(|a, b| a.rect == b.rect);
+        self.monitors = new_monitors;
+        self.assign_workspaces_to_monitors();
+    }
+
+    /// Fallback monitor detection using GetScreenResources.
+    fn detect_monitors_fallback(&mut self) {
+        let Ok(reply) = self.conn.randr_get_screen_resources_current(self.root) else {
+            tracing::warn!("RandR GetScreenResourcesCurrent failed; using single screen");
+            return;
+        };
+        let Ok(resources) = reply.reply() else {
+            tracing::warn!("RandR GetScreenResourcesCurrent reply failed; using single screen");
+            return;
+        };
+
+        let mut new_monitors = Vec::new();
+        for (i, &output) in resources.outputs.iter().enumerate() {
+            let Ok(output_reply) = self
+                .conn
+                .randr_get_output_info(output, resources.config_timestamp)
+            else {
+                continue;
+            };
+            let Ok(output_info) = output_reply.reply() else {
+                continue;
+            };
+            // Skip disconnected outputs
+            if output_info.connection != x11rb::protocol::randr::Connection::CONNECTED {
+                continue;
+            }
+            // Get CRTC info for position and mode
+            if output_info.crtc == 0 {
+                continue;
+            }
+            let Ok(crtc_reply) = self
+                .conn
+                .randr_get_crtc_info(output_info.crtc, resources.config_timestamp)
+            else {
+                continue;
+            };
+            let Ok(crtc_info) = crtc_reply.reply() else {
+                continue;
+            };
+            let rect = Rect::new(
+                crtc_info.x as i32,
+                crtc_info.y as i32,
+                crtc_info.width as u32,
+                crtc_info.height as u32,
+            );
+            // Convert output name (Vec<u8>) to atom by interning, or use 0
+            let name_atom = if !output_info.name.is_empty() {
+                self.conn
+                    .intern_atom(false, &output_info.name)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.atom)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            new_monitors.push(Monitor {
+                output,
+                name: name_atom,
+                primary: false, // We don't easily know primary in fallback
+                rect,
+            });
+            tracing::debug!(
+                index = i,
+                output = ?output,
+                x = crtc_info.x,
+                y = crtc_info.y,
+                width = crtc_info.width,
+                height = crtc_info.height,
+                "detected monitor (fallback)"
+            );
+        }
+        // Sort monitors by X position (left to right), then Y (top to bottom)
+        new_monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
+        // Deduplicate monitors with identical geometries
+        new_monitors.dedup_by(|a, b| a.rect == b.rect);
+        self.monitors = new_monitors;
+        self.assign_workspaces_to_monitors();
+    }
+
+    /// Assign workspaces to monitors: one workspace per monitor, in order.
+    fn assign_workspaces_to_monitors(&mut self) {
+        let mut session = self.sess();
+        for (monitor_index, monitor) in self.monitors.iter().enumerate() {
+            let workspace_num = (monitor_index + 1) as u32;
+            // Set the workspace's screen rect to this monitor's rect
+            session.set_workspace_screen(workspace_num, monitor.rect);
+            // Track the monitor assignment
+            session.set_workspace_monitor(workspace_num, monitor_index);
+            tracing::debug!(
+                workspace = workspace_num,
+                monitor = monitor_index,
+                x = monitor.rect.x,
+                y = monitor.rect.y,
+                width = monitor.rect.width,
+                height = monitor.rect.height,
+                "assigned workspace to monitor"
+            );
+        }
+        // For any remaining workspaces without a monitor, use the first monitor's rect
+        // or the default screen if no monitors
+        if !self.monitors.is_empty() {
+            let first_monitor_rect = self.monitors[0].rect;
+            let workspace_numbers = session.workspace_numbers();
+            for ws_num in workspace_numbers {
+                if session.workspace_monitor(ws_num).is_none() {
+                    session.set_workspace_screen(ws_num, first_monitor_rect);
+                }
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Key grabs
     // -----------------------------------------------------------------------
@@ -1724,6 +1911,8 @@ impl X11Backend {
             Event::KeyPress(press) => self.on_key_press(press),
             Event::MappingNotify(notify) => self.on_mapping_notify(notify),
             Event::Error(err) => self.on_x11_error(err),
+            #[cfg(feature = "randr")]
+            Event::RandrScreenChangeNotify(notify) => self.on_randr_screen_change(notify),
             // Exposures, focus changes and anything else are deliberately
             // ignored: the tiling layout is authoritative, not the client's idea.
             _ => {}
@@ -2045,6 +2234,20 @@ impl X11Backend {
                 let _ = child.wait();
             }
         }
+    }
+
+    /// Handle RandR screen change notification (monitor hotplug/resolution change).
+    #[cfg(feature = "randr")]
+    fn on_randr_screen_change(&mut self, notify: &x11rb::protocol::randr::ScreenChangeNotifyEvent) {
+        tracing::info!(
+            width = notify.width,
+            height = notify.height,
+            "RandR screen change detected; re-detecting monitors"
+        );
+        // Re-detect monitors
+        self.detect_monitors();
+        // Re-apply layout for all workspaces
+        self.apply_layout();
     }
 
     /// Move focus to the nearest window in the given direction.
@@ -2550,30 +2753,46 @@ impl X11Backend {
     }
 
     /// Push the session layout to the X server and focus the focused window.
+    /// With multi-monitor, applies layout for all workspaces on their assigned monitors.
     fn apply_layout(&mut self) {
         // Copy the data out under a single lock, then apply it without holding
         // the lock: the configure_window calls are X11 round-trips and must not
         // block the IPC reader.
-        let (focused, layout) = {
+        let (focused, current_ws, workspace_layouts) = {
             let session = self.sess();
-            (session.focused(), session.layout())
+            let focused = session.focused();
+            let current_ws = session.current_workspace();
+            let mut layouts = Vec::new();
+            for ws_num in session.workspace_numbers() {
+                if let Some(ws) = session.workspace(ws_num) {
+                    let ws_layout = ws.layout();
+                    if !ws_layout.is_empty() {
+                        layouts.push((ws_num, ws_layout));
+                    }
+                }
+            }
+            (focused, current_ws, layouts)
         };
-        for (window, rect) in layout {
-            let focused_here = Some(window) == focused;
-            let aux = ConfigureWindowAux::new()
-                .x(rect.x)
-                .y(rect.y)
-                .width(rect.width)
-                .height(rect.height);
-            let aux = if focused_here {
-                aux.stack_mode(StackMode::ABOVE)
-            } else {
-                aux
-            };
-            // VoidCookies drop their errors silently; BadWindow races show up
-            // later in the event stream and are tolerated there.
-            let _ = self.conn.configure_window(window, &aux);
+        // Apply layout for each workspace
+        for (ws_num, layout) in workspace_layouts {
+            for (window, rect) in layout {
+                let focused_here = Some(window) == focused && current_ws == ws_num;
+                let aux = ConfigureWindowAux::new()
+                    .x(rect.x)
+                    .y(rect.y)
+                    .width(rect.width)
+                    .height(rect.height);
+                let aux = if focused_here {
+                    aux.stack_mode(StackMode::ABOVE)
+                } else {
+                    aux
+                };
+                // VoidCookies drop their errors silently; BadWindow races show up
+                // later in the event stream and are tolerated there.
+                let _ = self.conn.configure_window(window, &aux);
+            }
         }
+        // Focus the focused window on the current workspace
         if let Some(focused) = focused {
             let _ = self
                 .conn

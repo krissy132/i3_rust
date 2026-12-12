@@ -139,6 +139,11 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .subscribe()
         .map_err(|err| format!("subscribing to root events: {err}"))?;
 
+    // Subscribe to RandR events for monitor hotplug detection
+    backend
+        .subscribe_randr()
+        .map_err(|err| format!("subscribing to RandR events: {err}"))?;
+
     // Initialize EWMH root window properties (must be after subscribe)
     backend.init_ewmh();
 
