@@ -1225,22 +1225,24 @@ impl X11Backend {
         let mut new_monitors = Vec::new();
         for (i, m) in monitors.iter().enumerate() {
             let rect = Rect::new(m.x as i32, m.y as i32, m.width as u32, m.height as u32);
-            new_monitors.push(Monitor {
+            let monitor = Monitor {
                 output: m.outputs.first().copied().unwrap_or_default(),
                 name: m.name,
                 primary: m.primary,
                 rect,
-            });
+            };
             tracing::debug!(
                 index = i,
-                name = ?m.name,
-                primary = m.primary,
+                output = ?monitor.output,
+                name = ?monitor.name,
+                primary = monitor.primary,
                 x = m.x,
                 y = m.y,
                 width = m.width,
                 height = m.height,
                 "detected monitor"
             );
+            new_monitors.push(monitor);
         }
         // Sort monitors by X position (left to right), then Y (top to bottom)
         new_monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
@@ -1312,15 +1314,23 @@ impl X11Backend {
                 primary: false, // We don't easily know primary in fallback
                 rect,
             });
+            let monitor = Monitor {
+                output,
+                name: name_atom,
+                primary: false, // We don't easily know primary in fallback
+                rect,
+            };
             tracing::debug!(
                 index = i,
-                output = ?output,
+                output = ?monitor.output,
+                name = ?monitor.name,
                 x = crtc_info.x,
                 y = crtc_info.y,
                 width = crtc_info.width,
                 height = crtc_info.height,
                 "detected monitor (fallback)"
             );
+            new_monitors.push(monitor);
         }
         // Sort monitors by X position (left to right), then Y (top to bottom)
         new_monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
@@ -1330,14 +1340,36 @@ impl X11Backend {
         self.assign_workspaces_to_monitors();
     }
 
-    /// Assign workspaces to monitors: one workspace per monitor, in order.
+    /// Assign workspaces to monitors: primary monitor gets workspace 1, others in order.
     fn assign_workspaces_to_monitors(&mut self) {
         let mut session = self.sess();
+
+        // Find primary monitor index, if any
+        let primary_index = self.monitors.iter().position(|m| m.primary).unwrap_or(0);
+
+        // Assign workspace 1 to primary monitor
+        if !self.monitors.is_empty() {
+            let primary_monitor = &self.monitors[primary_index];
+            session.set_workspace_screen(1, primary_monitor.rect);
+            session.set_workspace_monitor(1, primary_index);
+            tracing::debug!(
+                workspace = 1,
+                monitor = primary_index,
+                x = primary_monitor.rect.x,
+                y = primary_monitor.rect.y,
+                width = primary_monitor.rect.width,
+                height = primary_monitor.rect.height,
+                "assigned workspace 1 to primary monitor"
+            );
+        }
+
+        // Assign other workspaces to remaining monitors in order
+        let mut workspace_num = 2u32;
         for (monitor_index, monitor) in self.monitors.iter().enumerate() {
-            let workspace_num = (monitor_index + 1) as u32;
-            // Set the workspace's screen rect to this monitor's rect
+            if monitor_index == primary_index {
+                continue;
+            }
             session.set_workspace_screen(workspace_num, monitor.rect);
-            // Track the monitor assignment
             session.set_workspace_monitor(workspace_num, monitor_index);
             tracing::debug!(
                 workspace = workspace_num,
@@ -1348,15 +1380,17 @@ impl X11Backend {
                 height = monitor.rect.height,
                 "assigned workspace to monitor"
             );
+            workspace_num += 1;
         }
-        // For any remaining workspaces without a monitor, use the first monitor's rect
+
+        // For any remaining workspaces without a monitor, use the primary monitor's rect
         // or the default screen if no monitors
         if !self.monitors.is_empty() {
-            let first_monitor_rect = self.monitors[0].rect;
+            let primary_monitor_rect = self.monitors[primary_index].rect;
             let workspace_numbers = session.workspace_numbers();
             for ws_num in workspace_numbers {
                 if session.workspace_monitor(ws_num).is_none() {
-                    session.set_workspace_screen(ws_num, first_monitor_rect);
+                    session.set_workspace_screen(ws_num, primary_monitor_rect);
                 }
             }
         }
@@ -1928,7 +1962,6 @@ impl X11Backend {
             Event::KeyPress(press) => self.on_key_press(press),
             Event::MappingNotify(notify) => self.on_mapping_notify(notify),
             Event::Error(err) => self.on_x11_error(err),
-            #[cfg(feature = "randr")]
             Event::RandrScreenChangeNotify(notify) => self.on_randr_screen_change(notify),
             // Exposures, focus changes and anything else are deliberately
             // ignored: the tiling layout is authoritative, not the client's idea.
@@ -2047,54 +2080,51 @@ impl X11Backend {
     /// Read struts from a window's _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL property.
     fn read_window_struts(&self, window: Window) -> Struts {
         // Try _NET_WM_STRUT_PARTIAL first (12 values)
-        if self.atoms.net_wm_strut_partial != 0 {
-            if let Ok(reply) = self.conn.get_property(
-                false,
-                window,
-                self.atoms.net_wm_strut_partial,
-                AtomEnum::CARDINAL,
-                0,
-                12,
-            ) {
-                if let Ok(reply) = reply.reply() {
-                    if reply.format == 32 && reply.value.len() >= 48 {
-                        let values: Vec<u32> = reply
-                            .value
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|chunk| u32::from_ne_bytes(*chunk))
-                            .collect();
-                        return Struts::from_wm_strut_partial(&values);
-                    }
-                }
-            }
+        if let Some(struts) = self.try_read_struts(window, self.atoms.net_wm_strut_partial, 12) {
+            return Struts::from_wm_strut_partial(&struts);
         }
         // Fallback to _NET_WM_STRUT (4 values)
-        if self.atoms.net_wm_strut != 0 {
-            if let Ok(reply) = self.conn.get_property(
-                false,
-                window,
-                self.atoms.net_wm_strut,
-                AtomEnum::CARDINAL,
-                0,
-                4,
-            ) {
-                if let Ok(reply) = reply.reply() {
-                    if reply.format == 32 && reply.value.len() >= 16 {
-                        let values: Vec<u32> = reply
-                            .value
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|chunk| u32::from_ne_bytes(*chunk))
-                            .collect();
-                        return Struts::from_wm_strut(&values);
-                    }
-                }
-            }
+        if let Some(struts) = self.try_read_struts(window, self.atoms.net_wm_strut, 4) {
+            return Struts::from_wm_strut(&struts);
         }
         Struts::default()
+    }
+
+    /// Try to read struts from a property, returning the parsed values if successful.
+    fn try_read_struts(
+        &self,
+        window: Window,
+        atom: u32,
+        expected_count: usize,
+    ) -> Option<Vec<u32>> {
+        if atom == 0 {
+            return None;
+        }
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                window,
+                atom,
+                AtomEnum::CARDINAL,
+                0,
+                expected_count as u32,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 32 || reply.value.len() < expected_count * 4 {
+            return None;
+        }
+        Some(
+            reply
+                .value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_ne_bytes(*chunk))
+                .collect(),
+        )
     }
 
     /// Client messages: for now only `WM_DELETE_WINDOW` matters — the user
@@ -2334,7 +2364,6 @@ impl X11Backend {
     }
 
     /// Handle RandR screen change notification (monitor hotplug/resolution change).
-    #[cfg(feature = "randr")]
     fn on_randr_screen_change(&mut self, notify: &x11rb::protocol::randr::ScreenChangeNotifyEvent) {
         tracing::info!(
             width = notify.width,

@@ -416,7 +416,7 @@ impl Session {
             .workspaces
             .get(&1)
             .map(|ws| ws.screen())
-            .unwrap_or(Rect::default());
+            .unwrap_or_default();
         self.workspaces
             .entry(number)
             .or_insert_with(|| WorkspaceState::new(screen))

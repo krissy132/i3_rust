@@ -991,6 +991,11 @@ fn move_to_workspace_by_key_hides_the_window_and_retiles_the_rest() {
     wait_until("win2 to fill workspace 2", || {
         env.client.geometry(win2) == Some(FULL)
     });
+    // Wait for win1 to be unmapped (race: X server processes map+configure for win2
+    // before unmap for win1)
+    wait_until("win1 to be unmapped on workspace 2", || {
+        !env.client.is_viewable(win1)
+    });
     assert!(
         !env.client.is_viewable(win1),
         "win1 must be hidden on workspace 2"
