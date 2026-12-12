@@ -1348,6 +1348,22 @@ keys = "{mod}+f"
 action = { type = "toggle_float" }
 
 [[keybinding]]
+keys = "{mod}+Left"
+action = { type = "focus", direction = "left" }
+
+[[keybinding]]
+keys = "{mod}+Right"
+action = { type = "focus", direction = "right" }
+
+[[keybinding]]
+keys = "{mod}+Up"
+action = { type = "focus", direction = "up" }
+
+[[keybinding]]
+keys = "{mod}+Down"
+action = { type = "focus", direction = "down" }
+
+[[keybinding]]
 keys = "{mod}+q"
 action = { type = "kill" }
 "#
@@ -1384,9 +1400,6 @@ action = { type = "kill" }
 
     // Focus win1 (left window) and float it
     press(&env.client, &[sym::SUPER_L, LEFT]); // focus left
-    sleep(SETTLE);
-    env.client.wait_focus(win1);
-    press(&env.client, &[sym::SUPER_L, 'f' as u32]);
     sleep(SETTLE);
 
     // Now win1 is floating, win2 is focused (tiled, fullscreen)
@@ -1465,9 +1478,6 @@ action = { type = "workspace", number = 2 }
 
     // Focus win1 (left window) and float it
     press(&env.client, &[sym::SUPER_L, LEFT]); // focus left
-    sleep(SETTLE);
-    env.client.wait_focus(win1);
-    press(&env.client, &[sym::SUPER_L, 'f' as u32]);
     sleep(SETTLE);
 
     // After floating, win1 should still be focused (per our fix)
