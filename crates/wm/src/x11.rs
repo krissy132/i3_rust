@@ -861,7 +861,7 @@ impl X11Backend {
         self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
         self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", true);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
-        // EWMH workspace atoms
+        // EWMH workspace atoms — intern if exists, but allow creation when first used
         self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", true);
         self.atoms.net_current_desktop = self.intern_atom("_NET_CURRENT_DESKTOP", true);
         self.atoms.net_desktop_names = self.intern_atom("_NET_DESKTOP_NAMES", true);
