@@ -1166,8 +1166,12 @@ pub mod sym {
 }
 
 /// XTEST event types for a synthetic key press / key release.
-const KEY_PRESS: u8 = x11rb::protocol::xproto::KEY_PRESS_EVENT;
-const KEY_RELEASE: u8 = x11rb::protocol::xproto::KEY_RELEASE_EVENT;
+pub const KEY_PRESS: u8 = x11rb::protocol::xproto::KEY_PRESS_EVENT;
+pub const KEY_RELEASE: u8 = x11rb::protocol::xproto::KEY_RELEASE_EVENT;
+
+/// XTEST event types for a synthetic button press / button release.
+pub const BUTTON_PRESS: u8 = x11rb::protocol::xproto::BUTTON_PRESS_EVENT;
+pub const BUTTON_RELEASE: u8 = x11rb::protocol::xproto::BUTTON_RELEASE_EVENT;
 
 /// The modifier slot of this display that carries `Super_L`, as the config's
 /// modifier name.
@@ -1248,6 +1252,67 @@ pub fn tap_keys(client: &Client, keycodes: &[u8]) {
         fake_input(client, KEY_RELEASE, *keycode);
     }
     client.conn().flush().expect("flush after key combination");
+}
+
+/// Simulate a mouse click (button press + release) on a specific window.
+/// Uses XTEST to move the pointer to the window's center and click button 1 (left).
+pub fn click_on_window(client: &Client, win: Window) {
+    // Get window geometry to find center
+    let geom = client
+        .conn()
+        .get_geometry(win)
+        .expect("get_geometry failed")
+        .reply()
+        .expect("get_geometry reply failed");
+    let center_x = geom.x + (geom.width as i16) / 2;
+    let center_y = geom.y + (geom.height as i16) / 2;
+
+    // Move pointer to window center (relative to root)
+    x11rb::protocol::xtest::fake_input(
+        client.conn(),
+        x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+        0,
+        0,
+        client.root,
+        center_x,
+        center_y,
+        0,
+    )
+    .expect("XTEST fake_input motion")
+    .check()
+    .expect("XTEST fake_input motion errored");
+
+    // Button press (button 1 = left click)
+    x11rb::protocol::xtest::fake_input(
+        client.conn(),
+        BUTTON_PRESS,
+        1, // button 1
+        0,
+        client.root,
+        center_x,
+        center_y,
+        0,
+    )
+    .expect("XTEST fake_input button press")
+    .check()
+    .expect("XTEST fake_input button press errored");
+
+    // Button release
+    x11rb::protocol::xtest::fake_input(
+        client.conn(),
+        BUTTON_RELEASE,
+        1, // button 1
+        0,
+        client.root,
+        center_x,
+        center_y,
+        0,
+    )
+    .expect("XTEST fake_input button release")
+    .check()
+    .expect("XTEST fake_input button release errored");
+
+    client.conn().flush().expect("flush after click");
 }
 
 fn fake_input(client: &Client, event_type: u8, keycode: u8) {

@@ -55,7 +55,8 @@ fn decode_reply(line: &str) -> Result<Reply, serde_json::Error> {
 }
 use i3neu_protocol::SOCKET_ENV_VAR;
 use i3neu_wm_core::Rect;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, EventMask, Window};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, Window};
 
 /// Deadline-based polling helper.
 fn wait_for<T, F>(mut f: F, deadline: Instant) -> T
@@ -1401,23 +1402,27 @@ action = { type = "kill" }
     // Focus win1 (left window) and float it
     press(&env.client, &[sym::SUPER_L, LEFT]); // focus left
     sleep(SETTLE);
-
-    // Now win1 is floating, win2 is focused (tiled, fullscreen)
-    // Kill the focused window (win2) - WM will send WM_DELETE_WINDOW
-    press(&env.client, &[sym::SUPER_L, 'q' as u32]); // kill focused (win2)
+    press(&env.client, &[sym::SUPER_L, 'f' as u32]); // toggle_float win1
     sleep(SETTLE);
 
-    // WM should survive
+    // win1 is now floating and STILL FOCUSED (per fix: toggle_float preserves focus)
+    // Kill the focused window (win1, the floating one) - WM will send WM_DELETE_WINDOW
+    press(&env.client, &[sym::SUPER_L, 'q' as u32]); // kill focused (win1, floating)
+    sleep(SETTLE);
+
+    // WM should survive killing a floating window
+    eprintln!("WM stderr before alive check:\n{}", env.wm.stderr());
     assert!(env.wm.alive(), "WM must survive killing floating window");
 
-    // Both windows should still exist (test client doesn't auto-close on WM_DELETE_WINDOW)
+    // win1 (floating) should still exist (test client doesn't auto-close on WM_DELETE_WINDOW)
     assert!(
         env.client.is_viewable(win1),
-        "win1 (floating) should still exist"
+        "win1 (floating) should still exist after kill request"
     );
+    // win2 (tiled) should also still exist
     assert!(
         env.client.is_viewable(win2),
-        "win2 should still exist (test client doesn't handle WM_DELETE_WINDOW)"
+        "win2 (tiled) should still exist"
     );
 
     // Verify win1 is still floating (has geometry)
@@ -1479,6 +1484,8 @@ action = { type = "workspace", number = 2 }
     // Focus win1 (left window) and float it
     press(&env.client, &[sym::SUPER_L, LEFT]); // focus left
     sleep(SETTLE);
+    press(&env.client, &[sym::SUPER_L, 'f' as u32]); // toggle_float win1
+    sleep(SETTLE);
 
     // After floating, win1 should still be focused (per our fix)
     // Verify win1 is floating and win2 takes full screen
@@ -1489,7 +1496,7 @@ action = { type = "workspace", number = 2 }
     let deadline = Instant::now() + STARTUP_TIMEOUT;
 
     // Switch to workspace 2
-    press(&env.client, &[sym::SUPER_L, sym::F2]);
+    press(&env.client, &[sym::SUPER_L, '2' as u32]);
     wait_for(
         || {
             if !env.client.is_viewable(win1) && !env.client.is_viewable(win2) {
@@ -1502,7 +1509,7 @@ action = { type = "workspace", number = 2 }
     );
 
     // Switch back to workspace 1
-    press(&env.client, &[sym::SUPER_L, sym::F1]);
+    press(&env.client, &[sym::SUPER_L, '1' as u32]);
     wait_for(
         || {
             if env.client.is_viewable(win1) && env.client.is_viewable(win2) {
@@ -1571,11 +1578,11 @@ action = { type = "workspace", number = 2 }
     sleep(SETTLE);
 
     // Move to workspace 2
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::F2]);
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, '2' as u32]);
     sleep(SETTLE);
 
     // Switch to workspace 2
-    press(&env.client, &[sym::SUPER_L, sym::F2]);
+    press(&env.client, &[sym::SUPER_L, '2' as u32]);
     sleep(SETTLE);
 
     // Window should be on workspace 2, floating
@@ -1590,11 +1597,11 @@ action = { type = "workspace", number = 2 }
     assert!(!geom.is_degenerate());
 
     // Move back to workspace 1
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::F1]);
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, '1' as u32]);
     sleep(SETTLE);
 
     // Switch to workspace 1
-    press(&env.client, &[sym::SUPER_L, sym::F1]);
+    press(&env.client, &[sym::SUPER_L, '1' as u32]);
     sleep(SETTLE);
 
     // Window should be on workspace 1
@@ -1659,8 +1666,9 @@ action = { type = "workspace", number = 2 }
     // Read the state file and verify it contains floating window info
     let state_json = fs::read_to_string(&state_path).expect("read state file");
     assert!(
-        state_json.contains("workspace_floating"),
-        "state should contain floating info"
+        state_json.contains("\"base\":\"Floating\"")
+            || state_json.contains("\"base\": \"Floating\""),
+        "state should contain floating info, got: {state_json}"
     );
 
     // Start a new WM with the same state file
@@ -1686,4 +1694,183 @@ action = { type = "workspace", number = 2 }
     // Verify one is floating (by checking geometry or IPC state)
     // For now, just verify WM is alive and windows exist
     assert!(new_wm.alive(), "new WM must be alive after crash recovery");
+}
+
+// ---------------------------------------------------------------------------
+// Click-to-focus tests (Phase 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn click_to_focus_switches_between_windows() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = { type = "spawn", command = "xterm" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Create two windows
+    let win1 = env.client.create_window("click-1", false);
+    env.client.map_window(win1);
+    let win2 = env.client.create_window("click-2", false);
+    env.client.map_window(win2);
+
+    // Wait for both to be tiled side by side
+    let rects = env.client.wait_tiles(&[win1, win2]);
+    assert_eq!(rects.len(), 2);
+
+    // Focus should be on win2 (last mapped)
+    env.client.wait_focus(win2);
+
+    // Click on win1 - focus should switch to win1
+    common::click_on_window(&env.client, win1);
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+    env.client.wait_focus(win1);
+
+    // Click on win2 - focus should switch back to win2
+    common::click_on_window(&env.client, win2);
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+    env.client.wait_focus(win2);
+
+    assert!(env.wm.alive(), "WM died during click-to-focus test");
+}
+
+#[test]
+fn click_on_root_background_does_not_crash() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = { type = "spawn", command = "xterm" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Create a window
+    let win = env.client.create_window("click-root", false);
+    env.client.map_window(win);
+    env.client.wait_tiled(win);
+    env.client.wait_focus(win);
+
+    // Click on root window background (at 0,0 which should be outside any window)
+    // Use XTEST to click at root coordinates
+    x11rb::protocol::xtest::fake_input(
+        env.client.conn(),
+        common::BUTTON_PRESS,
+        1,
+        0,
+        env.client.root,
+        10, // x
+        10, // y
+        0,
+    )
+    .expect("XTEST fake_input")
+    .check()
+    .expect("XTEST fake_input errored");
+    x11rb::protocol::xtest::fake_input(
+        env.client.conn(),
+        common::BUTTON_RELEASE,
+        1,
+        0,
+        env.client.root,
+        10,
+        10,
+        0,
+    )
+    .expect("XTEST fake_input")
+    .check()
+    .expect("XTEST fake_input errored");
+    env.client.conn().flush().expect("flush");
+
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+
+    // Focus should remain on the window (not change to nothing)
+    assert_eq!(env.client.get_input_focus(), Some(win));
+    assert!(env.wm.alive(), "WM died on root background click");
+}
+
+#[test]
+fn click_on_unmanaged_window_does_not_steal_focus() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = { type = "spawn", command = "xterm" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Create a managed window
+    let win1 = env.client.create_window("managed", false);
+    env.client.map_window(win1);
+    env.client.wait_tiled(win1);
+    env.client.wait_focus(win1);
+
+    // Create an override-redirect window (unmanaged, like a dock/popup)
+    let override_win = env.client.create_window("override", true);
+    env.client.map_window(override_win);
+    env.client.configure(override_win, 100, 100, 200, 200);
+
+    // Click on the override-redirect window
+    common::click_on_window(&env.client, override_win);
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+
+    // Focus should remain on the managed window
+    assert_eq!(env.client.get_input_focus(), Some(win1));
+    assert!(env.wm.alive(), "WM died on override-redirect click");
+}
+
+#[test]
+fn click_passes_through_to_application() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = { type = "spawn", command = "xterm" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Create a window with a distinct title so we can identify it
+    let win = env.client.create_window("click-through", false);
+    env.client.map_window(win);
+    env.client.wait_tiled(win);
+    env.client.wait_focus(win);
+
+    // The window should receive the click event (we can't easily verify the
+    // application handled it without more complex setup, but we can verify
+    // the WM doesn't block it and the window stays focused)
+    common::click_on_window(&env.client, win);
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+
+    // Window should still be focused and managed
+    assert_eq!(env.client.get_input_focus(), Some(win));
+    assert!(env.client.is_viewable(win));
+    assert!(env.wm.alive(), "WM died on click-through test");
 }

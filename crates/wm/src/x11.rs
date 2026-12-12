@@ -18,7 +18,7 @@
 //! [`X11Backend::connect`] fails there with a clear message instead of
 //! pretending to work.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::panic;
 use std::path::PathBuf;
@@ -26,24 +26,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use i3neu_config::{Action, Config};
-use i3neu_wm_core::{Direction, Orientation, Rect, Tree, WindowId};
+use i3neu_wm_core::{Direction, Rect, WindowId};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo, NotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
-    ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
-    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, PropMode, Property,
-    PropertyNotifyEvent, StackMode, Window, WindowClass,
+    Allow, AtomEnum, ButtonIndex, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux,
+    ClientMessageData, ClientMessageEvent, ConfigureRequestEvent, ConfigureWindowAux,
+    ConnectionExt, EventMask, GrabMode, InputFocus, KeyPressEvent, MapRequestEvent, Mapping,
+    MappingNotifyEvent, ModMask, PropMode, Property, PropertyNotifyEvent, StackMode, Window,
+    WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
-use crate::persist::{self, PersistedState, Persister, STATE_VERSION};
-use crate::session::{Session, Struts, WorkspaceState, core_direction};
+use crate::persist::{self, PersistedState, PersistedStateV3, Persister, STATE_VERSION};
+use crate::session::{Session, Struts, core_direction};
 use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
@@ -287,6 +288,15 @@ struct Keyboard {
     plan: GrabPlan,
 }
 
+/// A passive button grab on the root window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ButtonGrab {
+    /// The button to grab (1 = left click).
+    button: ButtonIndex,
+    /// The modifier mask for this grab.
+    modifiers: ModMask,
+}
+
 /// Whether `grabs` already holds this key code with exactly these modifiers.
 ///
 /// The `binding` index is deliberately ignored: the X server routes a grab by
@@ -331,6 +341,9 @@ pub struct X11Backend {
     /// what *should* be grabbed, this list says what really is. Refreshes use
     /// it to touch only the difference — see [`Self::refresh_key_grabs`].
     installed_grabs: Vec<Grab>,
+    /// The button combinations this WM currently holds on the root window.
+    /// Used for click-to-focus with passive grabs.
+    installed_button_grabs: Vec<ButtonGrab>,
     /// Spawned children kept only for the fallback path where the dedicated
     /// reaper thread could not be started. Normally empty: every child is
     /// reaped by its own waiter thread, independent of the event loop.
@@ -421,6 +434,7 @@ impl X11Backend {
             seen_generation: 0,
             keyboard: None,
             installed_grabs: Vec::new(),
+            installed_button_grabs: Vec::new(),
             spawned: Vec::new(),
             wakeup: None,
             wakeup_reader: None,
@@ -772,6 +786,7 @@ impl X11Backend {
 
         let screen = self.sess().screen();
         let existing: HashSet<WindowId> = scanned.iter().map(|(w, _, _)| WindowId(*w)).collect();
+        let existing_u32: HashSet<u32> = existing.iter().map(|w| w.0).collect();
         tracing::debug!(
             ?existing,
             "adopt_existing_windows: existing windows from QueryTree"
@@ -782,42 +797,19 @@ impl X11Backend {
             if Some(state.session_token.as_str()) != self.session_token.as_deref() {
                 return None;
             }
-            // Restore all workspaces from the persisted state
-            let mut workspaces = HashMap::new();
-            let mut restored_any = false;
-            for (ws_num, snapshot) in state.workspaces {
-                match Tree::from_snapshot_with_windows(&snapshot, screen, &existing) {
-                    Ok(tree) => {
-                        let next_orientation = state
-                            .workspace_policies
-                            .get(&ws_num)
-                            .map(|p| p.next_orientation)
-                            .unwrap_or(Orientation::Vertical);
-                        let mut ws = WorkspaceState::restored(tree, next_orientation);
-                        // Restore floating window state
-                        if let Some(floating_state) = state.workspace_floating.get(&ws_num) {
-                            ws.restore_floating(floating_state.windows.clone());
-                        }
-                        // Restore fullscreen window state
-                        if let Some(fullscreen_state) = state.workspace_fullscreen.get(&ws_num) {
-                            ws.restore_fullscreen(fullscreen_state.windows.clone());
-                        }
-                        workspaces.insert(ws_num, ws);
-                        restored_any = true;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            workspace = ws_num,
-                            %err,
-                            "persisted tree for workspace could not be restored; tiling fresh"
-                        );
-                    }
+            // Restore all workspaces from the persisted state (v3 format)
+            match Session::from_snapshots(
+                state.workspaces,
+                state.current_workspace,
+                screen,
+                &existing_u32,
+            ) {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    tracing::warn!(%err, "persisted state could not be restored; tiling fresh");
+                    None
                 }
             }
-            if !restored_any {
-                return None;
-            }
-            Some(Session::restored(workspaces, state.current_workspace))
         });
 
         let _has_valid_snapshot = restored.is_some();
@@ -901,54 +893,11 @@ impl X11Backend {
         };
         let state = {
             let session = self.sess();
-            PersistedState {
+            PersistedStateV3 {
                 version: STATE_VERSION,
                 session_token: token.clone(),
                 current_workspace: session.current_workspace(),
                 workspaces: session.snapshot_all(),
-                workspace_policies: session
-                    .workspace_numbers()
-                    .into_iter()
-                    .map(|n| {
-                        (
-                            n,
-                            persist::WorkspacePolicyState {
-                                next_orientation: session.next_orientation(n),
-                            },
-                        )
-                    })
-                    .collect(),
-                workspace_floating: session
-                    .workspace_numbers()
-                    .into_iter()
-                    .filter_map(|n| {
-                        let ws = session.workspace(n)?;
-                        let floating = ws.floating_windows();
-                        if floating.is_empty() {
-                            None
-                        } else {
-                            Some((n, persist::WorkspaceFloatingState { windows: floating }))
-                        }
-                    })
-                    .collect(),
-                workspace_fullscreen: session
-                    .workspace_numbers()
-                    .into_iter()
-                    .filter_map(|n| {
-                        let ws = session.workspace(n)?;
-                        let fullscreen = ws.fullscreen_windows();
-                        if fullscreen.is_empty() {
-                            None
-                        } else {
-                            Some((
-                                n,
-                                persist::WorkspaceFullscreenState {
-                                    windows: fullscreen,
-                                },
-                            ))
-                        }
-                    })
-                    .collect(),
             }
         };
         persister.request(state);
@@ -959,7 +908,7 @@ impl X11Backend {
     fn resolve_atoms(&mut self) {
         self.atoms.net_wm_name = self.intern_atom("_NET_WM_NAME", true);
         self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
-        self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", true);
+        self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", false);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
         // EWMH workspace atoms — create if they don't exist
         self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", false);
@@ -1526,6 +1475,125 @@ impl X11Backend {
             lock_bits,
             plan,
         });
+        // Refresh button grabs for click-to-focus (uses the same lock bits).
+        self.refresh_button_grabs();
+    }
+
+    // -----------------------------------------------------------------------
+    // Button grabs (for click-to-focus)
+    // -----------------------------------------------------------------------
+
+    /// Set up passive button grabs on the root window for click-to-focus.
+    ///
+    /// We grab Button 1 (left click) with all modifier combinations so that
+    /// clicks on any window are delivered to the WM first. The WM then focuses
+    /// the window and uses `AllowEvents::ReplayPointer` to pass the event
+    /// through to the application.
+    fn refresh_button_grabs(&mut self) {
+        let lock_bits = self.keyboard.as_ref().map(|k| k.lock_bits).unwrap_or(0);
+
+        // We grab Button 1 (left click) with no modifiers and all lock variants.
+        // The grab is on the root window with owner_events=false and
+        // GrabMode::ASYNC for both pointer and keyboard.
+        let base_mask = 0u16;
+        let grab_masks = keysym::grab_variants(base_mask, lock_bits);
+
+        let previous = self.installed_button_grabs.clone();
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+
+        for mask in &grab_masks {
+            if !previous
+                .iter()
+                .any(|g| g.modifiers == ModMask::from(*mask) && g.button == ButtonIndex::from(1u8))
+            {
+                added.push(ButtonGrab {
+                    button: ButtonIndex::from(1u8),
+                    modifiers: ModMask::from(*mask),
+                });
+            }
+        }
+        for g in &previous {
+            if !grab_masks.contains(&u16::from(g.modifiers)) || g.button != ButtonIndex::from(1u8) {
+                removed.push(*g);
+            }
+        }
+
+        if added.is_empty() && removed.is_empty() {
+            tracing::debug!(
+                grabs = self.installed_button_grabs.len(),
+                "button grabs unchanged"
+            );
+        } else {
+            let installed = self.issue_button_grabs(&added);
+            let released = self.ungrab_buttons(&removed);
+            self.installed_button_grabs
+                .retain(|g| !released.contains(g));
+            self.installed_button_grabs.extend(installed);
+        }
+    }
+
+    /// Issue passive button grabs on the root window.
+    fn issue_button_grabs(&self, grabs: &[ButtonGrab]) -> Vec<ButtonGrab> {
+        let mut installed = Vec::new();
+        for grab in grabs {
+            let result = self
+                .conn
+                .grab_button(
+                    false, // owner_events: false - events go to grab window (root)
+                    self.root,
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+                    GrabMode::SYNC, // SYNC for pointer: we control replay via AllowEvents
+                    GrabMode::ASYNC, // ASYNC for keyboard: not relevant for button grabs
+                    Window::from(0u32), // confine_to: none
+                    x11rb::protocol::xproto::Cursor::from(0u32), // cursor: none
+                    grab.button,
+                    grab.modifiers,
+                )
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()));
+            match result {
+                Ok(()) => installed.push(*grab),
+                Err(err) => {
+                    tracing::warn!(
+                        button = u8::from(grab.button),
+                        modifiers = u16::from(grab.modifiers),
+                        %err,
+                        "could not grab button (another client may hold it)"
+                    );
+                }
+            }
+        }
+        if !installed.is_empty() {
+            tracing::info!(
+                requested = grabs.len(),
+                installed = installed.len(),
+                "button grabs updated on root window"
+            );
+        }
+        installed
+    }
+
+    /// Release passive button grabs on the root window.
+    fn ungrab_buttons(&self, grabs: &[ButtonGrab]) -> Vec<ButtonGrab> {
+        let mut released = Vec::new();
+        for grab in grabs {
+            let result = self
+                .conn
+                .ungrab_button(grab.button, self.root, grab.modifiers)
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()));
+            match result {
+                Ok(()) => released.push(*grab),
+                Err(err) => tracing::debug!(
+                    button = u8::from(grab.button),
+                    modifiers = u16::from(grab.modifiers),
+                    %err,
+                    "un-grabbing a button failed"
+                ),
+            }
+        }
+        released
     }
 
     /// Read `GetKeyboardMapping` + `GetModifierMapping` as plain data.
@@ -2003,6 +2071,8 @@ impl X11Backend {
             Event::ClientMessage(msg) => self.on_client_message(msg),
             Event::ConfigureRequest(req) => self.on_configure_request(req),
             Event::KeyPress(press) => self.on_key_press(press),
+            Event::ButtonPress(press) => self.on_button_press(press),
+            Event::ButtonRelease(release) => self.on_button_release(release),
             Event::MappingNotify(notify) => self.on_mapping_notify(notify),
             Event::Error(err) => self.on_x11_error(err),
             Event::RandrScreenChangeNotify(notify) => self.on_randr_screen_change(notify),
@@ -2040,7 +2110,8 @@ impl X11Backend {
                     let _ = self.sess().set_floating(req.window, true);
                     tracing::debug!(window = req.window, "dialog window auto-floated");
                 }
-                // Select PropertyChange on the client window to track title changes
+                // Select PropertyChange on the client window to track title changes.
+                // ButtonPress is handled via passive grabs on the root window (see refresh_button_grabs).
                 let _ = self.conn.change_window_attributes(
                     req.window,
                     &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
@@ -2287,6 +2358,71 @@ impl X11Backend {
             .map(keysym::keysym_name);
         tracing::debug!(keycode = press.detail, ?keysym, keys = %keys, "keybinding triggered");
         self.run_action(&action);
+    }
+
+    /// A mouse button was pressed on a managed window: focus that window.
+    ///
+    /// This implements click-to-focus. Only left button (button 1) on managed
+    /// windows triggers a focus change. Clicks on unmanaged, override-redirect,
+    /// or dock windows are ignored. The focus change updates both the internal
+    /// session state and the X11 input focus.
+    ///
+    /// The button press event comes from a passive grab on the root window with
+    /// `owner_events = false` and `GrabMode::SYNC` for the pointer. The `child`
+    /// field of the event contains the actual window under the pointer (or 0 for
+    /// the root window background). After focusing the window, we use
+    /// `AllowEvents::ReplayPointer` to pass the event through to the target
+    /// window so the application receives the click.
+    fn on_button_press(&mut self, press: &ButtonPressEvent) {
+        // Only handle left-click (button 1) for focus. Other buttons are ignored
+        // to avoid interfering with application-specific mouse handling.
+        if press.detail != 1 {
+            // Not a left click: still replay the event so the application receives it.
+            let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            return;
+        }
+
+        // The actual window under the pointer. With owner_events=false and a
+        // passive grab on the root window, press.event is the root window and
+        // press.child is the window the pointer was over (or 0 for root background).
+        let window = press.child;
+        if window == 0 {
+            // Click on root window background: no window to focus.
+            // Still replay the event (though there's no target application).
+            let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            return;
+        }
+
+        if !self.sess().is_managed(window) {
+            // Click on an unmanaged window (dock, panel, override-redirect, etc.)
+            // should not change focus of managed windows.
+            // Still replay the event so the application receives it.
+            let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            return;
+        }
+
+        tracing::debug!(window, "ButtonPress on managed window, focusing");
+        let result = self.sess().focus(window);
+        match result {
+            Ok(()) => {
+                self.apply_layout();
+                // Replay the pointer event so the application receives the click.
+                let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            }
+            Err(err) => {
+                tracing::debug!(window, %err, "focus on click failed");
+                // Still replay the event even if focus failed.
+                let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+            }
+        }
+    }
+
+    /// A mouse button was released. We just replay the event so the application
+    /// receives it. The grab uses SYNC mode for the pointer, so both press and
+    /// release events are frozen until we call AllowEvents.
+    fn on_button_release(&mut self, _release: &ButtonReleaseEvent) {
+        // Replay the pointer event so the application receives the release.
+        let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
     }
 
     /// Execute one action. Never fatal: a failure is logged and the loop keeps
