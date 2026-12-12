@@ -286,6 +286,7 @@ mod tests {
 
     #[test]
     fn config_path_falls_back_to_xdg() {
+        // no-assert-ok: smoke test, the call must simply not panic
         // With no explicit path we get the XDG default (present on all CI).
         let path = resolve_config_path(None);
         // On a system without any config dir this is None; either way the

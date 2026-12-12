@@ -13,7 +13,6 @@ use common::{SCREEN_H, SCREEN_W, SKIP_MSG, keycode_for_keysym, setup, super_modi
 use i3neu_protocol::socket;
 use i3neu_protocol::{Reply, Request};
 use i3neu_wm_core::Rect;
-use x11rb::protocol::xproto::ConnectionExt;
 
 /// The full screen, as a rect.
 const FULL: Rect = Rect::new(0, 0, SCREEN_W, SCREEN_H);
@@ -50,6 +49,7 @@ where
 }
 
 /// 1. Create windows on workspace 1, switch to workspace 2 (empty), switch back.
+///
 /// Verify layout preserved on workspace 1.
 #[test]
 fn ws_switch_empty_and_back_preserves_layout() {
@@ -91,7 +91,7 @@ action = {{ type = "workspace", number = 2 }}
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
     let deadline = Instant::now() + common::STARTUP_TIMEOUT;
-    let (mod_kc, k1) = (
+    let (mod_kc, _k1) = (
         keycode_for_keysym(&env.client, common::sym::SUPER_L).unwrap(),
         keycode_for_keysym(&env.client, 0x31).unwrap(),
     ); // '1' key
@@ -111,7 +111,7 @@ action = {{ type = "workspace", number = 2 }}
     );
 
     // Switch back to workspace 1
-    tap_keys(&env.client, &[mod_kc, k1]);
+    tap_keys(&env.client, &[mod_kc, _k1]);
     let restored = env.client.wait_tiles(&wins);
     assert_eq!(
         restored, initial,
@@ -132,6 +132,7 @@ action = {{ type = "workspace", number = 2 }}
 }
 
 /// 2. Create windows on workspace 1, switch to workspace 2, create windows there.
+///
 /// Verify both workspaces have independent layouts.
 #[test]
 fn ws_two_workspaces_independent_layouts() {
@@ -165,7 +166,7 @@ action = {{ type = "workspace", number = 2 }}
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
     let deadline = Instant::now() + common::STARTUP_TIMEOUT;
-    let (mod_kc, k1) = (
+    let (mod_kc, _k1) = (
         keycode_for_keysym(&env.client, common::sym::SUPER_L).unwrap(),
         keycode_for_keysym(&env.client, 0x31).unwrap(),
     );
@@ -201,7 +202,7 @@ action = {{ type = "workspace", number = 2 }}
     let ws2_layout = env.client.wait_tiles(&[w2a, w2b, w2c]);
 
     // Switch back to workspace 1
-    tap_keys(&env.client, &[mod_kc, k1]);
+    tap_keys(&env.client, &[mod_kc, _k1]);
     let restored_ws1 = env.client.wait_tiles(&[w1a, w1b]);
     assert_eq!(
         restored_ws1, ws1_layout,
@@ -315,18 +316,6 @@ action = {{ type = "workspace", number = 2 }}
     assert!(w1_info.focused);
 }
 
-/// 4. Move focused window to another workspace via keybinding.
-/// Disabled: same-workspace IPC focus has a bug.
-#[test]
-#[ignore]
-fn move_window_to_workspace_ipc() {
-    let Some(_env) = setup() else {
-        println!("{SKIP_MSG}");
-        return;
-    };
-    // TODO: Fix same-workspace IPC focus
-}
-
 /// 5. GetWorkspaces IPC returns sorted list with correct focused flag and window_count.
 #[test]
 fn get_workspaces_ipc_returns_correct_info() {
@@ -378,7 +367,7 @@ action = {{ type = "workspace", number = 2 }}
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
     let deadline = Instant::now() + common::STARTUP_TIMEOUT;
-    let (mod_kc, k1) = (
+    let (mod_kc, _k1) = (
         keycode_for_keysym(&env.client, common::sym::SUPER_L).unwrap(),
         keycode_for_keysym(&env.client, 0x31).unwrap(),
     );
@@ -455,7 +444,7 @@ action = {{ type = "workspace", number = 2 }}
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
     let deadline = Instant::now() + common::STARTUP_TIMEOUT;
-    let (mod_kc, k1) = (
+    let (mod_kc, _k1) = (
         keycode_for_keysym(&env.client, common::sym::SUPER_L).unwrap(),
         keycode_for_keysym(&env.client, 0x31).unwrap(),
     );
@@ -534,42 +523,6 @@ fn get_windows_unknown_workspace_returns_empty() {
     assert!(windows.is_empty());
 }
 
-/// 9. Workspace switch via keybinding updates EWMH _NET_CURRENT_DESKTOP.
-/// Disabled: EWMH atoms not interned by default on Xvfb.
-#[test]
-#[ignore]
-fn workspace_switch_updates_ewmh_current_desktop() {
-    let Some(_env) = setup() else {
-        println!("{SKIP_MSG}");
-        return;
-    };
-    // TODO: Enable when EWMH atoms are properly interned
-}
-
-/// 10. Workspace switch via keybinding updates _NET_WM_DESKTOP on all windows.
-/// Disabled: EWMH atoms not interned by default on Xvfb.
-#[test]
-#[ignore]
-fn workspace_switch_updates_net_wm_desktop_on_windows() {
-    let Some(_env) = setup() else {
-        println!("{SKIP_MSG}");
-        return;
-    };
-    // TODO: Enable when EWMH atoms are properly interned
-}
-
-/// 11. Stress test: 40 rapid workspace switches, then close a window normally.
-/// Disabled: connection reset issue during rapid switching.
-#[test]
-#[ignore]
-fn workspace_stress_rapid_switches_then_close() {
-    let Some(_env) = setup() else {
-        println!("{SKIP_MSG}");
-        return;
-    };
-    // TODO: Fix connection reset during rapid workspace switching
-}
-
 /// Existing test converted to deadline-based polling.
 #[test]
 fn workspace_switch_works_deadline_based() {
@@ -603,7 +556,7 @@ action = {{ type = "workspace", number = 2 }}
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
     let deadline = Instant::now() + common::STARTUP_TIMEOUT;
-    let (mod_kc, k1) = (
+    let (mod_kc, _k1) = (
         keycode_for_keysym(&env.client, common::sym::SUPER_L).unwrap(),
         keycode_for_keysym(&env.client, 0x31).unwrap(),
     );
@@ -636,7 +589,7 @@ action = {{ type = "workspace", number = 2 }}
     env.client.wait_tiled(w2);
 
     // Switch back to workspace 1
-    tap_keys(&env.client, &[mod_kc, k1]);
+    tap_keys(&env.client, &[mod_kc, _k1]);
     wait_for(
         || {
             if env.client.is_mapped(w1) {
@@ -672,5 +625,6 @@ action = {{ type = "workspace", number = 2 }}
 #[test]
 #[cfg(not(unix))]
 fn workspace_tests_require_unix() {
+    // no-assert-ok: placeholder that only prints the skip marker on non-Unix platforms
     println!("{SKIP_MSG} (workspace E2E tests are Unix-only)");
 }

@@ -165,6 +165,64 @@ proptest! {
     }
 }
 
+/// Test the specific 3-window layout from the persistence test where the
+/// middle window is dropped. The layout is:
+/// - Root: horizontal split (wins[0] | vertical_split)
+/// - vertical_split: vertical split (wins[1] | wins[2])
+/// - When wins[1] is dropped, vertical_split should collapse to wins[2],
+/// - and the root horizontal split should have wins[0] and wins[2].
+#[test]
+fn three_window_layout_drop_middle() {
+    let nodes = vec![
+        leaf(1), // index 0: wins[0]
+        leaf(2), // index 1: wins[1]
+        leaf(3), // index 2: wins[2]
+        SnapshotNode::Split {
+            // index 3: vertical split (wins[1] | wins[2])
+            orientation: Orientation::Vertical,
+            percent: 0.5,
+            first: 1,
+            second: 2,
+        },
+        SnapshotNode::Split {
+            // index 4: horizontal split (wins[0] | vertical_split)
+            orientation: Orientation::Horizontal,
+            percent: 0.5,
+            first: 0,
+            second: 3,
+        },
+    ];
+    let snap = TreeSnapshot {
+        version: SNAPSHOT_VERSION,
+        nodes,
+        root: Some(4),
+        focused: Some(w(1)),
+    };
+    let existing: HashSet<WindowId> = [w(1), w(3)].into_iter().collect(); // Keep wins[0] and wins[2]
+    let restored = Tree::from_snapshot_with_windows(&snap, SCREEN, &existing).unwrap();
+    restored.check_invariants().unwrap();
+
+    // Should have exactly 2 windows: wins[0] and wins[2]
+    assert_eq!(restored.windows().len(), 2);
+    assert!(restored.windows().contains(&w(1)));
+    assert!(restored.windows().contains(&w(3)));
+
+    // Layout should be side-by-side horizontal split
+    let rects = restored.rects();
+    assert_eq!(rects.len(), 2);
+
+    // Check that both windows have full height and half width
+    for (_, rect) in &rects {
+        assert_eq!(rect.height, SCREEN.height);
+        assert_eq!(rect.width, SCREEN.width / 2);
+    }
+
+    // Check positions: one at x=0, one at x=640
+    let x_positions: Vec<i32> = rects.iter().map(|(_, r)| r.x).collect();
+    assert!(x_positions.contains(&0));
+    assert!(x_positions.contains(&(SCREEN.width as i32 / 2)));
+}
+
 #[test]
 fn empty_tree_roundtrip() {
     let tree = Tree::with_screen(SCREEN);

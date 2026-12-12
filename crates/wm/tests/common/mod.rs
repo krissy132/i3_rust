@@ -990,12 +990,22 @@ impl Client {
             .unwrap_or_default()
     }
 
-    /// Viewable direct children of the root window.
+    /// Viewable direct children of the root window (excluding override-redirect).
     pub fn viewable_children(&self) -> Vec<Window> {
         self.root_children()
             .into_iter()
-            .filter(|&win| self.is_viewable(win))
+            .filter(|&win| self.is_viewable(win) && !self.is_override_redirect(win))
             .collect()
+    }
+
+    /// Check if a window has override_redirect set.
+    pub fn is_override_redirect(&self, win: Window) -> bool {
+        self.conn
+            .get_window_attributes(win)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|attr| attr.override_redirect)
+            .unwrap_or(false)
     }
 
     /// Wait until at least `count` viewable children of the root window exist,
@@ -1056,6 +1066,65 @@ impl Client {
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())
     }
+
+    /// Read a property as a list of atoms (ATOM type, format 32).
+    pub fn property_atom_list(&self, win: Window, property: u32) -> Vec<u32> {
+        self.conn
+            .get_property(false, win, property, AtomEnum::ATOM, 0, 1024)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| {
+                if reply.format != 32 {
+                    return Vec::new();
+                }
+                reply
+                    .value
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| u32::from_ne_bytes(*chunk))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Read a property as a single window id (WINDOW type, format 32).
+    pub fn property_window(&self, win: Window, property: u32) -> Option<u32> {
+        self.conn
+            .get_property(false, win, property, AtomEnum::WINDOW, 0, 4)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| reply.format == 32 && reply.value.len() >= 4)
+            .map(|reply| u32::from_ne_bytes(reply.value[0..4].try_into().unwrap()))
+    }
+
+    /// Read a property as a cardinal (CARDINAL type, format 32).
+    pub fn property_cardinal(&self, win: Window, property: u32) -> Option<u32> {
+        self.conn
+            .get_property(false, win, property, AtomEnum::CARDINAL, 0, 4)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| reply.format == 32 && reply.value.len() >= 4)
+            .map(|reply| u32::from_ne_bytes(reply.value[0..4].try_into().unwrap()))
+    }
+
+    /// Read a UTF8_STRING property as a list of null-terminated strings.
+    pub fn property_utf8_string_list(&self, win: Window, property: u32) -> Option<Vec<String>> {
+        // First get the UTF8_STRING atom
+        let utf8_string = self.intern("UTF8_STRING")?;
+        self.conn
+            .get_property(false, win, property, utf8_string, 0, 4096)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .filter(|reply| reply.format == 8)
+            .map(|reply| {
+                String::from_utf8_lossy(&reply.value)
+                    .split('\0')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_owned())
+                    .collect()
+            })
+    }
 }
 /// The modifier bit of the modifier slot that holds `keysym`.
 ///
@@ -1091,6 +1160,9 @@ pub mod sym {
     pub const F2: u32 = 0xffbf;
     pub const RETURN: u32 = 0xff0d;
     pub const SPACE: u32 = 0x20;
+    pub const SHIFT_L: u32 = 0xffe1;
+    // Latin-1 characters (keysymdef.h maps them 1:1)
+    pub const Q: u32 = 0x71;
 }
 
 /// XTEST event types for a synthetic key press / key release.

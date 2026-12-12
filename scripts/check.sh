@@ -2,12 +2,13 @@
 # Reproducible local check — the same gates CI runs, in the same order:
 #
 #   0. required test binaries (Xvfb, xterm) are present
-#   1. formatting:            cargo fmt --all -- --check
-#   2. compile everything:    cargo test --workspace --no-run
-#   3. the full test suite:   cargo test --workspace        (run 1 of 2)
-#   4. the full test suite:   cargo test --workspace        (run 2 of 2)
-#   5. the release build:     cargo build --workspace --release
-#   6. clippy:                cargo clippy --workspace --all-targets --all-features -- -D warnings
+#   1. test quality:          scripts/check_tests.sh
+#   2. formatting:            cargo fmt --all -- --check
+#   3. compile everything:    cargo test --workspace --no-run
+#   4. the full test suite:   cargo test --workspace        (run 1 of 2)
+#   5. the full test suite:   cargo test --workspace        (run 2 of 2)
+#   6. the release build:     cargo build --workspace --release
+#   7. clippy:                cargo clippy --workspace --all-targets --all-features -- -D warnings
 #
 # Rules enforced here:
 #   - Any failing gate aborts the run with a non-zero exit code.
@@ -88,20 +89,23 @@ run_test_suite() {
     fi
 }
 
-echo "== 1/6 cargo fmt --all -- --check"
+echo "== 1/7 scripts/check_tests.sh"
+./scripts/check_tests.sh
+
+echo "== 2/7 cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
-echo "== 2/6 cargo test --workspace --locked --no-run"
+echo "== 3/7 cargo test --workspace --locked --no-run"
 cargo test --workspace --locked --no-run
 
 run_test_suite "run 1 of 2 (independent)" "$LOGDIR/test-run-1.log"
 
 run_test_suite "run 2 of 2 (independent)" "$LOGDIR/test-run-2.log"
 
-echo "== 5/6 cargo build --workspace --locked --release"
+echo "== 6/7 cargo build --workspace --locked --release"
 cargo build --workspace --locked --release
 
-echo "== 6/6 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
+echo "== 7/7 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
 # --all-features includes the wm crate's test-only hooks: they must compile
 # cleanly too (they are what the integration tests are built with).
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings

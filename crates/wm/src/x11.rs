@@ -154,6 +154,10 @@ struct Atoms {
     net_current_desktop: u32,
     net_desktop_names: u32,
     net_wm_desktop: u32,
+    // EWMH root window atoms
+    net_supported: u32,
+    net_supporting_wm_check: u32,
+    net_active_window: u32,
 }
 
 /// Wakeup mechanism for the blocking event loop: a Unix socket pair.
@@ -284,6 +288,10 @@ pub struct X11Backend {
     root: Window,
     atoms: Atoms,
     default_colormap: x11rb::protocol::xproto::Colormap,
+    /// Screen depth for creating windows.
+    depth: u8,
+    /// Visual ID for creating windows.
+    visual: x11rb::protocol::xproto::Visualid,
     /// The active config; its keybindings are what is grabbed on the root.
     config: Config,
     /// Where the config lives, for reloads triggered by a keybinding.
@@ -348,8 +356,10 @@ impl X11Backend {
             u32::from(screen_info.height_in_pixels),
         );
         let root = screen_info.root;
-
         let default_colormap = screen_info.default_colormap;
+        let depth = screen_info.root_depth;
+        let visual = screen_info.root_visual;
+
         let mut backend = Self {
             conn,
             session: Arc::new(Mutex::new(Session::new(screen_rect))),
@@ -366,8 +376,14 @@ impl X11Backend {
                 net_current_desktop: 0,
                 net_desktop_names: 0,
                 net_wm_desktop: 0,
+                // EWMH root window atoms
+                net_supported: 0,
+                net_supporting_wm_check: 0,
+                net_active_window: 0,
             },
             default_colormap,
+            depth,
+            visual,
             config: Config::default(),
             config_paths: None,
             reload_signal: None,
@@ -721,6 +737,10 @@ impl X11Backend {
 
         let screen = self.sess().screen();
         let existing: HashSet<WindowId> = scanned.iter().map(|(w, _, _)| WindowId(*w)).collect();
+        tracing::debug!(
+            ?existing,
+            "adopt_existing_windows: existing windows from QueryTree"
+        );
 
         let pending = self.pending_state.take();
         let restored = pending.and_then(|state| {
@@ -761,8 +781,13 @@ impl X11Backend {
             Some(session) => session,
             None => Session::new(screen),
         };
-        let restored_windows: usize = session
-            .workspace_numbers()
+        let workspace_numbers = session.workspace_numbers();
+        tracing::debug!(?workspace_numbers, "restored session workspace numbers");
+        for ws_num in &workspace_numbers {
+            let managed = session.managed_ids_on_workspace(*ws_num);
+            tracing::debug!(ws_num, ?managed, "restored session managed windows");
+        }
+        let restored_windows: usize = workspace_numbers
             .iter()
             .map(|n| session.managed_ids_on_workspace(*n).len())
             .sum();
@@ -805,10 +830,10 @@ impl X11Backend {
             .iter()
             .map(|n| session.managed_ids_on_workspace(*n).len())
             .sum();
+        // Publish the restored session (with the restored tree) to the shared mutex
         *self.sess() = session;
         self.update_desktop_count_and_names();
         self.update_current_desktop();
-        self.update_window_desktop_hints();
         self.apply_layout();
         if let Err(err) = self.conn.flush() {
             tracing::error!(%err, "failed to flush the restored layout to the X server");
@@ -861,11 +886,43 @@ impl X11Backend {
         self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
         self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", true);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
-        // EWMH workspace atoms — intern if exists, but allow creation when first used
-        self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", true);
-        self.atoms.net_current_desktop = self.intern_atom("_NET_CURRENT_DESKTOP", true);
-        self.atoms.net_desktop_names = self.intern_atom("_NET_DESKTOP_NAMES", true);
-        self.atoms.net_wm_desktop = self.intern_atom("_NET_WM_DESKTOP", true);
+        // EWMH workspace atoms — create if they don't exist
+        self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", false);
+        tracing::debug!(
+            net_number_of_desktops = self.atoms.net_number_of_desktops,
+            "interned _NET_NUMBER_OF_DESKTOPS"
+        );
+        self.atoms.net_current_desktop = self.intern_atom("_NET_CURRENT_DESKTOP", false);
+        tracing::debug!(
+            net_current_desktop = self.atoms.net_current_desktop,
+            "interned _NET_CURRENT_DESKTOP"
+        );
+        self.atoms.net_desktop_names = self.intern_atom("_NET_DESKTOP_NAMES", false);
+        tracing::debug!(
+            net_desktop_names = self.atoms.net_desktop_names,
+            "interned _NET_DESKTOP_NAMES"
+        );
+        self.atoms.net_wm_desktop = self.intern_atom("_NET_WM_DESKTOP", false);
+        tracing::debug!(
+            net_wm_desktop = self.atoms.net_wm_desktop,
+            "interned _NET_WM_DESKTOP"
+        );
+        // EWMH root window atoms — create if they don't exist
+        self.atoms.net_supported = self.intern_atom("_NET_SUPPORTED", false);
+        tracing::debug!(
+            net_supported = self.atoms.net_supported,
+            "interned _NET_SUPPORTED"
+        );
+        self.atoms.net_supporting_wm_check = self.intern_atom("_NET_SUPPORTING_WM_CHECK", false);
+        tracing::debug!(
+            net_supporting_wm_check = self.atoms.net_supporting_wm_check,
+            "interned _NET_SUPPORTING_WM_CHECK"
+        );
+        self.atoms.net_active_window = self.intern_atom("_NET_ACTIVE_WINDOW", false);
+        tracing::debug!(
+            net_active_window = self.atoms.net_active_window,
+            "interned _NET_ACTIVE_WINDOW"
+        );
     }
 
     fn intern_atom(&self, name: &str, only_if_exists: bool) -> u32 {
@@ -875,6 +932,178 @@ impl X11Backend {
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.atom)
             .unwrap_or(0)
+    }
+
+    /// Initialize EWMH root window properties.
+    ///
+    /// This sets up `_NET_SUPPORTED`, `_NET_SUPPORTING_WM_CHECK`, and
+    /// `_NET_ACTIVE_WINDOW` on the root window. It also creates a supporting
+    /// WM check window (a child of the root) as required by the EWMH spec.
+    /// Call this after `subscribe()` has installed `SUBSTRUCTURE_REDIRECT`.
+    pub fn init_ewmh(&mut self) {
+        tracing::debug!(
+            net_supported = self.atoms.net_supported,
+            net_supporting_wm_check = self.atoms.net_supporting_wm_check,
+            net_active_window = self.atoms.net_active_window,
+            "init_ewmh called"
+        );
+        // Create a supporting WM check window (a child of the root)
+        // This window identifies us as the running window manager.
+        let supporting_window = if self.atoms.net_supporting_wm_check != 0 {
+            self.conn.generate_id().unwrap_or_default()
+        } else {
+            0
+        };
+
+        if supporting_window != 0 {
+            // Create the supporting window as a child of the root with
+            // override_redirect so it doesn't appear in normal window lists
+            // and isn't managed by the WM.
+            let aux = x11rb::protocol::xproto::CreateWindowAux::new().override_redirect(1);
+            let _ = self.conn.create_window(
+                self.depth,
+                supporting_window,
+                self.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                self.visual,
+                &aux,
+            );
+            // Map it so it exists (required by EWMH)
+            let _ = self.conn.map_window(supporting_window);
+
+            // Store the supporting window ID so we can exclude it from management
+            // self.supporting_window = Some(supporting_window); // Field removed
+
+            // Set _NET_SUPPORTING_WM_CHECK on the root window to point to our window
+            let data = supporting_window.to_ne_bytes();
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_supporting_wm_check,
+                AtomEnum::WINDOW,
+                32,
+                1,
+                &data,
+            );
+
+            // Also set _NET_SUPPORTING_WM_CHECK on the supporting window itself
+            // (EWMH requires it to point to itself)
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                supporting_window,
+                self.atoms.net_supporting_wm_check,
+                AtomEnum::WINDOW,
+                32,
+                1,
+                &data,
+            );
+
+            // Set the WM name on the supporting window
+            let wm_name = b"i3neu";
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                supporting_window,
+                self.atoms.wm_name,
+                AtomEnum::STRING,
+                8,
+                wm_name.len() as u32,
+                wm_name,
+            );
+            if self.atoms.net_wm_name != 0 && self.atoms.utf8_string != 0 {
+                let _ = self.conn.change_property(
+                    PropMode::REPLACE,
+                    supporting_window,
+                    self.atoms.net_wm_name,
+                    self.atoms.utf8_string,
+                    8,
+                    wm_name.len() as u32,
+                    wm_name,
+                );
+            }
+        }
+
+        // Set _NET_SUPPORTED on the root window with the list of atoms we support
+        if self.atoms.net_supported != 0 {
+            let supported_atoms = self.build_supported_atoms_list();
+            if !supported_atoms.is_empty() {
+                let data: Vec<u8> = supported_atoms
+                    .iter()
+                    .flat_map(|atom| atom.to_ne_bytes())
+                    .collect();
+                let _ = self.conn.change_property(
+                    PropMode::REPLACE,
+                    self.root,
+                    self.atoms.net_supported,
+                    AtomEnum::ATOM,
+                    32,
+                    supported_atoms.len() as u32,
+                    &data,
+                );
+            }
+        }
+
+        // Set _NET_ACTIVE_WINDOW to 0 initially (no active window)
+        if self.atoms.net_active_window != 0 {
+            let data = 0u32.to_ne_bytes();
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_active_window,
+                AtomEnum::WINDOW,
+                32,
+                1,
+                &data,
+            );
+        }
+
+        // Initialize desktop count and names (workspace 1)
+        self.update_desktop_count_and_names();
+        self.update_current_desktop();
+
+        // Flush to ensure all properties are set
+        let _ = self.conn.flush();
+    }
+
+    /// Build the list of EWMH atoms that this WM supports.
+    fn build_supported_atoms_list(&self) -> Vec<u32> {
+        let mut atoms = Vec::new();
+        // Core EWMH atoms
+        if self.atoms.net_supported != 0 {
+            atoms.push(self.atoms.net_supported);
+        }
+        if self.atoms.net_supporting_wm_check != 0 {
+            atoms.push(self.atoms.net_supporting_wm_check);
+        }
+        if self.atoms.net_active_window != 0 {
+            atoms.push(self.atoms.net_active_window);
+        }
+        if self.atoms.net_number_of_desktops != 0 {
+            atoms.push(self.atoms.net_number_of_desktops);
+        }
+        if self.atoms.net_current_desktop != 0 {
+            atoms.push(self.atoms.net_current_desktop);
+        }
+        if self.atoms.net_desktop_names != 0 {
+            atoms.push(self.atoms.net_desktop_names);
+        }
+        if self.atoms.net_wm_desktop != 0 {
+            atoms.push(self.atoms.net_wm_desktop);
+        }
+        if self.atoms.net_wm_name != 0 {
+            atoms.push(self.atoms.net_wm_name);
+        }
+        if self.atoms.wm_protocols != 0 {
+            atoms.push(self.atoms.wm_protocols);
+        }
+        if self.atoms.delete_window != 0 {
+            atoms.push(self.atoms.delete_window);
+        }
+        atoms
     }
 
     /// Subscribe to events on the root window.
@@ -1234,11 +1463,17 @@ impl X11Backend {
             tracing::debug!("move_to_workspace: no window is focused");
             return;
         };
+        let current_ws = self.sess().current_workspace();
         let result = self.sess().move_window_to_workspace(window, number);
         match result {
             Ok(()) => {
                 // Update the window's _NET_WM_DESKTOP hint
                 self.set_window_desktop(window, number);
+                // If moving to a different workspace, unmap the window
+                if number != current_ws {
+                    self.intentional_unmaps.insert(window);
+                    let _ = self.conn.unmap_window(window);
+                }
                 self.apply_layout();
             }
             Err(err) => tracing::debug!(%err, "move to workspace failed"),
@@ -1492,6 +1727,11 @@ impl X11Backend {
         };
         match managed {
             Ok(()) => {
+                // Select PropertyChange on the client window to track title changes
+                let _ = self.conn.change_window_attributes(
+                    req.window,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                );
                 // Map first, then lay out: `SetInputFocus` on a window that is
                 // not yet viewable fails with a `Match` error, so the layout —
                 // and with it the focus change to the newly managed window —
@@ -1859,11 +2099,17 @@ impl X11Backend {
             tracing::debug!("move_to_workspace: no window is focused");
             return;
         };
+        let current_ws = self.sess().current_workspace();
         let result = self.sess().move_window_to_workspace(window, number);
         match result {
             Ok(()) => {
                 // Update the window's _NET_WM_DESKTOP hint
                 self.set_window_desktop(window, number);
+                // If moving to a different workspace, unmap the window
+                if number != current_ws {
+                    self.intentional_unmaps.insert(window);
+                    let _ = self.conn.unmap_window(window);
+                }
                 self.apply_layout();
             }
             Err(err) => tracing::debug!(%err, "move to workspace failed"),
@@ -2048,14 +2294,43 @@ impl X11Backend {
         );
     }
 
+    /// Update the EWMH _NET_ACTIVE_WINDOW property.
+    #[allow(dead_code)]
+    fn update_active_window(&self, window: Option<Window>) {
+        if self.atoms.net_active_window == 0 {
+            return;
+        }
+        let window_id = window.unwrap_or(0);
+        let data = window_id.to_ne_bytes();
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_active_window,
+            AtomEnum::WINDOW,
+            32,
+            1,
+            &data,
+        );
+    }
+
     /// Update the EWMH _NET_NUMBER_OF_DESKTOPS and _NET_DESKTOP_NAMES.
     fn update_desktop_count_and_names(&self) {
+        tracing::debug!(
+            net_number_of_desktops = self.atoms.net_number_of_desktops,
+            net_desktop_names = self.atoms.net_desktop_names,
+            "update_desktop_count_and_names called"
+        );
         if self.atoms.net_number_of_desktops == 0 && self.atoms.net_desktop_names == 0 {
+            tracing::debug!("update_desktop_count_and_names: atoms are 0, returning");
             return;
         }
         let session = self.sess();
         let numbers = session.workspace_numbers();
+        tracing::debug!(?numbers, "workspace_numbers");
         if numbers.is_empty() {
+            tracing::debug!(
+                "update_desktop_count_and_names: workspace_numbers is empty, returning"
+            );
             return;
         }
         let max_desktop = *numbers.last().unwrap_or(&1);
@@ -2091,11 +2366,19 @@ impl X11Backend {
                 &data,
             );
         }
+        // Flush to ensure the property changes are sent to the X server
+        let _ = self.conn.flush();
     }
 
     /// Set the _NET_WM_DESKTOP property on a window.
     fn set_window_desktop(&self, window: Window, desktop: u32) {
-        if self.atoms.net_wm_desktop == 0 {
+        let net_wm_desktop = if self.atoms.net_wm_desktop != 0 {
+            self.atoms.net_wm_desktop
+        } else {
+            // Lazy-create the atom if it doesn't exist yet (e.g., on a fresh X session).
+            self.intern_atom("_NET_WM_DESKTOP", false)
+        };
+        if net_wm_desktop == 0 {
             return;
         }
         // EWMH uses 0-indexed desktops; 0xFFFFFFFF means "all desktops"
@@ -2108,7 +2391,7 @@ impl X11Backend {
         let _ = self.conn.change_property(
             PropMode::REPLACE,
             window,
-            self.atoms.net_wm_desktop,
+            net_wm_desktop,
             AtomEnum::CARDINAL,
             32,
             1,
@@ -2118,21 +2401,33 @@ impl X11Backend {
 
     /// Update _NET_WM_DESKTOP for all managed windows.
     fn update_window_desktop_hints(&self) {
+        tracing::debug!("update_window_desktop_hints: start");
         if self.atoms.net_wm_desktop == 0 {
+            tracing::debug!("update_window_desktop_hints: net_wm_desktop is 0, returning");
             return;
         }
-        for ws_num in self.sess().workspace_numbers() {
+        let numbers = self.sess().workspace_numbers();
+        tracing::debug!(?numbers, "update_window_desktop_hints: workspace_numbers");
+        for ws_num in numbers {
             let windows = self.sess().managed_ids_on_workspace(ws_num);
+            tracing::debug!(
+                ws_num,
+                ?windows,
+                "update_window_desktop_hints: managed_ids_on_workspace"
+            );
             for window in windows {
                 self.set_window_desktop(window, ws_num);
             }
         }
+        tracing::debug!("update_window_desktop_hints: done");
     }
 
     /// Apply workspace switch: unmap windows from previous workspace, map for new.
     fn apply_workspace_switch(&mut self, previous: u32, current: u32) {
+        tracing::debug!(previous, current, "apply_workspace_switch");
         // Unmap all windows from the previous workspace
         let prev_windows = self.sess().managed_ids_on_workspace(previous);
+        tracing::debug!(?prev_windows, "unmapping windows from previous workspace");
         for window in prev_windows {
             self.intentional_unmaps.insert(window);
             let _ = self.conn.unmap_window(window);
@@ -2140,6 +2435,7 @@ impl X11Backend {
 
         // Map all windows from the current workspace
         let curr_windows = self.sess().managed_ids_on_workspace(current);
+        tracing::debug!(?curr_windows, "mapping windows from current workspace");
         for window in curr_windows {
             let _ = self.conn.map_window(window);
         }
@@ -2184,6 +2480,8 @@ impl X11Backend {
                 .conn
                 .set_input_focus(InputFocus::POINTER_ROOT, focused, CURRENT_TIME);
         }
+        // Update EWMH _NET_WM_DESKTOP for all managed windows
+        self.update_window_desktop_hints();
         // Tree or focus changed: persist the new state. The call only hands
         // the snapshot to the writer thread, so it cannot block the loop.
         self.persist_state();

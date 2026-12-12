@@ -200,12 +200,21 @@ pub fn grab_variants(mask: u16, lock_bits: u16) -> Vec<u16> {
     let mut variants = vec![mask];
     let mut remaining = lock_bits;
     while remaining != 0 {
-        let bit = remaining.isolate_lowest_one();
+        // Use the compatibility shim for `isolate_lowest_one` (stabilized in Rust 1.79)
+        let bit = isolate_lowest_one_compat(remaining);
         remaining ^= bit;
         let extended: Vec<u16> = variants.iter().map(|variant| variant | bit).collect();
         variants.extend(extended);
     }
     variants
+}
+
+/// Compatibility shim for `u16::isolate_lowest_one()` which was stabilized in Rust 1.79.
+/// This provides the same functionality for older Rust versions.
+#[allow(dead_code)]
+#[allow(clippy::manual_isolate_lowest_one)]
+fn isolate_lowest_one_compat(x: u16) -> u16 {
+    x & x.wrapping_neg()
 }
 
 /// Remove the lock bits from a key press state, so that `Mod4+q` also matches

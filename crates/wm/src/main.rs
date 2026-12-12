@@ -139,6 +139,9 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .subscribe()
         .map_err(|err| format!("subscribing to root events: {err}"))?;
 
+    // Initialize EWMH root window properties (must be after subscribe)
+    backend.init_ewmh();
+
     // Crash recovery: restore the persisted tree on this X server, then adopt
     // every still-existing window. A missing or unusable state file only
     // disables restoration; the windows are then tiled fresh.

@@ -252,8 +252,18 @@ fn window_closed_while_the_wm_is_down_is_not_restored() {
 
     let mut restarted = Wm::start_with_state(&xvfb, Some(&config), &state);
     assert!(restarted.alive());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.wait_tiles(&survivors)
+    }));
+    let tiles = match result {
+        Ok(tiles) => tiles,
+        Err(_) => {
+            eprintln!("WM stderr:\n{}", restarted.stderr());
+            panic!("wait_tiles panicked");
+        }
+    };
     assert_eq!(
-        client.wait_tiles(&survivors),
+        tiles,
         vec![Rect::new(0, 0, 640, 720), Rect::new(640, 0, 640, 720)]
     );
     assert!(!client.is_mapped(wins[1]));
@@ -439,5 +449,70 @@ fn unknown_unmapped_window_not_adopted_with_valid_snapshot() {
     assert!(
         !managed_ids.contains(&unknown_win),
         "unknown unmapped window appears in managed list"
+    );
+}
+
+/// Test that the WM starts without crashing when the state file has a
+/// `current_workspace` that doesn't exist in the `workspaces` map.
+/// This used to panic in `Session::current()` with "current_workspace invariant: workspace must exist".
+#[test]
+fn state_with_missing_current_workspace_does_not_crash() {
+    let Some(xvfb) = Xvfb::start() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let config = common::hermetic_config();
+    let state_dir = StateDir::new("missing-current-ws");
+    let state = state_dir.file();
+
+    // Create a state file with current_workspace=2 but only workspace 1 in workspaces
+    let state_json = serde_json::json!({
+        "version": 2,
+        "session_token": "abcdef0123456789abcdef0123456789",
+        "current_workspace": 2,
+        "workspaces": {
+            "1": {
+                "version": 1,
+                "nodes": [
+                    {"type": "leaf", "window": 1},
+                    {"type": "leaf", "window": 2},
+                    {"type": "split", "orientation": "horizontal", "percent": 0.5, "first": 0, "second": 1}
+                ],
+                "root": 2,
+                "focused": 2
+            }
+        },
+        "workspace_policies": {
+            "1": {"next_orientation": "vertical"}
+        }
+    });
+    std::fs::write(&state, serde_json::to_vec(&state_json).unwrap()).unwrap();
+
+    // Start WM with this state file - it should not crash
+    let mut wm = Wm::start_with_state(&xvfb, Some(&config), &state);
+    assert!(wm.alive(), "WM should start without crashing");
+
+    // The WM should create workspace 2 (empty) and switch to it
+    // Since workspace 1 has windows in the state, they should be restored on workspace 1
+    // But the current workspace is 2 (empty), so no windows should be visible initially
+    let client = Client::connect(&xvfb);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // Switch to workspace 1 to see the restored windows
+    let _mod_key = super_modifier(&client);
+    let (mod_kc, k1) = (
+        keycode_for_keysym(&client, common::sym::SUPER_L).unwrap(),
+        keycode_for_keysym(&client, 0x31).unwrap(),
+    );
+    tap_keys(&client, &[mod_kc, k1]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // The restored windows should be on workspace 1 (window IDs 1 and 2 from the snapshot)
+    // But those windows don't exist in this X session, so they should be dropped
+    // The WM should start with an empty workspace 1
+    // Just verify the WM is still alive
+    assert!(
+        wm.alive(),
+        "WM should still be alive after workspace switch"
     );
 }

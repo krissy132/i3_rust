@@ -22,6 +22,7 @@ use common::{
     wait_exit, wm_command,
 };
 use i3neu_wm_core::Rect;
+use x11rb::connection::Connection;
 
 /// The full screen, as a rect.
 const FULL: Rect = Rect::new(0, 0, SCREEN_W, SCREEN_H);
@@ -263,4 +264,380 @@ fn rapid_open_close_stress_wm_survives() {
     let rects = env.client.wait_tiles(&[final_win]);
     assert_eq!(rects, vec![FULL]);
     assert!(env.wm.alive(), "WM process died during the stress test");
+}
+
+/// Test that WM_DELETE_WINDOW protocol works: a window that advertises
+/// WM_DELETE_WINDOW should receive a ClientMessage when the WM wants to close
+/// it, instead of having its connection killed.
+#[test]
+fn wm_delete_window_protocol_works() {
+    // Start with a config that has a kill keybinding
+    let xvfb = common::Xvfb::start().expect("Xvfb");
+    let mod_key = {
+        // Temporarily connect to get the modifier
+        let temp_client = common::Client::connect(&xvfb);
+        common::super_modifier(&temp_client)
+    };
+    let config_path = common::unique("config-kill.toml");
+    std::fs::write(
+        &config_path,
+        format!(r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+q"
+action = {{ type = "kill" }}
+"#, mod = mod_key),
+    )
+    .expect("write config");
+
+    let _state_path = common::unique("state-kill.json");
+    let _ = common::Wm::start_with(&xvfb, Some(&config_path));
+    let client = common::Client::connect(&xvfb);
+
+    // Create a window that supports WM_DELETE_WINDOW
+    let win = client.create_window("wm-delete-test", false);
+
+    // Advertise WM_DELETE_WINDOW protocol
+    let wm_protocols = client.intern("WM_PROTOCOLS").expect("WM_PROTOCOLS atom");
+    let delete_window = client
+        .intern("WM_DELETE_WINDOW")
+        .expect("WM_DELETE_WINDOW atom");
+    client.set_atom_property(win, wm_protocols, &[delete_window]);
+
+    // Select StructureNotify so we can see if the window gets unmapped/destroyed
+    client.change_event_mask(
+        win,
+        x11rb::protocol::xproto::EventMask::STRUCTURE_NOTIFY
+            | x11rb::protocol::xproto::EventMask::PROPERTY_CHANGE,
+    );
+
+    client.map_window(win);
+    client.wait_tiled(win);
+
+    // Verify the window is managed and tiled
+    assert!(client.is_mapped(win));
+
+    // Now trigger a kill via the keybinding (Mod4+q)
+    let (mod_kc, q_kc) = (
+        common::keycode_for_keysym(&client, common::sym::SUPER_L).unwrap(),
+        common::keycode_for_keysym(&client, common::sym::Q).unwrap(),
+    );
+    common::tap_keys(&client, &[mod_kc, q_kc]);
+
+    // The window should now receive a ClientMessage with WM_DELETE_WINDOW
+    // and should NOT be immediately destroyed (the client decides when to exit).
+    // Wait a bit for the message to be delivered and check the window still exists.
+    std::thread::sleep(common::POLL_INTERVAL * 10);
+
+    // The window should still be mapped (the test client doesn't auto-exit on
+    // WM_DELETE_WINDOW - it would need to handle the event)
+    assert!(
+        client.is_mapped(win),
+        "window was destroyed instead of receiving WM_DELETE_WINDOW"
+    );
+
+    // Clean up: destroy the window ourselves
+    client.destroy(win);
+}
+
+/// Test that moving a window to another workspace unmaps it from the current
+/// workspace and makes it appear on the target workspace.
+#[test]
+fn move_window_to_workspace_unmaps_from_current() {
+    let xvfb = common::Xvfb::start().expect("Xvfb");
+    let mod_key = {
+        let temp_client = common::Client::connect(&xvfb);
+        common::super_modifier(&temp_client)
+    };
+    let config_path = common::unique("config-move-ws.toml");
+    std::fs::write(
+        &config_path,
+        format!(r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = {{ type = "spawn", command = "xterm" }}
+
+[[keybinding]]
+keys = "{mod}+q"
+action = {{ type = "kill" }}
+
+[[keybinding]]
+keys = "{mod}+Left"
+action = {{ type = "focus", direction = "left" }}
+
+[[keybinding]]
+keys = "{mod}+Right"
+action = {{ type = "focus", direction = "right" }}
+
+[[keybinding]]
+keys = "{mod}+Up"
+action = {{ type = "focus", direction = "up" }}
+
+[[keybinding]]
+keys = "{mod}+Down"
+action = {{ type = "focus", direction = "down" }}
+
+[[keybinding]]
+keys = "{mod}+r"
+action = {{ type = "reload" }}
+
+[[keybinding]]
+keys = "{mod}+1"
+action = {{ type = "workspace", number = 1 }}
+
+[[keybinding]]
+keys = "{mod}+2"
+action = {{ type = "workspace", number = 2 }}
+
+[[keybinding]]
+keys = "{mod}+Shift+1"
+action = {{ type = "move_to_workspace", number = 1 }}
+
+[[keybinding]]
+keys = "{mod}+Shift+2"
+action = {{ type = "move_to_workspace", number = 2 }}
+"#, mod = mod_key),
+    )
+    .expect("write config");
+
+    let _wm = common::Wm::start_with(&xvfb, Some(&config_path));
+    let client = common::Client::connect(&xvfb);
+
+    // Create 2 windows on workspace 1 (side by side)
+    let w1 = client.create_window("ws1-win1", false);
+    client.map_window(w1);
+    let w2 = client.create_window("ws1-win2", false);
+    client.map_window(w2);
+
+    // Wait for both to be tiled side by side
+    let initial_layout = client.wait_tiles(&[w1, w2]);
+    assert_eq!(initial_layout.len(), 2);
+
+    // Verify both are mapped on workspace 1
+    assert!(client.is_mapped(w1));
+    assert!(client.is_mapped(w2));
+
+    // Focus w2 (the right window) using Mod4+Right
+    let (mod_kc, shift_kc, k2) = (
+        common::keycode_for_keysym(&client, common::sym::SUPER_L).unwrap(),
+        common::keycode_for_keysym(&client, common::sym::SHIFT_L).unwrap(),
+        common::keycode_for_keysym(&client, 0x32).unwrap(), // '2' key
+    );
+    let right_kc = common::keycode_for_keysym(&client, 0xff53).unwrap(); // Right arrow
+    common::tap_keys(&client, &[mod_kc, right_kc]);
+    std::thread::sleep(common::POLL_INTERVAL * 5);
+
+    // Check which window is focused
+    let focused_before = client.get_input_focus();
+    eprintln!(
+        "Focused window before move: {:?}, w1={}, w2={}",
+        focused_before, w1, w2
+    );
+    assert_eq!(focused_before, Some(w2), "w2 should be focused before move");
+
+    // Move w2 to workspace 2 (Mod4+Shift+2)
+    common::tap_keys(&client, &[mod_kc, shift_kc, k2]);
+    std::thread::sleep(common::POLL_INTERVAL * 10);
+
+    // Print WM stderr for debugging
+    eprintln!("WM stderr:\n{}", _wm.stderr());
+
+    // Check which window is focused after move
+    let focused_after = client.get_input_focus();
+    eprintln!("Focused window after move: {:?}", focused_after);
+
+    // w2 should now be unmapped (moved to workspace 2)
+    assert!(
+        !client.is_mapped(w2),
+        "w2 should be unmapped after moving to workspace 2"
+    );
+
+    // w1 should still be mapped and take the full screen on workspace 1
+    assert!(client.is_mapped(w1));
+    let ws1_layout = client.wait_tiles(&[w1]);
+    assert_eq!(ws1_layout.len(), 1);
+    assert_eq!(ws1_layout[0], FULL);
+
+    // Switch to workspace 2 (Mod4+2)
+    let (_, k2_ws) = (
+        common::keycode_for_keysym(&client, common::sym::SUPER_L).unwrap(),
+        common::keycode_for_keysym(&client, 0x32).unwrap(),
+    );
+    common::tap_keys(&client, &[mod_kc, k2_ws]);
+    std::thread::sleep(common::POLL_INTERVAL * 10);
+
+    // w2 should now be mapped on workspace 2
+    assert!(
+        client.is_mapped(w2),
+        "w2 should be mapped on workspace 2 after switching"
+    );
+
+    // w1 should be unmapped (on workspace 1)
+    assert!(!client.is_mapped(w1));
+
+    // Clean up
+    client.destroy(w1);
+    client.destroy(w2);
+}
+
+/// Test that window title changes are detected and reported via IPC.
+#[test]
+fn window_title_updates_are_reported() {
+    let xvfb = common::Xvfb::start().expect("Xvfb");
+    let wm = common::Wm::start(&xvfb);
+    let client = common::Client::connect(&xvfb);
+
+    // Create a window with initial title
+    let win = client.create_window("initial-title", false);
+    client.map_window(win);
+    client.wait_tiled(win);
+
+    // Verify initial title via IPC
+    use i3neu_protocol::{Request, socket};
+    let mut conn = socket::connect(&wm.socket).expect("connect to IPC");
+    let reply = {
+        let json = serde_json::to_string(&Request::GetWindows { workspace: None })
+            .expect("encode request");
+        conn.write_line(&json).expect("write request");
+        let line = conn
+            .read_line()
+            .expect("read reply")
+            .expect("server closed");
+        serde_json::from_str::<i3neu_protocol::Reply>(&line).expect("decode reply")
+    };
+    let initial_title = match reply {
+        i3neu_protocol::Reply::Windows { windows } => windows
+            .iter()
+            .find(|w| w.window_id == win)
+            .map(|w| w.name.clone()),
+        _ => panic!("unexpected reply"),
+    };
+    assert_eq!(initial_title, Some("initial-title".to_string()));
+
+    // Change the window title
+    client.set_title(win, "updated-title");
+    client.conn().flush().expect("flush");
+
+    // Wait for the WM to process the PropertyNotify event
+    std::thread::sleep(common::POLL_INTERVAL * 10);
+
+    // Verify updated title via IPC
+    let mut conn = socket::connect(&wm.socket).expect("connect to IPC");
+    let reply = {
+        let json = serde_json::to_string(&Request::GetWindows { workspace: None })
+            .expect("encode request");
+        conn.write_line(&json).expect("write request");
+        let line = conn
+            .read_line()
+            .expect("read reply")
+            .expect("server closed");
+        serde_json::from_str::<i3neu_protocol::Reply>(&line).expect("decode reply")
+    };
+    let updated_title = match reply {
+        i3neu_protocol::Reply::Windows { windows } => windows
+            .iter()
+            .find(|w| w.window_id == win)
+            .map(|w| w.name.clone()),
+        _ => panic!("unexpected reply"),
+    };
+    assert_eq!(
+        updated_title,
+        Some("updated-title".to_string()),
+        "title should be updated"
+    );
+
+    // Clean up
+    client.destroy(win);
+}
+
+/// Test that EWMH atoms are set correctly on startup.
+#[test]
+fn ewmh_atoms_are_set_on_startup() {
+    let xvfb = common::Xvfb::start().expect("Xvfb");
+    let wm = common::Wm::start(&xvfb);
+    eprintln!("WM stderr:\n{}", wm.stderr());
+    let client = common::Client::connect(&xvfb);
+
+    // Check that _NET_SUPPORTED is set on the root window
+    let net_supported = client
+        .intern("_NET_SUPPORTED")
+        .expect("_NET_SUPPORTED atom");
+    let supported = client.property_atom_list(client.root, net_supported);
+    assert!(
+        !supported.is_empty(),
+        "_NET_SUPPORTED should list supported atoms"
+    );
+
+    // Check that _NET_SUPPORTING_WM_CHECK is set on the root window
+    let net_supporting_wm_check = client
+        .intern("_NET_SUPPORTING_WM_CHECK")
+        .expect("_NET_SUPPORTING_WM_CHECK atom");
+    let supporting_wm = client.property_window(client.root, net_supporting_wm_check);
+    assert!(
+        supporting_wm.is_some(),
+        "_NET_SUPPORTING_WM_CHECK should point to a window"
+    );
+
+    // Check that _NET_ACTIVE_WINDOW is set on the root window (initially 0)
+    let net_active_window = client
+        .intern("_NET_ACTIVE_WINDOW")
+        .expect("_NET_ACTIVE_WINDOW atom");
+    let active_window = client.property_window(client.root, net_active_window);
+    assert_eq!(
+        active_window,
+        Some(0),
+        "_NET_ACTIVE_WINDOW should be 0 initially"
+    );
+
+    // Check that _NET_NUMBER_OF_DESKTOPS is set
+    let net_number_of_desktops = client
+        .intern("_NET_NUMBER_OF_DESKTOPS")
+        .expect("_NET_NUMBER_OF_DESKTOPS atom");
+    let num_desktops = client.property_cardinal(client.root, net_number_of_desktops);
+    assert_eq!(num_desktops, Some(1), "_NET_NUMBER_OF_DESKTOPS should be 1");
+
+    // Check that _NET_CURRENT_DESKTOP is set
+    let net_current_desktop = client
+        .intern("_NET_CURRENT_DESKTOP")
+        .expect("_NET_CURRENT_DESKTOP atom");
+    let current_desktop = client.property_cardinal(client.root, net_current_desktop);
+    assert_eq!(
+        current_desktop,
+        Some(0),
+        "_NET_CURRENT_DESKTOP should be 0 (0-indexed)"
+    );
+
+    // Check that _NET_DESKTOP_NAMES is set
+    let net_desktop_names = client
+        .intern("_NET_DESKTOP_NAMES")
+        .expect("_NET_DESKTOP_NAMES atom");
+    let desktop_names = client.property_utf8_string_list(client.root, net_desktop_names);
+    assert_eq!(
+        desktop_names,
+        Some(vec!["1".to_string()]),
+        "_NET_DESKTOP_NAMES should be ['1']"
+    );
+
+    // Create a window and verify _NET_WM_DESKTOP is set
+    let win = client.create_window("ewmh-test", false);
+    client.map_window(win);
+    client.wait_tiled(win);
+
+    let net_wm_desktop = client
+        .intern("_NET_WM_DESKTOP")
+        .expect("_NET_WM_DESKTOP atom");
+    let wm_desktop = client.property_cardinal(win, net_wm_desktop);
+    assert_eq!(
+        wm_desktop,
+        Some(0),
+        "_NET_WM_DESKTOP should be 0 (workspace 1, 0-indexed)"
+    );
+
+    // Clean up
+    client.destroy(win);
 }

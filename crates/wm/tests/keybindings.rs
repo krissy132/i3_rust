@@ -928,6 +928,111 @@ action = { type = "workspace", number = 1 }
     assert!(env.wm.alive(), "WM died during workspace switching");
 }
 
+/// Poll `cond` until it holds, panicking with `what` after five seconds.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+const WORKSPACE_KEYS_CONFIG: &str = r#"
+[[keybinding]]
+keys = "{mod}+F1"
+action = { type = "workspace", number = 1 }
+
+[[keybinding]]
+keys = "{mod}+F2"
+action = { type = "workspace", number = 2 }
+
+[[keybinding]]
+keys = "{mod}+Shift+F2"
+action = { type = "move_to_workspace", number = 2 }
+"#;
+
+#[test]
+fn move_to_workspace_by_key_hides_the_window_and_retiles_the_rest() {
+    let Some(env) = start(|_| WORKSPACE_KEYS_CONFIG.to_owned()) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let win1 = env.client.create_window("one", false);
+    env.client.map_window(win1);
+    assert_eq!(env.client.wait_tiled(win1), FULL);
+    let win2 = env.client.create_window("two", false);
+    env.client.map_window(win2);
+    let halves = env.client.wait_tiles(&[win1, win2]);
+    assert_eq!(halves[0], Rect::new(0, 0, 640, 720));
+    assert_eq!(halves[1], Rect::new(640, 0, 640, 720));
+
+    // The newest window (win2) is focused: Mod+Shift+F2 sends it to workspace 2.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::F2]);
+    wait_until("win2 to leave workspace 1", || {
+        !env.client.is_viewable(win2)
+    });
+    wait_until("win1 to fill workspace 1 again", || {
+        env.client.geometry(win1) == Some(FULL)
+    });
+
+    // Workspace 2 shows win2 alone and hides win1.
+    press(&env.client, &[sym::SUPER_L, sym::F2]);
+    wait_until("win2 to fill workspace 2", || {
+        env.client.geometry(win2) == Some(FULL)
+    });
+    assert!(
+        !env.client.is_viewable(win1),
+        "win1 must be hidden on workspace 2"
+    );
+
+    // Back to workspace 1: win1 is visible again, win2 hidden.
+    press(&env.client, &[sym::SUPER_L, sym::F1]);
+    wait_until("win1 to return on workspace 1", || {
+        env.client.geometry(win1) == Some(FULL)
+    });
+    wait_until("win2 to stay hidden on workspace 1", || {
+        !env.client.is_viewable(win2)
+    });
+    assert!(
+        !env.client.is_viewable(win2),
+        "win2 must stay hidden on workspace 1"
+    );
+}
+
+#[test]
+fn rapid_workspace_switching_keeps_every_window_managed() {
+    let Some(mut env) = start(|_| WORKSPACE_KEYS_CONFIG.to_owned()) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let win1 = env.client.create_window("one", false);
+    env.client.map_window(win1);
+    assert_eq!(env.client.wait_tiled(win1), FULL);
+    let win2 = env.client.create_window("two", false);
+    env.client.map_window(win2);
+    let _ = env.client.wait_tiles(&[win1, win2]);
+
+    for _ in 0..40 {
+        press(&env.client, &[sym::SUPER_L, sym::F2]);
+        press(&env.client, &[sym::SUPER_L, sym::F1]);
+    }
+
+    // Both windows must still be managed and tiled on workspace 1.
+    let halves = env.client.wait_tiles(&[win1, win2]);
+    assert_eq!(halves[0], Rect::new(0, 0, 640, 720));
+    assert_eq!(halves[1], Rect::new(640, 0, 640, 720));
+    assert!(env.wm.alive(), "the WM must survive rapid switching");
+
+    // A later close must still work normally (no stale hide bookkeeping).
+    env.client.destroy(win2);
+    wait_until("win1 to fill the screen after win2 closed", || {
+        env.client.geometry(win1) == Some(FULL)
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The CLI share of the key-name table (`config --check`)
 // ---------------------------------------------------------------------------
