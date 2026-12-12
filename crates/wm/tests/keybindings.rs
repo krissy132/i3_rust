@@ -823,15 +823,11 @@ action = { type = "kill" }
 // ---------------------------------------------------------------------------
 
 #[test]
-fn workspace_and_togglefloat_are_reported_as_not_implemented() {
+fn togglefloat_is_reported_as_not_implemented() {
     let Some(mut env) = start(|_| {
         r#"
 [terminal]
 command = "xterm"
-
-[[keybinding]]
-keys = "{mod}+w"
-action = { type = "workspace", number = 2 }
 
 [[keybinding]]
 keys = "{mod}+f"
@@ -843,23 +839,17 @@ action = { type = "toggle_float" }
         return;
     };
 
-    // A window is managed, so both keys have something to act on.
+    // A window is managed, so the key has something to act on.
     let win = env.client.create_window("kb-unimplemented", false);
     env.client.map_window(win);
     assert_eq!(env.client.wait_tiled(win), FULL);
 
-    press(&env.client, &[sym::SUPER_L, 'w' as u32]);
     press(&env.client, &[sym::SUPER_L, 'f' as u32]);
     sleep(SETTLE);
 
-    // Both actions are logged as unimplemented — not silently ignored, and
-    // certainly not faked. Waiting for the *second* one first guarantees both
-    // messages are already in the log.
+    // The action is logged as unimplemented — not silently ignored, and
+    // certainly not faked.
     let stderr = wait_wm_log(&env.wm, "toggle_float");
-    assert!(
-        stderr.contains("workspace"),
-        "the workspace action was not reported: {stderr}"
-    );
     assert!(
         stderr.contains("toggle_float"),
         "the toggle_float action was not reported: {stderr}"
@@ -873,6 +863,69 @@ action = { type = "toggle_float" }
         "an unimplemented action changed the window set"
     );
     assert!(env.wm.alive(), "the WM died on an unimplemented action");
+}
+
+#[test]
+fn workspace_switch_works() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Return"
+action = { type = "workspace", number = 2 }
+
+[[keybinding]]
+keys = "{mod}+space"
+action = { type = "workspace", number = 1 }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Create a window on workspace 1
+    let win1 = env.client.create_window("ws1-win", false);
+    env.client.map_window(win1);
+    assert_eq!(env.client.wait_tiled(win1), FULL);
+
+    // Create a second window on workspace 1 (before workspace switch)
+    let win2 = env.client.create_window("ws2-win", false);
+    env.client.map_window(win2);
+    // With two windows, they should tile side by side
+    let tiles = env.client.wait_tiles(&[win1, win2]);
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0], Rect::new(0, 0, 640, 720));
+    assert_eq!(tiles[1], Rect::new(640, 0, 640, 720));
+
+    // Now we have two windows on workspace 1
+    // Switch to workspace 2 (empty)
+    press(&env.client, &[sym::SUPER_L, sym::RETURN]);
+    sleep(Duration::from_millis(1000));
+
+    // Both windows should be unmapped now (on workspace 1)
+    assert!(!env.client.is_viewable(win1));
+    assert!(!env.client.is_viewable(win2));
+
+    // Switch back to workspace 1
+    press(&env.client, &[sym::SUPER_L, sym::SPACE]);
+    sleep(Duration::from_millis(1000));
+
+    // Both windows should be visible again
+    assert!(env.client.is_viewable(win1));
+    assert!(env.client.is_viewable(win2));
+
+    // Switch to workspace 2 again
+    press(&env.client, &[sym::SUPER_L, sym::RETURN]);
+    sleep(Duration::from_millis(1000));
+
+    // Both windows should be hidden
+    assert!(!env.client.is_viewable(win1));
+    assert!(!env.client.is_viewable(win2));
+
+    assert!(env.wm.alive(), "WM died during workspace switching");
 }
 
 // ---------------------------------------------------------------------------

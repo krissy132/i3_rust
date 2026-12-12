@@ -91,20 +91,20 @@ run_test_suite() {
 echo "== 1/6 cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
-echo "== 2/6 cargo test --workspace --no-run"
-cargo test --workspace --no-run
+echo "== 2/6 cargo test --workspace --locked --no-run"
+cargo test --workspace --locked --no-run
 
 run_test_suite "run 1 of 2 (independent)" "$LOGDIR/test-run-1.log"
 
 run_test_suite "run 2 of 2 (independent)" "$LOGDIR/test-run-2.log"
 
-echo "== 5/6 cargo build --workspace --release"
-cargo build --workspace --release
+echo "== 5/6 cargo build --workspace --locked --release"
+cargo build --workspace --locked --release
 
-echo "== 6/6 cargo clippy --workspace --all-targets --all-features -- -D warnings"
+echo "== 6/6 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
 # --all-features includes the wm crate's test-only hooks: they must compile
 # cleanly too (they are what the integration tests are built with).
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
 # All gates passed: clean up logs and exit successfully
 cleanup_on_success

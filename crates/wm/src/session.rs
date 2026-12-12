@@ -8,6 +8,7 @@
 //! - a title for every managed window (for EWMH/`status` reporting),
 //! - the orientation to use when a new window is split in,
 //! - convenience wrappers that speak in raw X11 window ids (`u32`).
+//! - multiple workspaces (1-99), each with its own tree, focus, and orientation
 //!
 //! It performs **no I/O** and knows **nothing about X11**, so the whole
 //! manage/unmanage/focus/tiling logic is unit-testable on any platform. The
@@ -32,9 +33,9 @@ pub fn core_direction(direction: i3neu_config::Direction) -> Direction {
     }
 }
 
-/// The tiling session for the (single, Phase 1b) workspace.
+/// The tiling session state for one workspace.
 #[derive(Debug, Clone)]
-pub struct Session {
+pub struct WorkspaceState {
     tree: Tree,
     /// Window id → title. Populated lazily by `manage`/`set_title`; a restored
     /// session starts with none because titles are not persisted.
@@ -49,15 +50,15 @@ pub struct Session {
     next_orientation: Orientation,
 }
 
-impl Default for Session {
+impl Default for WorkspaceState {
     fn default() -> Self {
         Self::new(Rect::default())
     }
 }
 
-impl Session {
-    /// A new session tiling the given screen area, with no windows yet.
-    pub fn new(screen: Rect) -> Self {
+impl WorkspaceState {
+    /// A new workspace state tiling the given screen area, with no windows yet.
+    fn new(screen: Rect) -> Self {
         Self {
             tree: Tree::with_screen(screen),
             titles: HashMap::new(),
@@ -65,12 +66,7 @@ impl Session {
         }
     }
 
-    /// A session around an already restored tree (crash recovery).
-    ///
-    /// `next_orientation` comes from the persisted session state so the
-    /// alternating split rhythm continues where it stopped. Titles are not
-    /// persisted: the caller reads them from the display server and calls
-    /// [`Session::set_title`] for every managed window.
+    /// A workspace state around an already restored tree (crash recovery).
     pub fn restored(tree: Tree, next_orientation: Orientation) -> Self {
         Self {
             tree,
@@ -80,38 +76,27 @@ impl Session {
     }
 
     /// The underlying tree, for snapshots.
-    pub fn tree(&self) -> &Tree {
+    fn tree(&self) -> &Tree {
         &self.tree
     }
 
     /// Orientation that the next window insertion will use.
-    pub fn next_orientation(&self) -> Orientation {
+    fn next_orientation(&self) -> Orientation {
         self.next_orientation
     }
 
     /// The screen area currently being tiled.
-    pub fn screen(&self) -> Rect {
+    fn screen(&self) -> Rect {
         self.tree.screen()
     }
 
     /// Change the tiled screen area (e.g. after a resolution change).
-    ///
-    /// The tree structure and focus are preserved; only the derived geometry
-    /// changes (rects are computed from the screen on demand).
-    pub fn set_screen(&mut self, screen: Rect) {
+    fn set_screen(&mut self, screen: Rect) {
         self.tree.set_screen(screen);
     }
 
-    // ------------------------------------------------------------------
-    // Window lifecycle
-    // ------------------------------------------------------------------
-
     /// Start managing a window: insert it into the layout and record its title.
-    ///
-    /// Returns [`CoreError::DuplicateWindow`] if the window is already managed
-    /// (callers should tolerate that — a stray `MapRequest` for a window we
-    /// already track must not break the WM).
-    pub fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
+    fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
         let title = title.into();
         if self.is_managed(id) {
             // Already managed: refresh the title and treat as success. This is
@@ -131,81 +116,61 @@ impl Session {
     }
 
     /// Stop managing a window: remove it from the layout and forget its title.
-    ///
-    /// Returns [`CoreError::WindowNotFound`] if the window was not managed
-    /// (callers should tolerate that — `UnmapNotify`/`DestroyNotify` can race
-    /// with each other).
-    pub fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
+    fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
         self.titles.remove(&id);
         self.tree.close(WindowId(id))
     }
 
     /// Update the title of a managed window. No-op if it is not managed.
-    pub fn set_title(&mut self, id: u32, title: impl Into<String>) {
+    fn set_title(&mut self, id: u32, title: impl Into<String>) {
         if self.is_managed(id) {
             self.titles.insert(id, title.into());
         }
     }
 
     /// The title of a managed window, if any.
-    pub fn title(&self, id: u32) -> Option<&str> {
+    fn title(&self, id: u32) -> Option<&str> {
         self.titles.get(&id).map(String::as_str)
     }
 
     /// True if the window is currently managed.
-    ///
-    /// The tree is the source of truth: a restored session has no title map
-    /// yet, but its windows are managed from the moment the snapshot is
-    /// rebuilt.
-    pub fn is_managed(&self, id: u32) -> bool {
+    fn is_managed(&self, id: u32) -> bool {
         self.tree.contains_window(WindowId(id))
     }
 
-    // ------------------------------------------------------------------
-    // Focus and navigation
-    // ------------------------------------------------------------------
-
     /// The focused window, if any.
-    pub fn focused(&self) -> Option<u32> {
+    fn focused(&self) -> Option<u32> {
         self.tree.focused_window().map(|w| w.0)
     }
 
     /// Focus a managed window.
-    pub fn focus(&mut self, id: u32) -> Result<(), CoreError> {
+    fn focus(&mut self, id: u32) -> Result<(), CoreError> {
         self.tree.focus_window(WindowId(id))
     }
 
     /// Move focus to the nearest window in the given direction.
-    pub fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
+    fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
         self.tree.focus_direction(direction)
     }
 
     /// Move a window towards the given direction (swaps it with the nearest
     /// window there). Focus follows the moved window.
-    pub fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
+    fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
         self.tree.move_window(WindowId(id), direction)
     }
 
     /// Resize the container holding the focused window by `delta`.
-    pub fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
+    fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
         self.tree.resize(direction, delta)
     }
 
-    // ------------------------------------------------------------------
-    // Queries
-    // ------------------------------------------------------------------
-
     /// All managed window ids, in tree order.
-    pub fn managed_ids(&self) -> Vec<u32> {
+    fn managed_ids(&self) -> Vec<u32> {
         self.tree.windows().into_iter().map(|w| w.0).collect()
     }
 
     /// The layout to apply: `(window id, rect)` in tree order.
-    ///
-    /// The backend feeds this straight to `configure_window` after every
-    /// change; rects are always derived from the current structure, so they can
-    /// never drift out of sync.
-    pub fn layout(&self) -> Vec<(u32, Rect)> {
+    fn layout(&self) -> Vec<(u32, Rect)> {
         self.tree
             .rects()
             .into_iter()
@@ -214,7 +179,7 @@ impl Session {
     }
 
     /// The tiled rect of a single managed window, if any.
-    pub fn rect(&self, id: u32) -> Option<Rect> {
+    fn rect(&self, id: u32) -> Option<Rect> {
         self.layout()
             .into_iter()
             .find(|(window, _)| *window == id)
@@ -223,22 +188,297 @@ impl Session {
 
     /// Verify all layout invariants (no cycles, no duplicate/lost windows,
     /// focus valid). Cheap; safe to call after every mutation in debug builds.
-    pub fn check_invariants(&self) -> Result<(), CoreError> {
+    fn check_invariants(&self) -> Result<(), CoreError> {
         self.tree.check_invariants()
+    }
+
+    /// A snapshot of this workspace's tree.
+    fn snapshot(&self) -> i3neu_wm_core::TreeSnapshot {
+        self.tree.snapshot()
+    }
+}
+
+/// The tiling session supporting multiple workspaces (1-99).
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// Workspaces indexed by their number (1-99).
+    workspaces: HashMap<u32, WorkspaceState>,
+    /// The currently visible workspace number.
+    current_workspace: u32,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new(Rect::default())
+    }
+}
+
+impl Session {
+    /// A new session with a single empty workspace (1) tiling the given screen area.
+    pub fn new(screen: Rect) -> Self {
+        let mut workspaces = HashMap::new();
+        workspaces.insert(1, WorkspaceState::new(screen));
+        Self {
+            workspaces,
+            current_workspace: 1,
+        }
+    }
+
+    /// A session around already restored workspaces (crash recovery).
+    pub fn restored(workspaces: HashMap<u32, WorkspaceState>, current_workspace: u32) -> Self {
+        Self {
+            workspaces,
+            current_workspace,
+        }
+    }
+
+    /// Get a mutable reference to the current workspace.
+    fn current_mut(&mut self) -> &mut WorkspaceState {
+        self.workspaces
+            .entry(self.current_workspace)
+            .or_insert_with(|| WorkspaceState::new(Rect::default()))
+    }
+
+    /// Get a reference to the current workspace.
+    fn current(&self) -> &WorkspaceState {
+        self.workspaces.get(&self.current_workspace).unwrap()
+    }
+
+    /// Get a mutable reference to a workspace, creating it if it doesn't exist.
+    fn workspace_mut(&mut self, number: u32) -> &mut WorkspaceState {
+        self.workspaces
+            .entry(number)
+            .or_insert_with(|| WorkspaceState::new(Rect::default()))
+    }
+
+    /// Get a reference to a workspace.
+    fn workspace(&self, number: u32) -> Option<&WorkspaceState> {
+        self.workspaces.get(&number)
+    }
+
+    /// The number of the currently visible workspace.
+    pub fn current_workspace(&self) -> u32 {
+        self.current_workspace
+    }
+
+    /// All workspace numbers that have managed windows (or are the current one).
+    pub fn workspace_numbers(&self) -> Vec<u32> {
+        let mut numbers: Vec<u32> = self
+            .workspaces
+            .iter()
+            .filter(|(num, ws)| !ws.tree().is_empty() || **num == self.current_workspace)
+            .map(|(num, _)| *num)
+            .collect();
+        numbers.sort();
+        numbers
+    }
+
+    /// The screen area currently being tiled.
+    pub fn screen(&self) -> Rect {
+        self.current().screen()
+    }
+
+    /// Change the tiled screen area (e.g. after a resolution change).
+    pub fn set_screen(&mut self, screen: Rect) {
+        for ws in self.workspaces.values_mut() {
+            ws.set_screen(screen);
+        }
+    }
+
+    /// Switch to a different workspace. Returns the number of the previously
+    /// visible workspace.
+    pub fn switch_workspace(&mut self, number: u32) -> u32 {
+        let previous = self.current_workspace;
+        if number != previous {
+            self.current_workspace = number;
+            // Ensure the workspace exists (created lazily on first access)
+            let _ = self.workspace_mut(number);
+        }
+        previous
+    }
+
+    // ------------------------------------------------------------------
+    // Window lifecycle
+    // ------------------------------------------------------------------
+
+    /// Start managing a window: insert it into the current workspace's layout
+    /// and record its title.
+    pub fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
+        self.current_mut().manage(id, title)
+    }
+
+    /// Stop managing a window: remove it from whatever workspace it's in and
+    /// forget its title.
+    pub fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
+        // Find which workspace the window is in
+        if let Some(ws) = self.workspaces.values_mut().find(|ws| ws.is_managed(id)) {
+            ws.unmanage(id)
+        } else {
+            Err(CoreError::WindowNotFound(WindowId(id)))
+        }
+    }
+
+    /// Update the title of a managed window. No-op if it is not managed.
+    pub fn set_title(&mut self, id: u32, title: impl Into<String>) {
+        if let Some(ws) = self.workspaces.values_mut().find(|ws| ws.is_managed(id)) {
+            ws.set_title(id, title);
+        }
+    }
+
+    /// The title of a managed window, if any.
+    pub fn title(&self, id: u32) -> Option<&str> {
+        self.workspaces.values().find_map(|ws| ws.title(id))
+    }
+
+    /// True if the window is currently managed (in any workspace).
+    pub fn is_managed(&self, id: u32) -> bool {
+        self.workspaces.values().any(|ws| ws.is_managed(id))
+    }
+
+    /// The workspace number a window is on, if managed.
+    pub fn window_workspace(&self, id: u32) -> Option<u32> {
+        self.workspaces
+            .iter()
+            .find(|(_, ws)| ws.is_managed(id))
+            .map(|(num, _)| *num)
+    }
+
+    // ------------------------------------------------------------------
+    // Focus and navigation
+    // ------------------------------------------------------------------
+
+    /// The focused window on the current workspace, if any.
+    pub fn focused(&self) -> Option<u32> {
+        self.current().focused()
+    }
+
+    /// Focus a managed window on the current workspace.
+    pub fn focus(&mut self, id: u32) -> Result<(), CoreError> {
+        self.current_mut().focus(id)
+    }
+
+    /// Move focus to the nearest window in the given direction.
+    pub fn focus_direction(&mut self, direction: Direction) -> Result<(), CoreError> {
+        self.current_mut().focus_direction(direction)
+    }
+
+    /// Move a window towards the given direction (swaps it with the nearest
+    /// window there). Focus follows the moved window.
+    pub fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
+        self.current_mut().move_window(id, direction)
+    }
+
+    /// Resize the container holding the focused window by `delta`.
+    pub fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
+        self.current_mut().resize(direction, delta)
+    }
+
+    /// Move the focused window to a different workspace.
+    pub fn move_window_to_workspace(&mut self, window: u32, target: u32) -> Result<(), CoreError> {
+        // Find the source workspace
+        let source_ws = self
+            .workspaces
+            .values_mut()
+            .find(|ws| ws.is_managed(window));
+        if source_ws.is_none() {
+            return Err(CoreError::WindowNotFound(WindowId(window)));
+        }
+
+        // Get the window's title before removing it
+        let title = source_ws
+            .as_ref()
+            .unwrap()
+            .title(window)
+            .map(|s| s.to_owned());
+
+        // Remove from source workspace
+        source_ws.unwrap().unmanage(window)?;
+
+        // Add to target workspace
+        self.workspace_mut(target)
+            .manage(window, title.unwrap_or_default())?;
+
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Queries
+    // ------------------------------------------------------------------
+
+    /// All managed window ids on the current workspace, in tree order.
+    pub fn managed_ids(&self) -> Vec<u32> {
+        self.current().managed_ids()
+    }
+
+    /// All managed window ids on a specific workspace, in tree order.
+    pub fn managed_ids_on_workspace(&self, number: u32) -> Vec<u32> {
+        self.workspace(number)
+            .map(|ws| ws.managed_ids())
+            .unwrap_or_default()
+    }
+
+    /// The layout to apply on the current workspace: `(window id, rect)` in tree order.
+    pub fn layout(&self) -> Vec<(u32, Rect)> {
+        self.current().layout()
+    }
+
+    /// The tiled rect of a single managed window on the current workspace, if any.
+    pub fn rect(&self, id: u32) -> Option<Rect> {
+        self.current().rect(id)
+    }
+
+    /// The tiled rect of a single managed window on any workspace, if any.
+    pub fn rect_any(&self, id: u32) -> Option<Rect> {
+        if let Some(ws) = self.workspaces.values().find(|ws| ws.is_managed(id)) {
+            ws.rect(id)
+        } else {
+            None
+        }
+    }
+
+    /// Verify all layout invariants for all workspaces.
+    pub fn check_invariants(&self) -> Result<(), CoreError> {
+        for ws in self.workspaces.values() {
+            ws.check_invariants()?;
+        }
+        Ok(())
+    }
+
+    /// Get a snapshot of all workspaces for persistence.
+    pub fn snapshot_all(&self) -> HashMap<u32, i3neu_wm_core::TreeSnapshot> {
+        self.workspaces
+            .iter()
+            .map(|(num, ws)| (*num, ws.snapshot()))
+            .collect()
+    }
+
+    /// Get the next_orientation for a specific workspace.
+    pub fn next_orientation(&self, number: u32) -> Orientation {
+        self.workspace(number)
+            .map(|ws| ws.next_orientation())
+            .unwrap_or(Orientation::Vertical)
+    }
+
+    /// Get the next_orientation for the current workspace.
+    pub fn current_next_orientation(&self) -> Orientation {
+        self.next_orientation(self.current_workspace)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use i3neu_wm_core::Rect;
 
     fn session() -> Session {
         Session::new(Rect::new(0, 0, 1000, 800))
     }
 
     #[test]
-    fn new_session_is_empty() {
+    fn new_session_has_workspace_1() {
         let s = session();
+        assert_eq!(s.current_workspace(), 1);
+        assert_eq!(s.workspace_numbers(), vec![1]);
         assert!(s.managed_ids().is_empty());
         assert_eq!(s.focused(), None);
         assert_eq!(s.screen(), Rect::new(0, 0, 1000, 800));
@@ -269,7 +509,6 @@ mod tests {
         assert_eq!(s.managed_ids(), vec![101]);
         assert_eq!(s.focused(), Some(101));
         assert_eq!(s.title(101), Some("first"));
-        // The single window tiles the whole screen.
         assert_eq!(s.layout(), vec![(101, Rect::new(0, 0, 1000, 800))]);
         s.check_invariants().unwrap();
     }
@@ -280,9 +519,7 @@ mod tests {
         s.manage(1, "a").unwrap();
         s.manage(2, "b").unwrap();
         assert_eq!(s.managed_ids(), vec![1, 2]);
-        // Focus moves to the newest window.
         assert_eq!(s.focused(), Some(2));
-        // First insert is horizontal: the two windows sit side by side.
         let layout = s.layout();
         assert_eq!(layout[0], (1, Rect::new(0, 0, 500, 800)));
         assert_eq!(layout[1], (2, Rect::new(500, 0, 500, 800)));
@@ -296,7 +533,6 @@ mod tests {
         s.manage(2, "b").unwrap(); // horizontal split (1 | 2)
         s.manage(3, "c").unwrap(); // vertical split (below b)
         let layout = s.layout();
-        // a is the left half; b and c stack in the right half.
         assert_eq!(layout[0], (1, Rect::new(0, 0, 500, 800)));
         assert_eq!(layout[1], (2, Rect::new(500, 0, 500, 400)));
         assert_eq!(layout[2], (3, Rect::new(500, 400, 500, 400)));
@@ -307,7 +543,6 @@ mod tests {
     fn manage_is_idempotent_for_title_refresh() {
         let mut s = session();
         s.manage(1, "old").unwrap();
-        // A stray duplicate MapRequest must not error or duplicate the window.
         s.manage(1, "new").unwrap();
         assert_eq!(s.managed_ids(), vec![1]);
         assert_eq!(s.title(1), Some("new"));
@@ -319,24 +554,21 @@ mod tests {
         let mut original = session();
         original.manage(1, "a").unwrap();
         original.manage(2, "b").unwrap();
-        let snapshot = original.tree().snapshot();
+        let snapshot = original.current().snapshot();
 
         let tree = Tree::from_snapshot(&snapshot, Rect::new(0, 0, 1000, 800)).unwrap();
-        let mut restored = Session::restored(tree, Orientation::Horizontal);
+        let mut ws = WorkspaceState::restored(tree, Orientation::Horizontal);
 
-        // The tree is canonical: both windows count as managed even though
-        // titles are read from the display server afterwards.
-        assert!(restored.is_managed(1));
-        assert!(restored.is_managed(2));
-        assert_eq!(restored.managed_ids(), vec![1, 2]);
-        assert_eq!(restored.title(1), None);
+        assert!(ws.is_managed(1));
+        assert!(ws.is_managed(2));
+        assert_eq!(ws.managed_ids(), vec![1, 2]);
+        assert_eq!(ws.title(1), None);
 
-        // The adoption path re-reports titles through manage/set_title.
-        restored.manage(1, "a").unwrap();
-        restored.manage(2, "b").unwrap();
-        assert_eq!(restored.title(1), Some("a"));
-        assert_eq!(restored.managed_ids(), vec![1, 2]);
-        restored.check_invariants().unwrap();
+        ws.manage(1, "a").unwrap();
+        ws.manage(2, "b").unwrap();
+        assert_eq!(ws.title(1), Some("a"));
+        assert_eq!(ws.managed_ids(), vec![1, 2]);
+        ws.check_invariants().unwrap();
     }
 
     #[test]
@@ -346,7 +578,6 @@ mod tests {
         s.manage(2, "b").unwrap();
         s.manage(3, "c").unwrap();
         s.focus(2).unwrap();
-        // Remove the focused window; focus moves to a remaining window.
         s.unmanage(2).unwrap();
         assert!(!s.is_managed(2));
         assert_eq!(s.title(2), None);
@@ -359,8 +590,6 @@ mod tests {
     fn unmanage_unknown_window_is_tolerated_by_caller() {
         let mut s = session();
         s.manage(1, "a").unwrap();
-        // Unmanaging an unknown window is an error from Session, but a benign
-        // one the backend logs and ignores.
         let err = s.unmanage(999).unwrap_err();
         assert!(matches!(err, CoreError::WindowNotFound(_)));
     }
@@ -392,10 +621,8 @@ mod tests {
         let mut s = session();
         s.manage(1, "a").unwrap();
         s.manage(2, "b").unwrap();
-        // 1 is left, 2 is right. Move 1 right: they swap.
         s.move_window(1, Direction::Right).unwrap();
         let layout = s.layout();
-        // The window ids keep their tree slots; 1 now occupies the right rect.
         assert_eq!(layout[0], (2, Rect::new(0, 0, 500, 800)));
         assert_eq!(layout[1], (1, Rect::new(500, 0, 500, 800)));
         s.check_invariants().unwrap();
@@ -406,13 +633,9 @@ mod tests {
         let mut s = session();
         s.manage(1, "a").unwrap();
         s.manage(2, "b").unwrap();
-        // Focus moves to 2 on manage; resize grows the focused window's side,
-        // so focus the left window to grow its share.
         s.focus(1).unwrap();
-        // Grow the left window's share.
         s.resize(Direction::Right, 0.2).unwrap();
         let layout = s.layout();
-        // 50% + 20% = 70% of 1000 = 700 for the first window.
         assert_eq!(layout[0], (1, Rect::new(0, 0, 700, 800)));
         assert_eq!(layout[1], (2, Rect::new(700, 0, 300, 800)));
         s.check_invariants().unwrap();
@@ -427,16 +650,12 @@ mod tests {
         }
         let layout = s.layout();
         assert_eq!(layout.len(), 6);
-        // Total tiled area equals the screen area (no gaps, no overlaps).
         let total: u64 = layout.iter().map(|(_, r)| r.area()).sum();
         assert_eq!(total, s.screen().area());
     }
 
     #[test]
     fn deep_chains_never_produce_zero_sized_windows() {
-        // Regression guard: focus follows the newest managed window, so a long
-        // chain of manage() calls keeps splitting ever-smaller leaves. No
-        // window may end up with a zero-sized (invisible) rect.
         let mut s = Session::new(Rect::new(0, 0, 1280, 1024));
         for id in 1..=30 {
             s.manage(id, format!("win {id}")).unwrap();
@@ -459,8 +678,113 @@ mod tests {
         s.set_screen(Rect::new(0, 0, 1920, 1080));
         assert_eq!(s.screen(), Rect::new(0, 0, 1920, 1080));
         assert_eq!(s.managed_ids(), before);
-        // Rects now reflect the new screen.
         assert_eq!(s.layout()[0], (1, Rect::new(0, 0, 960, 1080)));
         s.check_invariants().unwrap();
+    }
+
+    // New workspace tests
+    #[test]
+    fn switch_workspace_creates_new_workspace() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        let prev = s.switch_workspace(2);
+        assert_eq!(prev, 1);
+        assert_eq!(s.current_workspace(), 2);
+        assert_eq!(s.workspace_numbers(), vec![1, 2]);
+        assert!(s.managed_ids().is_empty()); // workspace 2 is empty
+        assert_eq!(s.managed_ids_on_workspace(1), vec![1]);
+    }
+
+    #[test]
+    fn switch_back_to_workspace_preserves_layout() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        let layout_1 = s.layout();
+
+        s.switch_workspace(2);
+        s.manage(3, "c").unwrap();
+
+        s.switch_workspace(1);
+        assert_eq!(s.managed_ids(), vec![1, 2]);
+        assert_eq!(s.layout(), layout_1);
+    }
+
+    #[test]
+    fn move_window_to_workspace_moves_window() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        s.manage(3, "c").unwrap(); // on workspace 1
+
+        s.move_window_to_workspace(2, 2).unwrap();
+
+        assert_eq!(s.managed_ids_on_workspace(1), vec![1, 3]);
+        assert_eq!(s.managed_ids_on_workspace(2), vec![2]);
+        assert_eq!(s.window_workspace(2), Some(2));
+        assert_eq!(s.window_workspace(1), Some(1));
+        assert_eq!(s.window_workspace(3), Some(1));
+    }
+
+    #[test]
+    fn move_window_to_workspace_preserves_title() {
+        let mut s = session();
+        s.manage(1, "window-title").unwrap();
+        s.move_window_to_workspace(1, 2).unwrap();
+        assert_eq!(s.title(1), Some("window-title"));
+    }
+
+    #[test]
+    fn window_workspace_returns_correct_workspace() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.switch_workspace(2);
+        s.manage(2, "b").unwrap();
+        assert_eq!(s.window_workspace(1), Some(1));
+        assert_eq!(s.window_workspace(2), Some(2));
+        assert_eq!(s.window_workspace(999), None);
+    }
+
+    #[test]
+    fn all_workspaces_share_same_screen_size() {
+        let mut s = Session::new(Rect::new(0, 0, 1000, 800));
+        s.manage(1, "a").unwrap();
+        s.switch_workspace(2);
+        s.manage(2, "b").unwrap();
+        s.set_screen(Rect::new(0, 0, 1920, 1080));
+        assert_eq!(
+            s.workspace(1).unwrap().screen(),
+            Rect::new(0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            s.workspace(2).unwrap().screen(),
+            Rect::new(0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn snapshot_all_captures_all_workspaces() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.switch_workspace(2);
+        s.manage(2, "b").unwrap();
+        let snapshots = s.snapshot_all();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.contains_key(&1));
+        assert!(snapshots.contains_key(&2));
+    }
+
+    #[test]
+    fn next_orientation_tracked_per_workspace() {
+        let mut s = session();
+        s.manage(1, "a").unwrap(); // ws1: next = Horizontal (was Vertical, flipped after insert)
+        s.switch_workspace(2);
+        s.manage(2, "b").unwrap(); // ws2: next = Horizontal (was Vertical, flipped after insert)
+        s.switch_workspace(1);
+        s.manage(3, "c").unwrap(); // ws1: next = Vertical (was Horizontal, flipped after insert)
+
+        assert_eq!(s.next_orientation(1), Orientation::Vertical);
+        assert_eq!(s.next_orientation(2), Orientation::Horizontal);
+        assert_eq!(s.current_next_orientation(), Orientation::Vertical);
     }
 }

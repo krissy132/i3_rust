@@ -87,7 +87,7 @@ fn validate_action(index: usize, action: &Action) -> Result<(), ConfigError> {
                 ));
             }
         }
-        Action::Workspace { number } => {
+        Action::Workspace { number } | Action::MoveToWorkspace { number } => {
             if *number == 0 || *number > MAX_WORKSPACE {
                 return Err(ConfigError::action(
                     index,
@@ -109,6 +109,7 @@ fn action_type(action: &Action) -> &'static str {
         Action::Move { .. } => "move",
         Action::Resize { .. } => "resize",
         Action::Workspace { .. } => "workspace",
+        Action::MoveToWorkspace { .. } => "move_to_workspace",
         Action::ToggleFloat => "toggle_float",
         Action::Kill => "kill",
         Action::Reload => "reload",
@@ -181,6 +182,25 @@ mod tests {
         let config = config_with(vec![binding("Mod4+1", Action::Workspace { number: 100 })]);
         assert!(validate(&config).is_err());
         let config = config_with(vec![binding("Mod4+1", Action::Workspace { number: 1 })]);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn move_to_workspace_out_of_range_rejected() {
+        let config = config_with(vec![binding(
+            "Mod4+1",
+            Action::MoveToWorkspace { number: 0 },
+        )]);
+        assert!(validate(&config).is_err());
+        let config = config_with(vec![binding(
+            "Mod4+1",
+            Action::MoveToWorkspace { number: 100 },
+        )]);
+        assert!(validate(&config).is_err());
+        let config = config_with(vec![binding(
+            "Mod4+1",
+            Action::MoveToWorkspace { number: 1 },
+        )]);
         assert!(validate(&config).is_ok());
     }
 

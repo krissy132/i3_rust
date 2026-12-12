@@ -89,6 +89,8 @@ pub enum Action {
     Resize { direction: Direction },
     /// Switch to the numbered workspace.
     Workspace { number: u32 },
+    /// Move the focused window to the numbered workspace.
+    MoveToWorkspace { number: u32 },
     /// Toggle whether the focused window floats.
     ToggleFloat,
     /// Kill the focused window.

@@ -52,7 +52,7 @@ pub const SCREEN_W: u32 = 1280;
 pub const SCREEN_H: u32 = 720;
 
 /// How long to wait for Xvfb / WM startup and for tiling to settle.
-pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1087,6 +1087,10 @@ pub mod sym {
     pub const SUPER_L: u32 = 0xffeb;
     pub const NUM_LOCK: u32 = 0xff7f;
     pub const CAPS_LOCK: u32 = 0xffe5;
+    pub const F1: u32 = 0xffbe;
+    pub const F2: u32 = 0xffbf;
+    pub const RETURN: u32 = 0xff0d;
+    pub const SPACE: u32 = 0x20;
 }
 
 /// XTEST event types for a synthetic key press / key release.

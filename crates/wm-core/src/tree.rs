@@ -776,7 +776,7 @@ impl Tree {
         Self::from_snapshot_filtered(snapshot, screen, Some(existing))
     }
 
-    fn from_snapshot_filtered(
+    pub fn from_snapshot_filtered(
         snapshot: &TreeSnapshot,
         screen: Rect,
         existing: Option<&HashSet<WindowId>>,

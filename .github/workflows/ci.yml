@@ -36,7 +36,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Compile (including all test targets)
-        run: cargo test --workspace --no-run
+        run: cargo test --workspace --locked --no-run
 
       # The two full test runs are independent. A run that skipped the X11
       # tests (only possible on platforms without X11 support — never on this
@@ -44,21 +44,21 @@ jobs:
       - name: Full test suite (run 1 of 2)
         run: |
           set -o pipefail
-          cargo test --workspace 2>&1 | tee /tmp/test-run-1.log
+          cargo test --workspace --locked 2>&1 | tee /tmp/test-run-1.log
           ! grep -q "X11-TESTS-SKIPPED" /tmp/test-run-1.log
           ! grep -q "PERMISSION-TEST-SKIPPED" /tmp/test-run-1.log
 
       - name: Full test suite (run 2 of 2)
         run: |
           set -o pipefail
-          cargo test --workspace 2>&1 | tee /tmp/test-run-2.log
+          cargo test --workspace --locked 2>&1 | tee /tmp/test-run-2.log
           ! grep -q "X11-TESTS-SKIPPED" /tmp/test-run-2.log
           ! grep -q "PERMISSION-TEST-SKIPPED" /tmp/test-run-2.log
 
       - name: Release build
-        run: cargo build --workspace --release
+        run: cargo build --workspace --locked --release
 
       # --all-features includes the wm crate's test-only hooks (they must
       # compile cleanly too — the integration tests are built with them).
       - name: Clippy (warnings are errors)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings

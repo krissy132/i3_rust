@@ -82,18 +82,25 @@ fn combo(client: &Client, keysym: u32) -> (u8, u8) {
     (modifier_key, key)
 }
 
-/// The number of leaf nodes in the persisted tree.
+/// The number of leaf nodes in the persisted tree (across all workspaces).
 fn leaf_count(state: &serde_json::Value) -> Option<usize> {
-    state["tree"]["nodes"]
-        .as_array()
-        .map(|nodes| nodes.iter().filter(|node| node["type"] == "leaf").count())
+    state["workspaces"]
+        .as_object()?
+        .values()
+        .filter_map(|ws| ws["nodes"].as_array())
+        .flat_map(|nodes| nodes.iter())
+        .filter(|node| node["type"] == "leaf")
+        .count()
+        .into()
 }
 
-/// The largest split ratio in the persisted tree.
+/// The largest split ratio in the persisted tree (across all workspaces).
 fn largest_percent(state: &serde_json::Value) -> Option<f64> {
-    state["tree"]["nodes"]
-        .as_array()?
-        .iter()
+    state["workspaces"]
+        .as_object()?
+        .values()
+        .filter_map(|ws| ws["nodes"].as_array())
+        .flat_map(|nodes| nodes.iter())
         .filter_map(|node| node["percent"].as_f64())
         .max_by(f64::total_cmp)
 }
@@ -106,6 +113,16 @@ fn session_token(state: &serde_json::Value) -> Option<&str> {
 /// Wait until the state file contains exactly `count` windows.
 fn wait_for_windows(state: &Path, count: usize) {
     wait_state(state, |value| leaf_count(value) == Some(count));
+}
+
+/// Get the focused window from the state (from the current workspace).
+fn focused_window(state: &serde_json::Value) -> Option<u64> {
+    let current_ws = state["current_workspace"].as_u64()?;
+    state["workspaces"]
+        .as_object()?
+        .get(&current_ws.to_string())?
+        .get("focused")?
+        .as_u64()
 }
 
 fn map_three(client: &Client) -> Vec<u32> {
@@ -168,7 +185,7 @@ fn kill9_restores_structure_ratios_and_focus() {
     // The asynchronous writer must have persisted the new ratio and focus
     // before the crash, otherwise this test would race the writer.
     wait_state(&state, |value| {
-        value["tree"]["focused"].as_u64() == Some(u64::from(wins[0]))
+        focused_window(value) == Some(u64::from(wins[0]))
             && largest_percent(value).is_some_and(|percent| (percent - 0.55).abs() < 1e-9)
     });
 

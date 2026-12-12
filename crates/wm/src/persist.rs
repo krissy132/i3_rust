@@ -1,8 +1,9 @@
 //! Crash-recovery state file: format, hermetic path resolution, atomic writes.
 //!
 //! The file holds everything the WM needs to rebuild its session on the same
-//! X server: a versioned [`TreeSnapshot`] plus the session policy state (the
-//! next split orientation) and the X-session token (see [`crate::x11`]).
+//! X server: versioned [`TreeSnapshot`]s for all workspaces plus the session
+//! policy state (per-workspace next split orientations, current workspace) and
+//! the X-session token (see [`crate::x11`]).
 //!
 //! Design rules:
 //!
@@ -18,6 +19,7 @@
 //!   Unix. Window ids and titles are not sensitive, but a state file is still
 //!   private session data.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -35,7 +37,7 @@ use thiserror::Error;
 pub const STATE_PATH_ENV_VAR: &str = "I3NEU_STATE_PATH";
 
 /// The only state-file format version this build understands.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2; // Bumped for multi-workspace support
 
 /// Upper bound on the state file size that is read at startup.
 ///
@@ -45,23 +47,32 @@ pub const STATE_VERSION: u32 = 1;
 /// startup from forged inputs.
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
+/// Per-workspace policy state that is persisted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspacePolicyState {
+    /// Orientation for the next window insertion (session policy state).
+    pub next_orientation: Orientation,
+}
+
 /// Everything persisted across a WM restart on the same X server.
 ///
-/// `next_orientation` belongs here, not to the tree snapshot: it is a session
-/// policy ("which way does the next split go?") and not part of the tree
-/// structure. Keeping it out of `wm-core` keeps the tree snapshot purely
-/// structural; keeping it in the file preserves the alternating split rhythm
-/// across a restart.
+/// Per-workspace `next_orientation` belongs here, not to the tree snapshot: it
+/// is a session policy ("which way does the next split go?") and not part of
+/// the tree structure. Keeping it out of `wm-core` keeps the tree snapshot
+/// purely structural; keeping it in the file preserves the alternating split
+/// rhythm across a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
     /// Format version; see [`STATE_VERSION`].
     pub version: u32,
     /// Random token identifying the X server session that owns the window ids.
     pub session_token: String,
-    /// Orientation for the next window insertion (session policy state).
-    pub next_orientation: Orientation,
-    /// The window tree structure, focus and split ratios.
-    pub tree: TreeSnapshot,
+    /// The currently visible workspace number (1-99).
+    pub current_workspace: u32,
+    /// Per-workspace tree snapshots.
+    pub workspaces: HashMap<u32, TreeSnapshot>,
+    /// Per-workspace policy state (next_orientation).
+    pub workspace_policies: HashMap<u32, WorkspacePolicyState>,
 }
 
 /// Everything that can go wrong while reading or writing the state file.
@@ -211,7 +222,12 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
     if state.session_token.trim().is_empty() {
         return Err(StateError::EmptyToken);
     }
-    state.tree.validate()?;
+    if state.current_workspace == 0 || state.current_workspace > 99 {
+        return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+    }
+    for tree in state.workspaces.values() {
+        tree.validate()?;
+    }
     Ok(())
 }
 
@@ -223,9 +239,11 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
 pub fn load_or_quarantine(path: &Path) -> Option<PersistedState> {
     match load_state(path) {
         Ok(state) => {
+            let total_windows: usize = state.workspaces.values().map(|s| s.nodes.len()).sum();
             tracing::info!(
                 path = %path.display(),
-                windows = state.tree.nodes.len(),
+                windows = total_windows,
+                workspaces = state.workspaces.len(),
                 "persisted window state loaded"
             );
             Some(state)
@@ -539,11 +557,21 @@ mod tests {
             .unwrap();
         tree.insert_window(WindowId(22), Orientation::Vertical)
             .unwrap();
+        let mut workspaces = HashMap::new();
+        workspaces.insert(1, tree.snapshot());
+        let mut workspace_policies = HashMap::new();
+        workspace_policies.insert(
+            1,
+            WorkspacePolicyState {
+                next_orientation: orientation,
+            },
+        );
         PersistedState {
             version: STATE_VERSION,
             session_token: token.to_owned(),
-            next_orientation: orientation,
-            tree: tree.snapshot(),
+            current_workspace: 1,
+            workspaces,
+            workspace_policies,
         }
     }
 
@@ -616,11 +644,14 @@ mod tests {
     fn corruption_is_quarantined() {
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", Vec::new()),
-            ("truncated", br#"{"version":1,"session_token":"x""#.to_vec()),
+            (
+                "truncated",
+                br#"{"version":2,"session_token":"x"}"#.to_vec(),
+            ),
             ("binary", vec![0xff, 0xfe, 0x00, 0x01, 0x42]),
             (
                 "wrong schema",
-                br#"{"version":1,"session_token":"x","next_orientation":"vertical"}"#.to_vec(),
+                br#"{"version":2,"session_token":"x","current_workspace":1}"#.to_vec(),
             ),
             ("huge", vec![b'x'; (MAX_STATE_BYTES + 10) as usize]),
         ];
@@ -645,7 +676,8 @@ mod tests {
         let path = dir.join("state.json");
         let mut state = sample_state("token", Orientation::Vertical);
         // Two nodes pointing at each other: a cycle, not a tree.
-        state.tree.nodes = vec![
+        let mut workspaces = HashMap::new();
+        let nodes = vec![
             SnapshotNode::Split {
                 orientation: Orientation::Horizontal,
                 percent: 0.5,
@@ -659,7 +691,16 @@ mod tests {
                 second: 0,
             },
         ];
-        state.tree.root = Some(0);
+        workspaces.insert(
+            1,
+            TreeSnapshot {
+                version: i3neu_wm_core::SNAPSHOT_VERSION,
+                nodes,
+                root: Some(0),
+                focused: None,
+            },
+        );
+        state.workspaces = workspaces;
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(load_or_quarantine(&path).is_none());
         assert!(dir.join("state.json.corrupt").exists());

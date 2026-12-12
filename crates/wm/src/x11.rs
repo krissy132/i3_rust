@@ -18,7 +18,7 @@
 //! [`X11Backend::connect`] fails there with a clear message instead of
 //! pretending to work.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::panic;
 use std::path::PathBuf;
@@ -26,14 +26,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use i3neu_config::{Action, Config};
-use i3neu_wm_core::{Direction, Rect, Tree, WindowId};
+use i3neu_wm_core::{Direction, Orientation, Rect, Tree, WindowId};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
-    KeyPressEvent, MapRequestEvent, MapState, Mapping, MappingNotifyEvent, PropMode, Property,
+    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, PropMode, Property,
     PropertyNotifyEvent, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
@@ -42,7 +42,7 @@ use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, Persister, STATE_VERSION};
-use crate::session::{Session, core_direction};
+use crate::session::{Session, WorkspaceState, core_direction};
 use crate::state::{ReloadSignal, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
@@ -149,6 +149,11 @@ struct Atoms {
     utf8_string: u32,
     wm_protocols: u32,
     delete_window: u32,
+    // EWMH workspace atoms
+    net_number_of_desktops: u32,
+    net_current_desktop: u32,
+    net_desktop_names: u32,
+    net_wm_desktop: u32,
 }
 
 /// Wakeup mechanism for the blocking event loop: a Unix socket pair.
@@ -314,6 +319,9 @@ pub struct X11Backend {
     persister: Option<Persister>,
     /// State read at startup, waiting to be applied once the window scan ran.
     pending_state: Option<PersistedState>,
+    /// Windows that are being intentionally unmapped for workspace switching.
+    /// We track these to avoid treating the UnmapNotify as a window close.
+    intentional_unmaps: std::collections::HashSet<Window>,
 }
 
 impl X11Backend {
@@ -351,6 +359,11 @@ impl X11Backend {
                 utf8_string: 0,
                 wm_protocols: 0,
                 delete_window: 0,
+                // EWMH workspace atoms
+                net_number_of_desktops: 0,
+                net_current_desktop: 0,
+                net_desktop_names: 0,
+                net_wm_desktop: 0,
             },
             default_colormap,
             config: Config::default(),
@@ -365,6 +378,7 @@ impl X11Backend {
             session_token: None,
             persister: None,
             pending_state: None,
+            intentional_unmaps: std::collections::HashSet::new(),
         };
         backend.resolve_atoms();
 
@@ -644,10 +658,15 @@ impl X11Backend {
     /// `MapRequest`, never in neither. Duplicates are harmless because
     /// [`Session::manage`] is idempotent for an already managed window.
     ///
-    /// With a matching snapshot, the saved tree is rebuilt for the windows
-    /// that still exist; unknown windows are inserted afterwards as normal new
-    /// windows. Without a usable snapshot, every existing window is tiled
-    /// fresh — this also covers "crashed before the state file was written".
+    /// With a matching snapshot, the saved trees for all workspaces are rebuilt
+    /// for the windows that still exist; unknown windows are inserted afterwards
+    /// as normal new windows. Without a usable snapshot, every existing window
+    /// is tiled fresh — this also covers "crashed before the state file was
+    /// written".
+    ///
+    /// Windows on hidden workspaces are not viewable (they're unmapped), so we
+    /// include them in the scan by checking for any top-level window that is
+    /// not override-redirect and not input-only, regardless of map state.
     pub fn adopt_existing_windows(&mut self) {
         let children = match self.conn.query_tree(self.root) {
             Ok(cookie) => match cookie.reply() {
@@ -676,10 +695,7 @@ impl X11Backend {
                 // request: perfectly normal during startup.
                 None => continue,
             };
-            if attributes.map_state != MapState::VIEWABLE
-                || attributes.override_redirect
-                || attributes.class == WindowClass::INPUT_ONLY
-            {
+            if attributes.override_redirect || attributes.class == WindowClass::INPUT_ONLY {
                 continue;
             }
             let title = self.window_title(window).unwrap_or_default();
@@ -694,43 +710,77 @@ impl X11Backend {
             if Some(state.session_token.as_str()) != self.session_token.as_deref() {
                 return None;
             }
-            match Tree::from_snapshot_with_windows(&state.tree, screen, &existing) {
-                Ok(tree) => Some(Session::restored(tree, state.next_orientation)),
-                Err(err) => {
-                    tracing::warn!(
-                        %err,
-                        "persisted tree could not be restored; tiling the existing windows fresh"
-                    );
-                    None
+            // Restore all workspaces from the persisted state
+            let mut workspaces = HashMap::new();
+            let mut restored_any = false;
+            for (ws_num, snapshot) in state.workspaces {
+                match Tree::from_snapshot_with_windows(&snapshot, screen, &existing) {
+                    Ok(tree) => {
+                        let next_orientation = state
+                            .workspace_policies
+                            .get(&ws_num)
+                            .map(|p| p.next_orientation)
+                            .unwrap_or(Orientation::Vertical);
+                        workspaces.insert(ws_num, WorkspaceState::restored(tree, next_orientation));
+                        restored_any = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace = ws_num,
+                            %err,
+                            "persisted tree for workspace could not be restored; tiling fresh"
+                        );
+                    }
                 }
             }
+            if !restored_any {
+                return None;
+            }
+            Some(Session::restored(workspaces, state.current_workspace))
         });
 
         let mut session = match restored {
             Some(session) => session,
             None => Session::new(screen),
         };
-        let restored_windows = session.managed_ids().len();
+        let restored_windows: usize = session
+            .workspace_numbers()
+            .iter()
+            .map(|n| session.managed_ids_on_workspace(*n).len())
+            .sum();
 
         for (window, title) in &scanned {
             if session.is_managed(*window) {
                 session.set_title(*window, title.clone());
                 continue;
             }
+            // New windows go to the current workspace
             if let Err(err) = session.manage(*window, title.clone()) {
                 tracing::warn!(window, %err, "could not adopt an existing window");
             }
         }
 
-        // Existing windows are mapped by definition, but mapping again is
-        // harmless and covers clients that were between map states during the
-        // scan. Requests are flushed explicitly below: the startup path does
-        // not pass through the event handler's flush.
+        // Map all windows on the current workspace, leave others unmapped
+        let current_ws = session.current_workspace();
         for (window, _) in &scanned {
-            let _ = self.conn.map_window(*window);
+            if session.window_workspace(*window) == Some(current_ws) {
+                let _ = self.conn.map_window(*window);
+            } else {
+                // Windows on other workspaces stay unmapped (they were unmapped
+                // when the WM crashed, or they're new)
+                let _ = self.conn.unmap_window(*window);
+            }
         }
 
+        let managed: usize = session
+            .workspace_numbers()
+            .iter()
+            .map(|n| session.managed_ids_on_workspace(*n).len())
+            .sum();
         *self.sess() = session;
+        self.update_desktop_count_and_names();
+        self.update_current_desktop();
+        self.update_window_desktop_hints();
         self.apply_layout();
         if let Err(err) = self.conn.flush() {
             tracing::error!(%err, "failed to flush the restored layout to the X server");
@@ -738,7 +788,7 @@ impl X11Backend {
         tracing::info!(
             scanned = scanned.len(),
             restored = restored_windows,
-            managed = self.sess().managed_ids().len(),
+            managed,
             "startup window takeover complete"
         );
     }
@@ -757,8 +807,20 @@ impl X11Backend {
             PersistedState {
                 version: STATE_VERSION,
                 session_token: token.clone(),
-                next_orientation: session.next_orientation(),
-                tree: session.tree().snapshot(),
+                current_workspace: session.current_workspace(),
+                workspaces: session.snapshot_all(),
+                workspace_policies: session
+                    .workspace_numbers()
+                    .into_iter()
+                    .map(|n| {
+                        (
+                            n,
+                            persist::WorkspacePolicyState {
+                                next_orientation: session.next_orientation(n),
+                            },
+                        )
+                    })
+                    .collect(),
             }
         };
         persister.request(state);
@@ -771,6 +833,11 @@ impl X11Backend {
         self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
         self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", true);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
+        // EWMH workspace atoms
+        self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", true);
+        self.atoms.net_current_desktop = self.intern_atom("_NET_CURRENT_DESKTOP", true);
+        self.atoms.net_desktop_names = self.intern_atom("_NET_DESKTOP_NAMES", true);
+        self.atoms.net_wm_desktop = self.intern_atom("_NET_WM_DESKTOP", true);
     }
 
     fn intern_atom(&self, name: &str, only_if_exists: bool) -> u32 {
@@ -1238,6 +1305,7 @@ impl X11Backend {
     fn panic_hook_after_event(&self) {}
 
     fn handle_event(&mut self, event: &Event) {
+        tracing::trace!(event = ?event, "received event");
         match event {
             Event::MapRequest(req) => self.on_map_request(req),
             Event::UnmapNotify(notify) => self.on_unmap_notify(notify.window),
@@ -1260,9 +1328,15 @@ impl X11Backend {
         // Only top-level windows (children of the root) are managed;
         // override-redirect windows never send MapRequest anyway.
         if req.parent != self.root {
+            tracing::debug!(
+                window = req.window,
+                parent = req.parent,
+                "ignoring MapRequest: not a root child"
+            );
             return;
         }
         let title = self.window_title(req.window).unwrap_or_default();
+        tracing::debug!(window = req.window, title = %title, "MapRequest received");
         let managed = {
             let mut session = self.sess();
             session.manage(req.window, title)
@@ -1285,8 +1359,16 @@ impl X11Backend {
         }
     }
 
-    /// A window was unmapped: drop it from the session and re-tile.
+    /// A window was unmapped: drop it from the session and re-tile, unless it
+    /// was an intentional unmap for workspace switching.
     fn on_unmap_notify(&mut self, window: Window) {
+        if self.intentional_unmaps.remove(&window) {
+            tracing::debug!(
+                window,
+                "intentional unmap for workspace switch, not unmanaging"
+            );
+            return;
+        }
         self.unmanage(window);
     }
 
@@ -1423,13 +1505,8 @@ impl X11Backend {
             Action::Resize { direction } => self.resize_window(core_direction(*direction)),
             Action::Kill => self.kill_focused_window(),
             Action::Reload => self.reload_config(),
-            Action::Workspace { number } => {
-                // Not implemented yet — say so honestly instead of pretending.
-                tracing::warn!(
-                    workspace = number,
-                    "keybinding 'workspace' is not implemented yet (single workspace)"
-                );
-            }
+            Action::Workspace { number } => self.switch_workspace(*number),
+            Action::MoveToWorkspace { number } => self.move_window_to_workspace(*number),
             Action::ToggleFloat => {
                 tracing::warn!(
                     "keybinding 'toggle_float' is not implemented yet (no floating support)"
@@ -1593,6 +1670,57 @@ impl X11Backend {
         }
     }
 
+    /// Switch to a different workspace.
+    fn switch_workspace(&mut self, number: u32) {
+        if number == 0 || number > 99 {
+            tracing::warn!(
+                workspace = number,
+                "invalid workspace number (must be 1-99)"
+            );
+            return;
+        }
+        let previous = {
+            let mut session = self.sess();
+            session.switch_workspace(number)
+        };
+        if previous != number {
+            tracing::debug!(from = previous, to = number, "switched workspace");
+            // Update EWMH _NET_CURRENT_DESKTOP (0-indexed)
+            self.update_current_desktop();
+            // Update _NET_WM_DESKTOP for all managed windows
+            self.update_window_desktop_hints();
+            // Unmap windows from previous workspace, map windows for new workspace
+            self.apply_workspace_switch(previous, number);
+            tracing::debug!(from = previous, to = number, "workspace switch complete");
+        } else {
+            tracing::debug!(workspace = number, "already on this workspace");
+        }
+    }
+
+    /// Move the focused window to a different workspace.
+    fn move_window_to_workspace(&mut self, number: u32) {
+        if number == 0 || number > 99 {
+            tracing::warn!(
+                workspace = number,
+                "invalid workspace number (must be 1-99)"
+            );
+            return;
+        }
+        let Some(window) = self.sess().focused() else {
+            tracing::debug!("move_to_workspace: no window is focused");
+            return;
+        };
+        let result = self.sess().move_window_to_workspace(window, number);
+        match result {
+            Ok(()) => {
+                // Update the window's _NET_WM_DESKTOP hint
+                self.set_window_desktop(window, number);
+                self.apply_layout();
+            }
+            Err(err) => tracing::debug!(%err, "move to workspace failed"),
+        }
+    }
+
     /// Close the focused window: politely first, forcefully if it does not
     /// offer the `WM_DELETE_WINDOW` protocol.
     ///
@@ -1746,6 +1874,135 @@ impl X11Backend {
             .and_then(|reply| String::from_utf8(reply.value).ok())
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
+    }
+
+    /// Update the EWMH _NET_CURRENT_DESKTOP property (0-indexed).
+    fn update_current_desktop(&self) {
+        if self.atoms.net_current_desktop == 0 {
+            return;
+        }
+        let current = self.sess().current_workspace();
+        if current == 0 {
+            return;
+        }
+        // EWMH uses 0-indexed desktops
+        let desktop = current - 1;
+        let data = desktop.to_ne_bytes();
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_current_desktop,
+            AtomEnum::CARDINAL,
+            32,
+            1,
+            &data,
+        );
+    }
+
+    /// Update the EWMH _NET_NUMBER_OF_DESKTOPS and _NET_DESKTOP_NAMES.
+    fn update_desktop_count_and_names(&self) {
+        if self.atoms.net_number_of_desktops == 0 && self.atoms.net_desktop_names == 0 {
+            return;
+        }
+        let session = self.sess();
+        let numbers = session.workspace_numbers();
+        if numbers.is_empty() {
+            return;
+        }
+        let max_desktop = *numbers.last().unwrap_or(&1);
+        if self.atoms.net_number_of_desktops != 0 {
+            let data = max_desktop.to_ne_bytes();
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_number_of_desktops,
+                AtomEnum::CARDINAL,
+                32,
+                1,
+                &data,
+            );
+        }
+        if self.atoms.net_desktop_names != 0 && self.atoms.utf8_string != 0 {
+            let names: Vec<String> = numbers.iter().map(|n| n.to_string()).collect();
+            let data: Vec<u8> = names
+                .iter()
+                .flat_map(|s| {
+                    let mut bytes = s.as_bytes().to_vec();
+                    bytes.push(0); // null terminator
+                    bytes
+                })
+                .collect();
+            let _ = self.conn.change_property(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_desktop_names,
+                self.atoms.utf8_string,
+                8,
+                data.len() as u32,
+                &data,
+            );
+        }
+    }
+
+    /// Set the _NET_WM_DESKTOP property on a window.
+    fn set_window_desktop(&self, window: Window, desktop: u32) {
+        if self.atoms.net_wm_desktop == 0 {
+            return;
+        }
+        // EWMH uses 0-indexed desktops; 0xFFFFFFFF means "all desktops"
+        let ewmh_desktop = if desktop == 0 {
+            0xFFFFFFFF
+        } else {
+            desktop - 1
+        };
+        let data = ewmh_desktop.to_ne_bytes();
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            window,
+            self.atoms.net_wm_desktop,
+            AtomEnum::CARDINAL,
+            32,
+            1,
+            &data,
+        );
+    }
+
+    /// Update _NET_WM_DESKTOP for all managed windows.
+    fn update_window_desktop_hints(&self) {
+        if self.atoms.net_wm_desktop == 0 {
+            return;
+        }
+        for ws_num in self.sess().workspace_numbers() {
+            let windows = self.sess().managed_ids_on_workspace(ws_num);
+            for window in windows {
+                self.set_window_desktop(window, ws_num);
+            }
+        }
+    }
+
+    /// Apply workspace switch: unmap windows from previous workspace, map for new.
+    fn apply_workspace_switch(&mut self, previous: u32, current: u32) {
+        // Unmap all windows from the previous workspace
+        let prev_windows = self.sess().managed_ids_on_workspace(previous);
+        for window in prev_windows {
+            self.intentional_unmaps.insert(window);
+            let _ = self.conn.unmap_window(window);
+        }
+
+        // Map all windows from the current workspace
+        let curr_windows = self.sess().managed_ids_on_workspace(current);
+        for window in curr_windows {
+            let _ = self.conn.map_window(window);
+        }
+
+        // Apply layout for the new workspace
+        self.apply_layout();
+
+        // Flush to ensure unmap/map take effect
+        let _ = self.conn.flush();
+
+        // Update EWMH desktop count/names
+        self.update_desktop_count_and_names();
     }
 
     /// Push the session layout to the X server and focus the focused window.
