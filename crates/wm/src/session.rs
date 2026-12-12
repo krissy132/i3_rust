@@ -128,6 +128,9 @@ pub struct WorkspaceState {
     next_orientation: Orientation,
     /// Set of floating window ids on this workspace.
     floating: HashSet<u32>,
+    /// Floating window geometries (position + size) for windows currently floating.
+    /// This is persisted so floating windows restore to their position/size after restart.
+    floating_geometry: HashMap<u32, Rect>,
     /// Reserved space for docks/panels (struts).
     struts: Struts,
 }
@@ -146,6 +149,7 @@ impl WorkspaceState {
             titles: HashMap::new(),
             next_orientation: Orientation::Vertical,
             floating: HashSet::new(),
+            floating_geometry: HashMap::new(),
             struts: Struts::default(),
         }
     }
@@ -157,7 +161,19 @@ impl WorkspaceState {
             titles: HashMap::new(),
             next_orientation,
             floating: HashSet::new(),
+            floating_geometry: HashMap::new(),
             struts: Struts::default(),
+        }
+    }
+
+    /// Restore floating window state from persisted data.
+    /// Only restores floating state for windows that exist in the tree.
+    pub fn restore_floating(&mut self, floating_windows: HashMap<u32, Rect>) {
+        for (window, rect) in floating_windows {
+            if self.tree.contains_window(WindowId(window)) {
+                self.floating.insert(window);
+                self.floating_geometry.insert(window, rect);
+            }
         }
     }
 
@@ -222,6 +238,7 @@ impl WorkspaceState {
     pub(crate) fn unmanage(&mut self, id: u32) -> Result<(), CoreError> {
         self.titles.remove(&id);
         self.floating.remove(&id);
+        self.floating_geometry.remove(&id);
         self.tree.close(WindowId(id))
     }
 
@@ -237,9 +254,9 @@ impl WorkspaceState {
         self.titles.get(&id).map(String::as_str)
     }
 
-    /// True if the window is currently managed.
+    /// True if the window is currently managed (tiled or floating).
     pub fn is_managed(&self, id: u32) -> bool {
-        self.tree.contains_window(WindowId(id))
+        self.tree.contains_window(WindowId(id)) || self.floating.contains(&id)
     }
 
     /// True if the window is currently floating.
@@ -248,20 +265,25 @@ impl WorkspaceState {
     }
 
     /// Toggle the floating state of a managed window.
-    /// When a window becomes floating, it is removed from the tiling tree.
-    /// When it becomes tiled again, it is re-inserted into the tree.
+    /// Floating windows stay in the tiling tree but are excluded from layout.
+    /// Their geometry is stored separately while floating.
     pub fn toggle_floating(&mut self, id: u32) -> Result<(), CoreError> {
         if !self.is_managed(id) {
             return Err(CoreError::WindowNotFound(WindowId(id)));
         }
         let becoming_floating = !self.floating.contains(&id);
         if becoming_floating {
-            // Remove from tiling tree
+            // Store current tiled geometry as floating geometry
+            if let Ok(rect) = self.tree.rect_of(WindowId(id)) {
+                self.floating_geometry.insert(id, rect);
+            }
+            // Remove from tree so it doesn't affect layout of other windows
             self.tree.close(WindowId(id))?;
             self.floating.insert(id);
         } else {
-            // Re-insert into tiling tree
+            // Becoming tiled: re-insert into tree at the end (next orientation)
             self.floating.remove(&id);
+            self.floating_geometry.remove(&id);
             let orientation = self.next_orientation;
             self.next_orientation = match orientation {
                 Orientation::Horizontal => Orientation::Vertical,
@@ -279,12 +301,17 @@ impl WorkspaceState {
         }
         let was_floating = self.floating.contains(&id);
         if floating && !was_floating {
-            // Remove from tiling tree
+            // Store current tiled geometry as floating geometry
+            if let Ok(rect) = self.tree.rect_of(WindowId(id)) {
+                self.floating_geometry.insert(id, rect);
+            }
+            // Remove from tree so it doesn't affect layout of other windows
             self.tree.close(WindowId(id))?;
             self.floating.insert(id);
         } else if !floating && was_floating {
-            // Re-insert into tiling tree
+            // Becoming tiled: re-insert into tree at the end
             self.floating.remove(&id);
+            self.floating_geometry.remove(&id);
             let orientation = self.next_orientation;
             self.next_orientation = match orientation {
                 Orientation::Horizontal => Orientation::Vertical,
@@ -321,27 +348,56 @@ impl WorkspaceState {
         self.tree.resize(direction, delta)
     }
 
-    /// All managed window ids, in tree order.
+    /// All managed window ids (tiled and floating), in tree order with floating windows appended.
     pub fn managed_ids(&self) -> Vec<u32> {
-        self.tree.windows().into_iter().map(|w| w.0).collect()
+        let mut ids: Vec<u32> = self.tree.windows().into_iter().map(|w| w.0).collect();
+        // Add floating window IDs that might not be in the tree (shouldn't happen now, but for safety)
+        for id in &self.floating {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
     }
 
-    /// The layout to apply: `(window id, rect)` in tree order (excluding floating windows).
+    /// The layout to apply: `(window id, rect)` in tree order.
+    /// Floating windows use their stored floating geometry instead of the tree's calculated rect.
     pub fn layout(&self) -> Vec<(u32, Rect)> {
-        self.tree
-            .rects()
-            .into_iter()
-            .filter(|(w, _)| !self.floating.contains(&w.0))
-            .map(|(w, r)| (w.0, r))
-            .collect()
+        let mut result = Vec::new();
+        // Add tiled windows
+        for (w, r) in self.tree.rects() {
+            if !self.floating.contains(&w.0) {
+                result.push((w.0, r));
+            }
+        }
+        // Add floating windows with their stored geometry
+        for (window, &rect) in &self.floating_geometry {
+            result.push((*window, rect));
+        }
+        result
     }
 
-    /// The tiled rect of a single managed window, if any.
+    /// The rect of a managed window (tiled or floating).
     pub fn rect(&self, id: u32) -> Option<Rect> {
-        self.layout()
-            .into_iter()
-            .find(|(window, _)| *window == id)
-            .map(|(_, rect)| rect)
+        // Check floating geometry first
+        if let Some(&rect) = self.floating_geometry.get(&id) {
+            return Some(rect);
+        }
+        // Fall back to tiled rect
+        self.tree.rect_of(WindowId(id)).ok()
+    }
+
+    /// Get the floating geometry of a window, if it's floating.
+    pub fn floating_geometry(&self, id: u32) -> Option<Rect> {
+        self.floating_geometry.get(&id).copied()
+    }
+
+    /// Get all floating windows with their geometries.
+    pub fn floating_windows(&self) -> HashMap<u32, Rect> {
+        self.floating
+            .iter()
+            .filter_map(|id| self.floating_geometry.get(id).map(|rect| (*id, *rect)))
+            .collect()
     }
 
     /// Verify all layout invariants (no cycles, no duplicate/lost windows,
@@ -618,29 +674,51 @@ impl Session {
     /// Move the focused window to a different workspace.
     pub fn move_window_to_workspace(&mut self, window: u32, target: u32) -> Result<(), CoreError> {
         // Find the source workspace
-        let source_ws = self
+        let source_ws_num = self
             .workspaces
-            .values_mut()
-            .find(|ws| ws.is_managed(window));
-        if source_ws.is_none() {
-            return Err(CoreError::WindowNotFound(WindowId(window)));
-        }
+            .iter()
+            .find(|(_, ws)| ws.is_managed(window))
+            .map(|(num, _)| *num);
+        let source_ws_num = match source_ws_num {
+            Some(n) => n,
+            None => return Err(CoreError::WindowNotFound(WindowId(window))),
+        };
 
-        // Get the window's title before removing it
-        let title = source_ws
-            .as_ref()
+        // Get the window's title and floating state before removing it
+        let title = self
+            .workspaces
+            .get(&source_ws_num)
             .expect("source workspace must exist")
             .title(window)
             .map(|s| s.to_owned());
+        let was_floating = self
+            .workspaces
+            .get(&source_ws_num)
+            .map(|ws| ws.is_floating(window))
+            .unwrap_or(false);
+        let floating_geom = self
+            .workspaces
+            .get(&source_ws_num)
+            .and_then(|ws| ws.floating_geometry(window));
 
         // Remove from source workspace
-        source_ws
+        self.workspaces
+            .get_mut(&source_ws_num)
             .expect("source workspace must exist")
             .unmanage(window)?;
 
         // Add to target workspace
         self.workspace_mut(target)
             .manage(window, title.unwrap_or_default())?;
+
+        // Restore floating state if it was floating
+        if was_floating && let Some(geom) = floating_geom {
+            self.workspace_mut(target).set_floating(window, true)?;
+            // Update the floating geometry to the preserved one
+            if let Some(ws) = self.workspaces.get_mut(&target) {
+                ws.floating_geometry.insert(window, geom);
+            }
+        }
 
         Ok(())
     }

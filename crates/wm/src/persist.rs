@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use i3neu_wm_core::{Orientation, SnapshotError, TreeSnapshot};
+use i3neu_wm_core::{Orientation, Rect, SnapshotError, TreeSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -73,6 +73,13 @@ pub struct WorkspacePolicyState {
     pub next_orientation: Orientation,
 }
 
+/// Floating window state for a workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceFloatingState {
+    /// Floating window IDs and their geometries.
+    pub windows: HashMap<u32, Rect>,
+}
+
 /// Everything persisted across a WM restart on the same X server.
 ///
 /// Per-workspace `next_orientation` belongs here, not to the tree snapshot: it
@@ -92,6 +99,9 @@ pub struct PersistedState {
     pub workspaces: HashMap<u32, TreeSnapshot>,
     /// Per-workspace policy state (next_orientation).
     pub workspace_policies: HashMap<u32, WorkspacePolicyState>,
+    /// Per-workspace floating window state (window IDs and geometries).
+    #[serde(default)]
+    pub workspace_floating: HashMap<u32, WorkspaceFloatingState>,
 }
 
 impl PersistedState {
@@ -112,6 +122,7 @@ impl PersistedState {
             current_workspace: 1,
             workspaces,
             workspace_policies,
+            workspace_floating: HashMap::new(),
         }
     }
 }
@@ -302,18 +313,32 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
+    // Every floating state must be for a workspace that exists (or can be created)
+    for &num in state.workspace_floating.keys() {
+        if num == 0 || num > 99 {
+            return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+        }
+    }
     // Current workspace must exist (either in workspaces or be creatable)
     // We allow current_workspace without an entry (empty workspace)
     for tree in state.workspaces.values() {
         tree.validate()?;
     }
-    // Check for duplicate window IDs across workspaces
+    // Check for duplicate window IDs across workspaces (in tree snapshots)
     let mut seen = std::collections::HashSet::new();
     for tree in state.workspaces.values() {
         for node in &tree.nodes {
             if let i3neu_wm_core::SnapshotNode::Leaf { window, .. } = node
                 && !seen.insert(window.0)
             {
+                return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+            }
+        }
+    }
+    // Check for duplicate window IDs in floating state (and between floating and tree)
+    for floating in state.workspace_floating.values() {
+        for &window in floating.windows.keys() {
+            if !seen.insert(window) {
                 return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
             }
         }
@@ -662,6 +687,7 @@ mod tests {
             current_workspace: 1,
             workspaces,
             workspace_policies,
+            workspace_floating: HashMap::new(),
         }
     }
 

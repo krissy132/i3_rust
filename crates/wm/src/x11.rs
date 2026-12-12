@@ -790,7 +790,12 @@ impl X11Backend {
                             .get(&ws_num)
                             .map(|p| p.next_orientation)
                             .unwrap_or(Orientation::Vertical);
-                        workspaces.insert(ws_num, WorkspaceState::restored(tree, next_orientation));
+                        let mut ws = WorkspaceState::restored(tree, next_orientation);
+                        // Restore floating window state
+                        if let Some(floating_state) = state.workspace_floating.get(&ws_num) {
+                            ws.restore_floating(floating_state.windows.clone());
+                        }
+                        workspaces.insert(ws_num, ws);
                         restored_any = true;
                     }
                     Err(err) => {
@@ -904,6 +909,19 @@ impl X11Backend {
                                 next_orientation: session.next_orientation(n),
                             },
                         )
+                    })
+                    .collect(),
+                workspace_floating: session
+                    .workspace_numbers()
+                    .into_iter()
+                    .filter_map(|n| {
+                        let ws = session.workspace(n)?;
+                        let floating = ws.floating_windows();
+                        if floating.is_empty() {
+                            None
+                        } else {
+                            Some((n, persist::WorkspaceFloatingState { windows: floating }))
+                        }
                     })
                     .collect(),
             }

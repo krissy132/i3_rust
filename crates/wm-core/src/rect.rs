@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// A screen rectangle. `x`/`y` are signed (X11 coordinates), width/height
 /// unsigned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
