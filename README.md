@@ -17,21 +17,35 @@ An i3-like tiling window manager written in Rust, built around two principles:
 
 ## Status
 
-Early development. The layout engine, config model, and IPC protocol are
-implemented and tested; the X11 backend and GUI are work in progress.
+Phase 4 (persistence and crash recovery) is implemented. The layout engine,
+config model, IPC protocol, X11 backend, keybindings and crash recovery are
+tested; the GUI is still work in progress.
 
-## Features (target)
+Crash recovery is real, not a plan: the WM persists the window tree on every
+layout change and, after a `kill -9` or restart on the **same X server**,
+restores the tiling structure, split ratios, focus and the windows that are
+still alive. Windows closed while the WM was down are dropped; windows mapped
+while it was down are adopted. On a different X server the old state is ignored
+(window ids are not portable), and a missing, corrupt or unwritable state file
+only means an empty session — startup is never blocked.
+
+Current limitation: there is no controlled restart/shutdown IPC command yet.
+The background writer coalesces changes and flushes a pending state on a normal
+process exit, so after `kill -9` the restored state is the last complete state
+that reached disk.
+
+## Features
 
 - Tiling window management with a fully index-based, testable layout engine
   (`wm-core`, no X11 dependencies)
 - TOML configuration with atomic reload, validation, and a fallback chain
   (user config → last-known-good backup → built-in default) — *it always starts*
-- Crash recovery: the window tree is persisted on every change and restored
-  after a restart
+- Crash recovery: versioned window-tree snapshots persisted atomically after
+  every change and restored on the same X server
 - BadWindow-tolerant, panic-proof event loop with a per-event supervisor
 - Modern IPC protocol (JSON over Unix socket): `status`, `reload`,
   `config --check`
-- A simple egui-based GUI for editing keybindings
+- A simple egui-based GUI for editing keybindings (planned)
 - X11 via `x11rb` (pure Rust protocol implementation, no libX11/XCB at runtime)
 
 ## Building
@@ -77,6 +91,15 @@ Check it before applying:
 ```sh
 wm config --check
 ```
+
+## Crash recovery
+
+The session state lives at `~/.local/state/i3neu/state.json` (XDG state
+directory). `i3neu run --state <path>` or `$I3NEU_STATE_PATH` overrides it.
+The file is written atomically with user-only permissions and is scoped to one
+X server by a random root-window token; a state file from another server is
+ignored. If it is missing or corrupted, the WM starts with an empty session
+instead of failing.
 
 ## Architecture
 

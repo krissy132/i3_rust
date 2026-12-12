@@ -15,6 +15,8 @@ use i3neu_wm::client;
 use i3neu_wm::state::resolve_config_path;
 
 #[cfg(unix)]
+use i3neu_wm::persist::resolve_state_path;
+#[cfg(unix)]
 use i3neu_wm::state::{ReloadSignal, WmState, resolve_socket_path};
 #[cfg(unix)]
 use i3neu_wm::x11::ConfigPaths;
@@ -71,6 +73,7 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .ok_or("no config path could be determined (pass --config)")?;
     let socket_path = resolve_socket_path(args.socket.as_deref())
         .ok_or("no IPC socket path could be determined: set I3NEU_IPC_SOCKET or pass --socket")?;
+    let state_path = resolve_state_path(args.state.as_deref());
 
     // First-run detection: if config file doesn't exist, create it with defaults.
     let is_first_run = !config_path.exists();
@@ -128,6 +131,22 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // after a config reload.
     let wakeup = backend.wakeup_sender();
 
+    // Install SubstructureRedirect *before* scanning the existing windows:
+    // anything mapped concurrently is then either in the scan or arrives as a
+    // MapRequest, never in neither.
+    backend
+        .subscribe()
+        .map_err(|err| format!("subscribing to root events: {err}"))?;
+
+    // Crash recovery: restore the persisted tree on this X server, then adopt
+    // every still-existing window. A missing or unusable state file only
+    // disables restoration; the windows are then tiled fresh.
+    match state_path {
+        Some(path) => backend.prepare_persistence(path),
+        None => tracing::warn!("no state path could be determined; crash recovery is disabled"),
+    }
+    backend.adopt_existing_windows();
+
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
@@ -146,9 +165,6 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // Dropping the JoinHandle detaches the thread; the process exits when
     // the X11 loop returns.
 
-    backend
-        .subscribe()
-        .map_err(|err| format!("subscribing to root events: {err}"))?;
     backend
         .run()
         .map_err(|err| format!("X11 event loop: {err}"))

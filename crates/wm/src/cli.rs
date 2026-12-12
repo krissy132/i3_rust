@@ -37,6 +37,10 @@ pub struct RunArgs {
     /// Path to the IPC socket (default: `$XDG_RUNTIME_DIR/i3neu/ipc.sock`).
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// Path to the crash-recovery state file (default: XDG state dir,
+    /// `~/.local/state/i3neu/state.json`).
+    #[arg(long)]
+    pub state: Option<PathBuf>,
     /// X display to connect to (default: `$DISPLAY`).
     #[arg(long)]
     pub display: Option<String>,
@@ -80,6 +84,8 @@ mod tests {
             "/tmp/c.toml",
             "--socket",
             "/tmp/s.sock",
+            "--state",
+            "/tmp/state.json",
             "--display",
             ":1",
         ])
@@ -88,6 +94,7 @@ mod tests {
             Some(Command::Run(args)) => {
                 assert_eq!(args.config.unwrap(), PathBuf::from("/tmp/c.toml"));
                 assert_eq!(args.socket.unwrap(), PathBuf::from("/tmp/s.sock"));
+                assert_eq!(args.state.unwrap(), PathBuf::from("/tmp/state.json"));
                 assert_eq!(args.display.as_deref(), Some(":1"));
             }
             other => panic!("expected Run, got {other:?}"),

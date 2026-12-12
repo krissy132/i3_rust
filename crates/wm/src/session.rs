@@ -36,7 +36,8 @@ pub fn core_direction(direction: i3neu_config::Direction) -> Direction {
 #[derive(Debug, Clone)]
 pub struct Session {
     tree: Tree,
-    /// Window id → title. Kept in sync with the tree by `manage`/`unmanage`.
+    /// Window id → title. Populated lazily by `manage`/`set_title`; a restored
+    /// session starts with none because titles are not persisted.
     titles: HashMap<u32, String>,
     /// Orientation for the next `manage`: alternates so consecutive windows
     /// tile into a balanced binary tree (H, V, H, V, …).
@@ -64,6 +65,30 @@ impl Session {
         }
     }
 
+    /// A session around an already restored tree (crash recovery).
+    ///
+    /// `next_orientation` comes from the persisted session state so the
+    /// alternating split rhythm continues where it stopped. Titles are not
+    /// persisted: the caller reads them from the display server and calls
+    /// [`Session::set_title`] for every managed window.
+    pub fn restored(tree: Tree, next_orientation: Orientation) -> Self {
+        Self {
+            tree,
+            titles: HashMap::new(),
+            next_orientation,
+        }
+    }
+
+    /// The underlying tree, for snapshots.
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    /// Orientation that the next window insertion will use.
+    pub fn next_orientation(&self) -> Orientation {
+        self.next_orientation
+    }
+
     /// The screen area currently being tiled.
     pub fn screen(&self) -> Rect {
         self.tree.screen()
@@ -88,9 +113,11 @@ impl Session {
     /// already track must not break the WM).
     pub fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
         let title = title.into();
-        if let Some(existing) = self.titles.get_mut(&id) {
-            // Already managed: refresh the title and treat as success.
-            *existing = title;
+        if self.is_managed(id) {
+            // Already managed: refresh the title and treat as success. This is
+            // the normal startup path for a window that was restored from a
+            // snapshot (the tree is canonical, titles are not persisted).
+            self.titles.insert(id, title);
             return Ok(());
         }
         let orientation = self.next_orientation;
@@ -115,8 +142,8 @@ impl Session {
 
     /// Update the title of a managed window. No-op if it is not managed.
     pub fn set_title(&mut self, id: u32, title: impl Into<String>) {
-        if let Some(existing) = self.titles.get_mut(&id) {
-            *existing = title.into();
+        if self.is_managed(id) {
+            self.titles.insert(id, title.into());
         }
     }
 
@@ -126,8 +153,12 @@ impl Session {
     }
 
     /// True if the window is currently managed.
+    ///
+    /// The tree is the source of truth: a restored session has no title map
+    /// yet, but its windows are managed from the moment the snapshot is
+    /// rebuilt.
     pub fn is_managed(&self, id: u32) -> bool {
-        self.titles.contains_key(&id)
+        self.tree.contains_window(WindowId(id))
     }
 
     // ------------------------------------------------------------------
@@ -281,6 +312,31 @@ mod tests {
         assert_eq!(s.managed_ids(), vec![1]);
         assert_eq!(s.title(1), Some("new"));
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn restored_tree_is_managed_before_titles_are_read() {
+        let mut original = session();
+        original.manage(1, "a").unwrap();
+        original.manage(2, "b").unwrap();
+        let snapshot = original.tree().snapshot();
+
+        let tree = Tree::from_snapshot(&snapshot, Rect::new(0, 0, 1000, 800)).unwrap();
+        let mut restored = Session::restored(tree, Orientation::Horizontal);
+
+        // The tree is canonical: both windows count as managed even though
+        // titles are read from the display server afterwards.
+        assert!(restored.is_managed(1));
+        assert!(restored.is_managed(2));
+        assert_eq!(restored.managed_ids(), vec![1, 2]);
+        assert_eq!(restored.title(1), None);
+
+        // The adoption path re-reports titles through manage/set_title.
+        restored.manage(1, "a").unwrap();
+        restored.manage(2, "b").unwrap();
+        assert_eq!(restored.title(1), Some("a"));
+        assert_eq!(restored.managed_ids(), vec![1, 2]);
+        restored.check_invariants().unwrap();
     }
 
     #[test]

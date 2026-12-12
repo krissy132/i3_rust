@@ -1,6 +1,8 @@
 //! Geometry primitives: rectangles, orientations, directions, and the pure
 //! split-rect computation.
 
+use serde::{Deserialize, Serialize};
+
 /// A screen rectangle. `x`/`y` are signed (X11 coordinates), width/height
 /// unsigned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -64,7 +66,8 @@ impl Rect {
 }
 
 /// How a split container divides its area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Orientation {
     /// Children side by side (left/right).
     Horizontal,

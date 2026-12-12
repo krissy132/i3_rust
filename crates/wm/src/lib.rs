@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod keysym;
+pub mod persist;
 pub mod server;
 pub mod session;
 pub mod state;

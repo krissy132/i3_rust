@@ -1,0 +1,726 @@
+//! Crash-recovery state file: format, hermetic path resolution, atomic writes.
+//!
+//! The file holds everything the WM needs to rebuild its session on the same
+//! X server: a versioned [`TreeSnapshot`] plus the session policy state (the
+//! next split orientation) and the X-session token (see [`crate::x11`]).
+//!
+//! Design rules:
+//!
+//! - **Never blocks the event loop**: [`Persister`] owns a dedicated writer
+//!   thread and a *latest wins* slot. The event loop hands over a new state and
+//!   returns immediately; a burst of changes coalesces into one write.
+//! - **Never visible half-written**: the new content goes to a temp file in
+//!   the target directory, is `fsync`ed, then `rename`d over the target.
+//! - **Never fatal**: every load error yields `None` (empty session, warning in
+//!   the log) and moves the unusable file aside as `*.corrupt`; every write
+//!   error is logged once and the WM keeps running.
+//! - **Only this user can read it**: files are created with mode `0600` on
+//!   Unix. Window ids and titles are not sensitive, but a state file is still
+//!   private session data.
+
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use i3neu_wm_core::{Orientation, SnapshotError, TreeSnapshot};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Environment variable that overrides the state file path (tests and users
+/// with a non-standard XDG layout). The CLI flag takes precedence.
+pub const STATE_PATH_ENV_VAR: &str = "I3NEU_STATE_PATH";
+
+/// The only state-file format version this build understands.
+pub const STATE_VERSION: u32 = 1;
+
+/// Upper bound on the state file size that is read at startup.
+///
+/// A legitimate snapshot has at most [`i3neu_wm_core::MAX_SNAPSHOT_NODES`]
+/// nodes; even with very long window titles (which are *not* stored) and JSON
+/// overhead this stays far below the limit. Refusing larger files protects
+/// startup from forged inputs.
+pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+/// Everything persisted across a WM restart on the same X server.
+///
+/// `next_orientation` belongs here, not to the tree snapshot: it is a session
+/// policy ("which way does the next split go?") and not part of the tree
+/// structure. Keeping it out of `wm-core` keeps the tree snapshot purely
+/// structural; keeping it in the file preserves the alternating split rhythm
+/// across a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedState {
+    /// Format version; see [`STATE_VERSION`].
+    pub version: u32,
+    /// Random token identifying the X server session that owns the window ids.
+    pub session_token: String,
+    /// Orientation for the next window insertion (session policy state).
+    pub next_orientation: Orientation,
+    /// The window tree structure, focus and split ratios.
+    pub tree: TreeSnapshot,
+}
+
+/// Everything that can go wrong while reading or writing the state file.
+#[derive(Debug, Error)]
+pub enum StateError {
+    /// The state file does not exist yet (the normal first start).
+    #[error("state file {} does not exist", .0.display())]
+    NotFound(PathBuf),
+    /// The state file is larger than [`MAX_STATE_BYTES`].
+    #[error(
+        "state file {} is too large ({size} bytes, limit {limit})",
+        path.display()
+    )]
+    TooLarge {
+        /// The file that was refused.
+        path: PathBuf,
+        /// Its size in bytes.
+        size: u64,
+        /// The configured limit.
+        limit: u64,
+    },
+    /// Opening, reading or writing failed.
+    #[error("state file {} could not be accessed: {source}", path.display())]
+    Io {
+        /// The path involved.
+        path: PathBuf,
+        /// The underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file is not valid JSON for [`PersistedState`].
+    #[error("state file {} is not valid state JSON: {source}", path.display())]
+    Json {
+        /// The file that failed to parse.
+        path: PathBuf,
+        /// The serde error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The file was written by another format version.
+    #[error("unsupported state version {found} (this build supports {supported})")]
+    UnsupportedVersion {
+        /// Version found in the file.
+        found: u32,
+        /// Version this build writes and understands.
+        supported: u32,
+    },
+    /// The session token is missing, which makes safe restoration impossible.
+    #[error("state file has an empty session token")]
+    EmptyToken,
+    /// The embedded tree snapshot is invalid.
+    #[error("state tree is invalid: {0}")]
+    InvalidTree(#[from] SnapshotError),
+    /// The state path has no usable parent directory / file name.
+    #[error("state path {} has no usable directory or file name", .0.display())]
+    InvalidPath(PathBuf),
+}
+
+/// Resolve the state file path: explicit CLI arg → [`STATE_PATH_ENV_VAR`] →
+/// XDG state directory (`state_dir()`, falling back to `data_local_dir()`).
+///
+/// Returns `None` only if no XDG directory can be determined at all; the WM
+/// then runs without persistence instead of refusing to start.
+pub fn resolve_state_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(from_env) = std::env::var(STATE_PATH_ENV_VAR)
+        && !from_env.is_empty()
+    {
+        return Some(PathBuf::from(from_env));
+    }
+    directories::ProjectDirs::from("", "", "i3neu").map(|dirs| {
+        let dir = dirs.state_dir().unwrap_or_else(|| dirs.data_local_dir());
+        dir.join("state.json")
+    })
+}
+
+/// Read and fully validate the state file.
+///
+/// Every validation step happens before the caller can use the result:
+/// version, size limit, JSON schema, session token presence and the embedded
+/// tree snapshot (structure, ratios, focus, depth/count limits).
+pub fn load_state(path: &Path) -> Result<PersistedState, StateError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StateError::NotFound(path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(StateError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let size = file
+        .metadata()
+        .map_err(|source| StateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if size > MAX_STATE_BYTES {
+        return Err(StateError::TooLarge {
+            path: path.to_path_buf(),
+            size,
+            limit: MAX_STATE_BYTES,
+        });
+    }
+
+    // `take` is a second guard: even if the file grows between metadata and
+    // read (or metadata lies), we never read more than one byte past the
+    // limit and then reject it.
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| StateError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(StateError::TooLarge {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+            limit: MAX_STATE_BYTES,
+        });
+    }
+
+    let state: PersistedState =
+        serde_json::from_slice(&bytes).map_err(|source| StateError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    validate_state(&state)?;
+    Ok(state)
+}
+
+/// Validate a decoded state independently of the file.
+pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
+    if state.version != STATE_VERSION {
+        return Err(StateError::UnsupportedVersion {
+            found: state.version,
+            supported: STATE_VERSION,
+        });
+    }
+    if state.session_token.trim().is_empty() {
+        return Err(StateError::EmptyToken);
+    }
+    state.tree.validate()?;
+    Ok(())
+}
+
+/// Load the state if possible; on any error log a warning and quarantine the
+/// file so the next start does not parse it again.
+///
+/// A missing file is normal (first start) and is only logged at debug level.
+/// This function never panics and never prevents startup.
+pub fn load_or_quarantine(path: &Path) -> Option<PersistedState> {
+    match load_state(path) {
+        Ok(state) => {
+            tracing::info!(
+                path = %path.display(),
+                windows = state.tree.nodes.len(),
+                "persisted window state loaded"
+            );
+            Some(state)
+        }
+        Err(StateError::NotFound(_)) => {
+            tracing::debug!(path = %path.display(), "no persisted state; starting with an empty session");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "persisted state is unusable; starting with an empty session"
+            );
+            quarantine(path);
+            None
+        }
+    }
+}
+
+/// Move an unusable state file aside as `<name>.corrupt`.
+///
+/// Failures (e.g. an unwritable directory) are logged, not fatal: the WM has
+/// already decided to start with an empty session.
+pub fn quarantine(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let mut name: OsString = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("state.json"));
+    name.push(".corrupt");
+    let target = path.with_file_name(name);
+    // A previous corrupt copy is replaced; rename over an existing file is
+    // not portable, so remove it first (the copy has no value).
+    let _ = std::fs::remove_file(&target);
+    match std::fs::rename(path, &target) {
+        Ok(()) => tracing::warn!(
+            from = %path.display(),
+            to = %target.display(),
+            "moved the unusable state file aside"
+        ),
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            %err,
+            "could not move the unusable state file aside"
+        ),
+    }
+}
+
+/// Atomically write the state: temp file in the same directory, `fsync`,
+/// `rename`.
+///
+/// The target is either the previous complete file or the new complete file —
+/// never a truncated one. Temp files are removed on every error path.
+pub fn write_state(path: &Path, state: &PersistedState) -> Result<(), StateError> {
+    let bytes = serde_json::to_vec(state).map_err(|source| StateError::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(StateError::TooLarge {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+            limit: MAX_STATE_BYTES,
+        });
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| StateError::InvalidPath(path.to_path_buf()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StateError::InvalidPath(path.to_path_buf()))?;
+
+    std::fs::create_dir_all(parent).map_err(|source| StateError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let (temp_path, mut file) = create_temp(parent, file_name)?;
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(source) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(StateError::Io {
+            path: temp_path,
+            source,
+        });
+    }
+
+    // Windows cannot replace an existing file with `rename`; the WM itself
+    // only runs on Unix, but the module must compile and behave everywhere.
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Err(source) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(StateError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    // Make the rename durable too. Not every filesystem allows opening a
+    // directory; a failure here only affects power-loss durability, not the
+    // already-complete target file.
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Create a new private temp file, retrying on name collisions.
+fn create_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, File), StateError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_error = None;
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(err);
+            }
+            Err(source) => {
+                return Err(StateError::Io { path: temp, source });
+            }
+        }
+    }
+    Err(StateError::Io {
+        path: parent.join(file_name),
+        source: last_error.unwrap_or_else(|| {
+            std::io::Error::other("could not create a unique temporary state file")
+        }),
+    })
+}
+
+/// A latest-wins slot between the event loop and the writer thread.
+struct Channel {
+    latest: Option<PersistedState>,
+    stop: bool,
+}
+
+/// Background writer: the event loop calls [`Persister::request`] and returns
+/// immediately; the writer persists the newest state, coalescing bursts.
+pub struct Persister {
+    shared: Arc<(Mutex<Channel>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    path: PathBuf,
+}
+
+impl Persister {
+    /// Start the writer thread for `path`.
+    ///
+    /// A thread that cannot be started yields an error; the caller logs it and
+    /// keeps running without persistence (correctness over a blocking write in
+    /// the event loop).
+    pub fn start(path: PathBuf) -> std::io::Result<Persister> {
+        let shared = Arc::new((
+            Mutex::new(Channel {
+                latest: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_shared = Arc::clone(&shared);
+        let thread_path = path.clone();
+        let worker = std::thread::Builder::new()
+            .name("i3neu-state-writer".to_owned())
+            .spawn(move || writer_loop(thread_path, thread_shared))?;
+        Ok(Persister {
+            shared,
+            worker: Some(worker),
+            path,
+        })
+    }
+
+    /// Hand over the newest state. Never blocks on disk I/O.
+    pub fn request(&self, state: PersistedState) {
+        let (lock, cvar) = &*self.shared;
+        let mut channel = match lock.lock() {
+            Ok(channel) => channel,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        channel.latest = Some(state);
+        cvar.notify_one();
+    }
+
+    /// The file this writer targets.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Persister {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut channel = match lock.lock() {
+                Ok(channel) => channel,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            channel.stop = true;
+            cvar.notify_all();
+        }
+        // The writer drains a pending "latest" state before observing `stop`,
+        // so the final state is written on a controlled shutdown.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn writer_loop(path: PathBuf, shared: Arc<(Mutex<Channel>, Condvar)>) {
+    let (lock, cvar) = &*shared;
+    let mut reported_error = false;
+    loop {
+        let state = {
+            let mut channel = match lock.lock() {
+                Ok(channel) => channel,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                if let Some(state) = channel.latest.take() {
+                    break Some(state);
+                }
+                if channel.stop {
+                    return;
+                }
+                channel = match cvar.wait(channel) {
+                    Ok(channel) => channel,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        };
+        let Some(state) = state else {
+            return;
+        };
+        match write_state(&path, &state) {
+            Ok(()) => {
+                reported_error = false;
+                tracing::debug!(path = %path.display(), "window state persisted");
+            }
+            Err(err) => {
+                // Log once per failure streak: a full disk must not flood the
+                // log on every state change, but a later success re-arms it.
+                if !reported_error {
+                    reported_error = true;
+                    tracing::warn!(
+                        path = %path.display(),
+                        %err,
+                        "could not persist the window state; the WM keeps running"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i3neu_wm_core::{SnapshotNode, Tree, WindowId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("i3neu-persist-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_state(token: &str, orientation: Orientation) -> PersistedState {
+        let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
+        tree.insert_window(WindowId(11), Orientation::Horizontal)
+            .unwrap();
+        tree.insert_window(WindowId(22), Orientation::Vertical)
+            .unwrap();
+        PersistedState {
+            version: STATE_VERSION,
+            session_token: token.to_owned(),
+            next_orientation: orientation,
+            tree: tree.snapshot(),
+        }
+    }
+
+    #[test]
+    fn write_then_load_roundtrip() {
+        let dir = TempDir::new("roundtrip");
+        let path = dir.join("state.json");
+        let state = sample_state("token-a", Orientation::Vertical);
+        write_state(&path, &state).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert_eq!(loaded, state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("mode");
+        let path = dir.join("state.json");
+        write_state(&path, &sample_state("token", Orientation::Horizontal)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "state file must be user-only");
+    }
+
+    #[test]
+    fn concurrent_readers_never_see_a_partial_file() {
+        let dir = TempDir::new("atomic");
+        let path = dir.join("state.json");
+        let first = sample_state("token-a", Orientation::Vertical);
+        let second = sample_state("token-b", Orientation::Horizontal);
+        write_state(&path, &first).unwrap();
+
+        use std::time::Duration;
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::clone(&stop);
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            // Wait for the file to exist before starting to read.
+            while !reader_path.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut reads = 0u32;
+            while !reader_stop.load(Ordering::Relaxed) {
+                // The file always exists: the writer never removes the target.
+                match load_state(&reader_path) {
+                    Ok(state) => {
+                        assert!(
+                            state == sample_state("token-a", Orientation::Vertical)
+                                || state == sample_state("token-b", Orientation::Horizontal),
+                            "reader observed a state that was never written"
+                        );
+                        reads += 1;
+                    }
+                    Err(err) => panic!("reader observed an unreadable state file: {err}"),
+                }
+            }
+            reads
+        });
+
+        for i in 0..100 {
+            let state = if i % 2 == 0 { &second } else { &first };
+            write_state(&path, state).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads = reader.join().expect("reader thread");
+        assert!(reads > 0, "reader never observed the state file");
+    }
+
+    #[test]
+    fn corruption_is_quarantined() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("truncated", br#"{"version":1,"session_token":"x""#.to_vec()),
+            ("binary", vec![0xff, 0xfe, 0x00, 0x01, 0x42]),
+            (
+                "wrong schema",
+                br#"{"version":1,"session_token":"x","next_orientation":"vertical"}"#.to_vec(),
+            ),
+            ("huge", vec![b'x'; (MAX_STATE_BYTES + 10) as usize]),
+        ];
+
+        for (name, bytes) in cases {
+            let dir = TempDir::new(name);
+            let path = dir.join("state.json");
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(
+                load_or_quarantine(&path).is_none(),
+                "{name}: corrupt state was accepted"
+            );
+            let corrupt = dir.join("state.json.corrupt");
+            assert!(corrupt.exists(), "{name}: corrupt file was not quarantined");
+            assert!(!path.exists(), "{name}: corrupt file was left in place");
+        }
+    }
+
+    #[test]
+    fn valid_json_with_invalid_tree_is_quarantined() {
+        let dir = TempDir::new("invalid-tree");
+        let path = dir.join("state.json");
+        let mut state = sample_state("token", Orientation::Vertical);
+        // Two nodes pointing at each other: a cycle, not a tree.
+        state.tree.nodes = vec![
+            SnapshotNode::Split {
+                orientation: Orientation::Horizontal,
+                percent: 0.5,
+                first: 1,
+                second: 1,
+            },
+            SnapshotNode::Split {
+                orientation: Orientation::Vertical,
+                percent: 0.5,
+                first: 0,
+                second: 0,
+            },
+        ];
+        state.tree.root = Some(0);
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(load_or_quarantine(&path).is_none());
+        assert!(dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn wrong_version_is_quarantined() {
+        let dir = TempDir::new("version");
+        let path = dir.join("state.json");
+        let mut state = sample_state("token", Orientation::Vertical);
+        state.version = STATE_VERSION + 1;
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(load_or_quarantine(&path).is_none());
+        assert!(dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn missing_file_is_not_an_error_and_not_quarantined() {
+        let dir = TempDir::new("missing");
+        let path = dir.join("state.json");
+        assert!(load_or_quarantine(&path).is_none());
+        assert!(!dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn unwritable_directory_is_an_error_not_a_panic() {
+        let dir = TempDir::new("unwritable");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("state.json");
+        assert!(write_state(&path, &sample_state("token", Orientation::Horizontal)).is_err());
+        assert!(load_or_quarantine(&path).is_none());
+    }
+
+    #[test]
+    fn persister_writes_the_latest_state() {
+        let dir = TempDir::new("persister");
+        let path = dir.join("state.json");
+        let persister = Persister::start(path.clone()).expect("start writer");
+        for i in 0..20 {
+            let state = sample_state(
+                &format!("token-{i}"),
+                if i % 2 == 0 {
+                    Orientation::Horizontal
+                } else {
+                    Orientation::Vertical
+                },
+            );
+            persister.request(state);
+        }
+        drop(persister); // flushes the newest pending state
+        let loaded = load_state(&path).expect("state written by persister");
+        assert_eq!(loaded.session_token, "token-19");
+    }
+
+    #[test]
+    fn explicit_state_path_wins() {
+        let explicit = Path::new("/tmp/explicit-state.json");
+        assert_eq!(
+            resolve_state_path(Some(explicit)),
+            Some(explicit.to_path_buf())
+        );
+    }
+}

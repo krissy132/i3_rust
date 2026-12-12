@@ -11,15 +11,18 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rect::{
     Direction, MAX_PERCENT, MIN_PERCENT, Orientation, Rect, min_percent_for_first,
     min_split_extent, split_first_extent, split_rect,
 };
+use crate::snapshot::{SnapshotError, SnapshotNode, TreeSnapshot};
 
 /// Opaque handle for a managed window (an X11 window id in practice).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WindowId(pub u32);
 
 /// Arena index of a node.
@@ -570,6 +573,12 @@ impl Tree {
         self.free.push(node);
     }
 
+    /// True if `window` is currently in the tree.
+    pub fn contains_window(&self, window: WindowId) -> bool {
+        self.find_node(window).is_some()
+    }
+
+    /// The node index for a window, if it is managed.
     fn find_node(&self, window: WindowId) -> Option<NodeId> {
         self.nodes
             .iter()
@@ -690,6 +699,162 @@ impl Tree {
         if let Some(Node::Leaf { window: w }) = &mut self.nodes[node as usize] {
             *w = window;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshots (persistence)
+    // ------------------------------------------------------------------
+
+    /// A versioned structural snapshot of this tree.
+    ///
+    /// Rects and the screen area are **not** part of the snapshot: both are
+    /// derived from the current screen when the snapshot is restored. The
+    /// snapshot is compact (tombstones and free slots are dropped) and
+    /// deterministic: the same tree always produces the same snapshot.
+    pub fn snapshot(&self) -> TreeSnapshot {
+        // Two passes: arena indices may point forwards (a wrap node is
+        // allocated after the split that references it), so every live node
+        // needs a new index before any child reference can be translated.
+        let mut mapped: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
+        let mut count = 0usize;
+        for (old, slot) in self.nodes.iter().enumerate() {
+            if slot.is_some() {
+                mapped[old] = Some(count as NodeId);
+                count += 1;
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(count);
+        for slot in self.nodes.iter().flatten() {
+            nodes.push(match slot {
+                Node::Leaf { window } => SnapshotNode::Leaf { window: *window },
+                Node::Split {
+                    orientation,
+                    percent,
+                    first,
+                    second,
+                } => SnapshotNode::Split {
+                    orientation: *orientation,
+                    percent: *percent,
+                    first: mapped.get(*first as usize).copied().flatten().unwrap_or(0),
+                    second: mapped.get(*second as usize).copied().flatten().unwrap_or(0),
+                },
+            });
+        }
+
+        TreeSnapshot {
+            version: crate::snapshot::SNAPSHOT_VERSION,
+            nodes,
+            root: self
+                .root
+                .and_then(|root| mapped.get(root as usize).copied().flatten()),
+            focused: self.focused,
+        }
+    }
+
+    /// Rebuild a tree from a validated snapshot on the given screen.
+    ///
+    /// The snapshot is rejected (never panics) for unknown versions, cycles,
+    /// dangling indices, duplicate windows, out-of-range ratios, an invalid
+    /// focus or absurd sizes. See [`TreeSnapshot::validate`].
+    pub fn from_snapshot(snapshot: &TreeSnapshot, screen: Rect) -> Result<Self, SnapshotError> {
+        Self::from_snapshot_filtered(snapshot, screen, None)
+    }
+
+    /// Rebuild a tree, dropping every snapshot window that is not in
+    /// `existing`.
+    ///
+    /// This is the crash-recovery path: windows closed while the WM was down
+    /// disappear cleanly (their parent split collapses), and the focus falls
+    /// back to the first remaining window. The result is verified with
+    /// [`Tree::check_invariants`] before it is returned.
+    pub fn from_snapshot_with_windows(
+        snapshot: &TreeSnapshot,
+        screen: Rect,
+        existing: &HashSet<WindowId>,
+    ) -> Result<Self, SnapshotError> {
+        Self::from_snapshot_filtered(snapshot, screen, Some(existing))
+    }
+
+    fn from_snapshot_filtered(
+        snapshot: &TreeSnapshot,
+        screen: Rect,
+        existing: Option<&HashSet<WindowId>>,
+    ) -> Result<Self, SnapshotError> {
+        snapshot.validate()?;
+
+        let mut tree = Self::with_screen(screen);
+        if let Some(root) = snapshot.root {
+            // Memoised: `None` = not built yet, `Some(None)` = dropped
+            // because its whole subtree consists of dead windows.
+            let mut memo: Vec<Option<Option<NodeId>>> = vec![None; snapshot.nodes.len()];
+            tree.root = tree.build_snapshot_node(snapshot, root, existing, &mut memo);
+            let focused = snapshot
+                .focused
+                .filter(|window| tree.find_node(*window).is_some())
+                .or_else(|| tree.root.and_then(|root| tree.first_window(root).ok()));
+            tree.focused = focused;
+        }
+
+        tree.check_invariants()
+            .map_err(|_| SnapshotError::InvalidTree)?;
+        Ok(tree)
+    }
+
+    /// Recursively rebuild one snapshot node, dropping leaves whose window no
+    /// longer exists and collapsing splits left with a single child.
+    ///
+    /// The snapshot was validated first, so every index is in bounds and the
+    /// walk cannot loop; the depth is bounded by [`crate::MAX_SNAPSHOT_DEPTH`].
+    fn build_snapshot_node(
+        &mut self,
+        snapshot: &TreeSnapshot,
+        index: NodeId,
+        existing: Option<&HashSet<WindowId>>,
+        memo: &mut Vec<Option<Option<NodeId>>>,
+    ) -> Option<NodeId> {
+        if let Some(built) = memo.get(index as usize).copied().flatten() {
+            return built;
+        }
+        let Some(node) = snapshot.nodes.get(index as usize) else {
+            // Validation guarantees this cannot happen; treat it as a dropped
+            // subtree instead of panicking.
+            return None;
+        };
+        let built = match node {
+            SnapshotNode::Leaf { window } => {
+                let keep = existing.is_none_or(|windows| windows.contains(window));
+                if keep {
+                    Some(self.alloc(Node::Leaf { window: *window }))
+                } else {
+                    None
+                }
+            }
+            SnapshotNode::Split {
+                orientation,
+                percent,
+                first,
+                second,
+            } => {
+                let first = self.build_snapshot_node(snapshot, *first, existing, memo);
+                let second = self.build_snapshot_node(snapshot, *second, existing, memo);
+                match (first, second) {
+                    (Some(first), Some(second)) => Some(self.alloc(Node::Split {
+                        orientation: *orientation,
+                        percent: *percent,
+                        first,
+                        second,
+                    })),
+                    // One side is gone: its subtree takes the split's place.
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        };
+        if let Some(slot) = memo.get_mut(index as usize) {
+            *slot = Some(built);
+        }
+        built
     }
 
     // ------------------------------------------------------------------

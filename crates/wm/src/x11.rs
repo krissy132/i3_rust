@@ -18,27 +18,30 @@
 //! [`X11Backend::connect`] fails there with a clear message instead of
 //! pretending to work.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::panic;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use i3neu_config::{Action, Config};
-use i3neu_wm_core::{Direction, Rect};
+use i3neu_wm_core::{Direction, Rect, Tree, WindowId};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
     ConfigureRequestEvent, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, InputFocus,
-    KeyPressEvent, MapRequestEvent, Mapping, MappingNotifyEvent, PropMode, Property,
-    PropertyNotifyEvent, StackMode, Window,
+    KeyPressEvent, MapRequestEvent, MapState, Mapping, MappingNotifyEvent, PropMode, Property,
+    PropertyNotifyEvent, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
+use crate::persist::{self, PersistedState, Persister, STATE_VERSION};
 use crate::session::{Session, core_direction};
 use crate::state::{ReloadSignal, reload_from_disk};
 
@@ -52,6 +55,14 @@ const WM_DELETE_WINDOW_NAME: &str = "WM_DELETE_WINDOW";
 /// is no longer alive (crash, kill -9), the property is considered stale and
 /// the display is claimed by the new instance.
 const WM_PID_ATOM_NAME: &str = "_I3NEU_WM_PID";
+
+/// Root-window property holding the random token of this X server session.
+///
+/// Window ids are only unique for the lifetime of one X server. The token is
+/// created once per server (a property on the root window lives exactly as
+/// long as the server) and stored in the state file; a state file whose token
+/// does not match the current server is not restored.
+const SESSION_TOKEN_ATOM_NAME: &str = "_I3NEU_SESSION_TOKEN";
 
 /// One keybinding-triggered resize step, as a share of the screen.
 const RESIZE_STEP: f64 = 0.05;
@@ -85,12 +96,57 @@ fn pid_alive(_pid: u32) -> bool {
     true
 }
 
+/// A session token is 32 lowercase hex characters. Anything else on the root
+/// window (e.g. leftovers from a different implementation) is replaced.
+fn is_valid_session_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Create a random session token without adding a dependency.
+///
+/// `/dev/urandom` is the only entropy source needed here; if it cannot be read
+/// (extremely unusual), a value derived from the wall clock and the PID is
+/// still unique enough for the *local* X server property. The token is not a
+/// secret and never leaves this machine.
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
+        && urandom.read_exact(&mut bytes).is_ok()
+    {
+        let mut token = String::with_capacity(32);
+        for byte in bytes {
+            token.push(hex_digit(byte >> 4));
+            token.push(hex_digit(byte & 0x0f));
+        }
+        return token;
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mixed = nanos ^ (u128::from(std::process::id()) << 64);
+    format!("{mixed:032x}")
+}
+
+fn hex_digit(value: u8) -> char {
+    match value & 0x0f {
+        0..=9 => char::from(b'0' + (value & 0x0f)),
+        other => char::from(b'a' + (other - 10)),
+    }
+}
+
 /// Atoms resolved once at startup; `0` means "not available", which degrades
 /// features (no UTF-8 titles, no close detection) instead of failing.
 #[derive(Debug, Clone, Copy)]
 struct Atoms {
     wm_name: u32,
     net_wm_name: u32,
+    /// Type of `_NET_WM_NAME` (UTF8_STRING); `WM_NAME` is Latin-1/STRING.
+    utf8_string: u32,
     wm_protocols: u32,
     delete_window: u32,
 }
@@ -173,6 +229,10 @@ pub enum X11BackendError {
     /// we cannot guarantee that only one WM tiles the screen, so startup stops.
     #[error("failed to manage the single-instance property on the root window: {0}")]
     SingleInstanceProperty(String),
+    /// The session token (which scopes window ids to one X server) could not
+    /// be read or written. Persistence is disabled, but the WM keeps running.
+    #[error("failed to establish the X session token: {0}")]
+    SessionToken(String),
 }
 
 /// Where the config lives, so the X11 side can reload it for a `Reload`
@@ -247,6 +307,13 @@ pub struct X11Backend {
     /// Read end of the wakeup socket pair, used for polling in the event loop.
     #[cfg(unix)]
     wakeup_reader: Option<Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>>,
+    /// Random token scoping window ids to this X server; `None` when no state
+    /// path could be configured.
+    session_token: Option<String>,
+    /// Background state writer, present when persistence is active.
+    persister: Option<Persister>,
+    /// State read at startup, waiting to be applied once the window scan ran.
+    pending_state: Option<PersistedState>,
 }
 
 impl X11Backend {
@@ -281,6 +348,7 @@ impl X11Backend {
                 // Core atoms need no interning; these two do.
                 wm_name: AtomEnum::WM_NAME.into(),
                 net_wm_name: 0,
+                utf8_string: 0,
                 wm_protocols: 0,
                 delete_window: 0,
             },
@@ -294,6 +362,9 @@ impl X11Backend {
             spawned: Vec::new(),
             wakeup: None,
             wakeup_reader: None,
+            session_token: None,
+            persister: None,
+            pending_state: None,
         };
         backend.resolve_atoms();
 
@@ -456,10 +527,248 @@ impl X11Backend {
         std::str::from_utf8(&reply.value).ok()?.trim().parse().ok()
     }
 
+    // -----------------------------------------------------------------------
+    // Crash recovery: session token, state file, startup takeover
+    // -----------------------------------------------------------------------
+
+    /// Prepare crash recovery with the state file at `path`.
+    ///
+    /// Establishes the X-session token on the root window, starts the
+    /// background writer and reads the persisted state (if any). A missing,
+    /// corrupt, oversized or foreign state file only logs a warning: the WM
+    /// always starts.
+    ///
+    /// Call after [`Self::subscribe`] and before
+    /// [`Self::adopt_existing_windows`].
+    pub fn prepare_persistence(&mut self, path: PathBuf) {
+        match self.claim_session_token() {
+            Ok(token) => self.session_token = Some(token),
+            Err(err) => {
+                // Without a token we cannot distinguish X sessions, so
+                // restoring would risk adopting foreign window ids. Disable
+                // persistence, keep the WM fully usable.
+                tracing::warn!(
+                    %err,
+                    "no X session token; crash recovery is disabled for this run"
+                );
+                return;
+            }
+        }
+
+        match Persister::start(path.clone()) {
+            Ok(persister) => self.persister = Some(persister),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "could not start the state writer; the WM keeps running without persistence"
+                );
+                return;
+            }
+        }
+
+        if let Some(state) = persist::load_or_quarantine(&path) {
+            if Some(state.session_token.as_str()) == self.session_token.as_deref() {
+                self.pending_state = Some(state);
+            } else {
+                // The file belongs to a different X server: the window ids in
+                // it are meaningless here. Keep it (the first state write
+                // replaces it) and start with fresh tiling.
+                tracing::info!(
+                    path = %path.display(),
+                    "persisted state belongs to a different X session; ignoring it"
+                );
+            }
+        }
+    }
+
+    /// Read the session token from the root window or create a fresh one.
+    ///
+    /// The property lives as long as the X server, which is exactly the scope
+    /// in which window ids are unique. A malformed or missing property is
+    /// replaced by a new random token.
+    fn claim_session_token(&self) -> Result<String, X11BackendError> {
+        let atom = self
+            .conn
+            .intern_atom(false, SESSION_TOKEN_ATOM_NAME.as_bytes())
+            .map_err(|err| X11BackendError::SessionToken(err.to_string()))?
+            .reply()
+            .map_err(|err| X11BackendError::SessionToken(err.to_string()))?
+            .atom;
+
+        if let Some(token) = self.read_root_string(atom)
+            && is_valid_session_token(&token)
+        {
+            tracing::debug!(token = %token, "using the existing X session token");
+            return Ok(token);
+        }
+
+        let token = generate_session_token();
+        self.conn
+            .change_property(
+                PropMode::REPLACE,
+                self.root,
+                atom,
+                AtomEnum::STRING,
+                8,
+                token.len() as u32,
+                token.as_bytes(),
+            )
+            .map_err(|err| X11BackendError::SessionToken(err.to_string()))?
+            .check()
+            .map_err(|err| X11BackendError::SessionToken(err.to_string()))?;
+        tracing::debug!(token = %token, "created a new X session token");
+        Ok(token)
+    }
+
+    /// Read a small string property from the root window.
+    fn read_root_string(&self, atom: u32) -> Option<String> {
+        let reply = self
+            .conn
+            .get_property(false, self.root, atom, AtomEnum::STRING, 0, 64)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 8 || reply.value.len() > 64 {
+            return None;
+        }
+        String::from_utf8(reply.value)
+            .ok()
+            .map(|text| text.trim().to_owned())
+    }
+
+    /// Take over the windows that already exist on the display.
+    ///
+    /// Must run **after** [`Self::subscribe`] installed `SUBSTRUCTURE_REDIRECT`:
+    /// a window mapped concurrently is then either in the scan or arrives as a
+    /// `MapRequest`, never in neither. Duplicates are harmless because
+    /// [`Session::manage`] is idempotent for an already managed window.
+    ///
+    /// With a matching snapshot, the saved tree is rebuilt for the windows
+    /// that still exist; unknown windows are inserted afterwards as normal new
+    /// windows. Without a usable snapshot, every existing window is tiled
+    /// fresh — this also covers "crashed before the state file was written".
+    pub fn adopt_existing_windows(&mut self) {
+        let children = match self.conn.query_tree(self.root) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply.children,
+                Err(err) => {
+                    tracing::warn!(%err, "startup window scan failed; no windows adopted");
+                    Vec::new()
+                }
+            },
+            Err(err) => {
+                tracing::warn!(%err, "startup window scan failed; no windows adopted");
+                Vec::new()
+            }
+        };
+
+        let mut scanned: Vec<(Window, String)> = Vec::new();
+        for window in children {
+            let attributes = match self
+                .conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            {
+                Some(attributes) => attributes,
+                // The window disappeared between QueryTree and the attribute
+                // request: perfectly normal during startup.
+                None => continue,
+            };
+            if attributes.map_state != MapState::VIEWABLE
+                || attributes.override_redirect
+                || attributes.class == WindowClass::INPUT_ONLY
+            {
+                continue;
+            }
+            let title = self.window_title(window).unwrap_or_default();
+            scanned.push((window, title));
+        }
+
+        let screen = self.sess().screen();
+        let existing: HashSet<WindowId> = scanned.iter().map(|(w, _)| WindowId(*w)).collect();
+
+        let pending = self.pending_state.take();
+        let restored = pending.and_then(|state| {
+            if Some(state.session_token.as_str()) != self.session_token.as_deref() {
+                return None;
+            }
+            match Tree::from_snapshot_with_windows(&state.tree, screen, &existing) {
+                Ok(tree) => Some(Session::restored(tree, state.next_orientation)),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "persisted tree could not be restored; tiling the existing windows fresh"
+                    );
+                    None
+                }
+            }
+        });
+
+        let mut session = match restored {
+            Some(session) => session,
+            None => Session::new(screen),
+        };
+        let restored_windows = session.managed_ids().len();
+
+        for (window, title) in &scanned {
+            if session.is_managed(*window) {
+                session.set_title(*window, title.clone());
+                continue;
+            }
+            if let Err(err) = session.manage(*window, title.clone()) {
+                tracing::warn!(window, %err, "could not adopt an existing window");
+            }
+        }
+
+        // Existing windows are mapped by definition, but mapping again is
+        // harmless and covers clients that were between map states during the
+        // scan. Requests are flushed explicitly below: the startup path does
+        // not pass through the event handler's flush.
+        for (window, _) in &scanned {
+            let _ = self.conn.map_window(*window);
+        }
+
+        *self.sess() = session;
+        self.apply_layout();
+        if let Err(err) = self.conn.flush() {
+            tracing::error!(%err, "failed to flush the restored layout to the X server");
+        }
+        tracing::info!(
+            scanned = scanned.len(),
+            restored = restored_windows,
+            managed = self.sess().managed_ids().len(),
+            "startup window takeover complete"
+        );
+    }
+
+    /// Snapshot the session and hand it to the background writer.
+    ///
+    /// Called after every change to the tree or focus (all of them funnel
+    /// through [`Self::apply_layout`]). Never blocks and never fails the event
+    /// loop; a disk problem is the writer thread's concern.
+    fn persist_state(&self) {
+        let (Some(persister), Some(token)) = (&self.persister, &self.session_token) else {
+            return;
+        };
+        let state = {
+            let session = self.sess();
+            PersistedState {
+                version: STATE_VERSION,
+                session_token: token.clone(),
+                next_orientation: session.next_orientation(),
+                tree: session.tree().snapshot(),
+            }
+        };
+        persister.request(state);
+    }
+
     /// Resolve the atoms that are not part of core X11. A failure here only
     /// degrades features; it is never fatal.
     fn resolve_atoms(&mut self) {
         self.atoms.net_wm_name = self.intern_atom("_NET_WM_NAME", true);
+        self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
         self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", true);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
     }
@@ -1419,16 +1728,19 @@ impl X11Backend {
     /// Read a window title: prefer `_NET_WM_NAME` (UTF-8), fall back to
     /// `WM_NAME` (Latin-1).
     fn window_title(&self, window: Window) -> Option<String> {
-        self.title_atom(self.atoms.net_wm_name, window)
-            .or_else(|| self.title_atom(self.atoms.wm_name, window))
+        self.title_atom(self.atoms.net_wm_name, self.atoms.utf8_string, window)
+            .or_else(|| self.title_atom(self.atoms.wm_name, u32::from(AtomEnum::STRING), window))
     }
 
-    fn title_atom(&self, atom: u32, window: Window) -> Option<String> {
+    fn title_atom(&self, atom: u32, type_atom: u32, window: Window) -> Option<String> {
         if atom == 0 {
             return None;
         }
+        // Request the concrete property type so `_NET_WM_NAME` (UTF8_STRING)
+        // is not filtered out by the server; 0 (ANY) would also work but can
+        // return unrelated large properties.
         self.conn
-            .get_property(false, window, atom, AtomEnum::STRING, 0, 4096)
+            .get_property(false, window, atom, type_atom, 0, 4096)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .and_then(|reply| String::from_utf8(reply.value).ok())
@@ -1466,5 +1778,8 @@ impl X11Backend {
                 .conn
                 .set_input_focus(InputFocus::POINTER_ROOT, focused, CURRENT_TIME);
         }
+        // Tree or focus changed: persist the new state. The call only hands
+        // the snapshot to the writer thread, so it cannot block the loop.
+        self.persist_state();
     }
 }

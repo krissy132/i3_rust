@@ -25,9 +25,9 @@ i3_neu/
 ├── AGENTS.md           # this file
 ├── crates/
 │   ├── config/         # config model (TOML), parser, validation, fallback logic
-│   ├── wm-core/        # display-server independent: window tree, split layout engine
+│   ├── wm-core/        # display-server independent: window tree, split layout engine, snapshots
 │   ├── protocol/       # IPC message types + (de)serialization
-│   ├── wm/             # binary: x11rb event loop, EWMH, XKB grabs, CLI
+│   ├── wm/             # binary: x11rb event loop, EWMH, XKB grabs, crash recovery, CLI
 │   └── gui/            # config editor app (egui/eframe)
 ```
 
@@ -35,7 +35,10 @@ i3_neu/
 
 - **`wm-core` knows nothing about X11.** No `x11rb` types, no I/O. The window tree
   is an arena: `Vec<Node>` with `u32` indices as node references. No
-  `Rc`/`RefCell`/lifetimes in the tree — index-based references only.
+  `Rc`/`RefCell`/lifetimes in the tree — index-based references only. `serde`
+  derives are allowed on snapshot types because serialization is pure data
+  transformation (no I/O); the snapshot format and its validation live here so
+  they are testable without a display.
 - **`config` is pure data + parsing + validation.** No I/O beyond reading/writing
   the config file through a caller-provided path. No display dependencies.
 - **`protocol` defines message types** (JSON over a Unix socket is the
@@ -45,7 +48,9 @@ i3_neu/
   reuse it. Types are `Serialize`/`Deserialize` and fully unit-testable on
   any platform; the socket layer compiles on Windows but is inert there.
 - **`wm`** is the only crate that talks to the display server and owns the event
-  loop. **`gui`** only talks to a running WM through IPC and edits the config file.
+  loop and the crash-recovery state file (format, atomic writes, background
+  writer, X-session token). **`gui`** only talks to a running WM through IPC
+  and edits the config file.
 - Dependencies flow one way: `gui`/`wm` → `config`/`protocol` → (nothing).
   `wm-core` and `config` must stay dependency-light.
 
@@ -80,6 +85,41 @@ action = { type = "spawn", command = "alacritty" }
 Source of truth is the text file (`~/.config/i3neu/config.toml` via the
 `directories` crate). The GUI and a text editor edit the same file.
 
+## State file (crash recovery)
+
+The window tree (structure, split ratios, focus) and the session policy state
+(`next_orientation`) are persisted on every layout change:
+
+- Path: `~/.local/state/i3neu/state.json` (`ProjectDirs::state_dir()`, falling
+  back to `data_local_dir()`), overridable with `--state` or
+  `$I3NEU_STATE_PATH`. Tests always pass `--state` so they never touch a real
+  home directory.
+- Format: versioned JSON `{ version, session_token, next_orientation, tree }`.
+  The tree snapshot is a flat arena with tagged nodes (`leaf`/`split`) and its
+  own `SNAPSHOT_VERSION`. Rects and the screen area are **not** persisted;
+  they are derived from the current screen on restore.
+- Restore only happens on the **same X server**: a random `_I3NEU_SESSION_TOKEN`
+  property on the root window scopes window ids to one server lifetime. A state
+  file with a different token belongs to another server and is ignored (fresh
+  tiling).
+- Restoring keeps only windows that still exist (viewable, non-override-redirect
+  top-levels found by `QueryTree` after `SubstructureRedirect` is installed),
+  collapses now-empty splits and falls back to the first surviving window if the
+  focused one disappeared. Unknown windows are inserted as normal new windows.
+- Writes are asynchronous and coalesced (latest wins) on a dedicated thread:
+  the event loop never blocks on disk. The temp file is `fsync`ed and
+  `rename`d into place with mode `0600`; the target is always either the old or
+  the new complete file.
+- Persistence is never fatal: a missing/corrupt/oversized/foreign file starts an
+  empty session with a warning, and corrupt files are moved to
+  `state.json.corrupt`. A failed write is logged (once per failure streak) and
+  the WM keeps running.
+
+Known limitation: there is no controlled restart/shutdown IPC command yet, so
+the last state is flushed on a normal process exit (drop) or written by the
+asynchronous writer shortly after a change. After `kill -9`, restoration uses
+whatever complete state had been written before the kill.
+
 ### Key names and keybindings
 
 There is exactly **one** key-name → keysym table: `crates/config/src/keysym.rs`
@@ -100,14 +140,14 @@ Pinned in the workspace `Cargo.toml`; verified against crates.io on 2026-12-09.
 |---|---|---|
 | `x11rb` | 0.14.0 | X11 protocol (pure Rust, no libX11/XCB at runtime) |
 | `libc` | 0.2.191 | `poll(2)` in the event loop (X11 fd + IPC wakeup socket) |
-| `serde` | 1.0.230 | serialization |
-| `serde_json` | 1.0.157 | IPC messages |
+| `serde` | 1.0.230 | serialization (snapshots, state file, IPC) |
+| `serde_json` | 1.0.157 | IPC messages + state file |
 | `toml` | 1.2.3 | config parsing |
 | `thiserror` | 2.0.21 | error types |
 | `clap` | 4.6.10 | CLI |
 | `egui` / `eframe` | 0.38.0 | GUI |
 | `tracing` / `tracing-subscriber` | 0.1.44 / 0.3.23 | logging |
-| `directories` | 6.0.0 | XDG config paths |
+| `directories` | 6.0.0 | XDG config and state paths |
 | `proptest` | 1.12.0 | property tests |
 
 Note: `egui`/`eframe` are the planned GUI stack (phase 3). They are **not**
@@ -146,11 +186,18 @@ an incomplete run.
 
 - Unit tests in every crate; write them first (red), then implement (green).
 - Property tests (proptest) for config validation and layout invariants
-  (e.g. no window loses its geometry, no cycles in the tree).
+  (e.g. no window loses its geometry, no cycles in the tree). Snapshot
+  roundtrips and missing-window recovery are property-tested in `wm-core`.
 - Fuzzing (`cargo-fuzz`) on the TOML parser and config validation (nightly tool).
 - Integration tests under Xvfb (not available on the Windows dev box; the `wm`
   crate must still `cargo check`/`clippy` cleanly there — and the X11 tests
   must only ever *skip* there, never on a supported platform).
+- Crash recovery is tested end-to-end against a real Xvfb: real windows are
+  tiled, the WM is `kill -9`ed, and a new WM must restore structure, ratios
+  and focus on the same server (`crates/wm/tests/persistence.rs`). Corrupt,
+  foreign-token and unwritable state files are covered there and in
+  `robustness.rs`; state-file atomicity, size limits and quarantine are unit-
+  tested in `crates/wm/src/persist.rs`.
 - Keybindings are tested end-to-end with **real key presses**: the XTEST
   extension injects them into a real Xvfb, the real WM binary is grabbed on
   the root window, and the test verifies the effect over X11 or on the

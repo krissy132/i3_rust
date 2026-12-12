@@ -8,6 +8,10 @@ repository.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+# Derive-only: snapshots are serializable so the WM can persist them. This
+# crate stays free of I/O and X11; serde itself does no I/O.
+serde = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = { workspace = true }
