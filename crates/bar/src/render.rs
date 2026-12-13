@@ -1,17 +1,18 @@
 //! Rendering for the status bar using fontdue for UTF-8 text rendering.
 
 use anyhow::{Context, Result};
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, LineMetrics};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, trace, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConnectionExt, GC, Gcontext, ImageFormat, Pixmap, Rectangle,
+    ChangeWindowAttributesAux, ConnectionExt, GC, Gcontext, ImageFormat, ImageOrder, Pixmap,
+    VisualClass, Visualtype,
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::config::BarConfig;
+use crate::config::{BarConfig, BarPadding};
 use crate::modules::ModuleOutput;
 
 /// A cached glyph bitmap.
@@ -31,6 +32,103 @@ struct GlyphCache {
     advance: i32,
     /// Glyph bitmap data (alpha values, 8 bits per pixel), top-to-bottom, left-to-right.
     bitmap: Vec<u8>,
+}
+
+/// The channel masks of the X11 visual used by the bar window.
+#[derive(Clone, Copy, Debug)]
+struct VisualMasks {
+    red: u32,
+    green: u32,
+    blue: u32,
+}
+
+impl VisualMasks {
+    /// Read and validate the RGB masks advertised by an X11 visual.
+    fn from_visual(visual: &Visualtype) -> Result<Self> {
+        if visual.class != VisualClass::TRUE_COLOR {
+            anyhow::bail!(
+                "Unsupported X11 visual class {:?}; the bar requires a TrueColor visual",
+                visual.class
+            );
+        }
+
+        let masks = Self {
+            red: visual.red_mask,
+            green: visual.green_mask,
+            blue: visual.blue_mask,
+        };
+
+        for (name, mask) in [
+            ("red", masks.red),
+            ("green", masks.green),
+            ("blue", masks.blue),
+        ] {
+            if mask == 0 {
+                anyhow::bail!("X11 visual has an empty {} mask", name);
+            }
+            if Self::mask_layout(mask).is_none() {
+                anyhow::bail!("X11 visual has a non-contiguous {} mask: {:#x}", name, mask);
+            }
+        }
+
+        if masks.red & masks.green != 0
+            || masks.red & masks.blue != 0
+            || masks.green & masks.blue != 0
+        {
+            anyhow::bail!("X11 visual has overlapping RGB masks");
+        }
+
+        Ok(masks)
+    }
+
+    /// Return the shift and width of a contiguous, non-zero mask.
+    fn mask_layout(mask: u32) -> Option<(u32, u32)> {
+        if mask == 0 {
+            return None;
+        }
+
+        let shift = mask.trailing_zeros();
+        let width = mask.count_ones();
+        let width_mask = if width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+
+        (mask == width_mask << shift).then_some((shift, width))
+    }
+
+    /// Encode an internal 0xRRGGBB value according to the visual's masks.
+    fn encode_rgb(self, rgb: u32) -> u32 {
+        let red = ((rgb >> 16) & 0xFF) as u8;
+        let green = ((rgb >> 8) & 0xFF) as u8;
+        let blue = (rgb & 0xFF) as u8;
+
+        Self::encode_component(red, self.red)
+            | Self::encode_component(green, self.green)
+            | Self::encode_component(blue, self.blue)
+    }
+
+    /// Scale an 8-bit color component to the width of a visual mask.
+    fn encode_component(component: u8, mask: u32) -> u32 {
+        let (shift, width) = Self::mask_layout(mask).unwrap_or((0, 0));
+        let maximum = if width == 32 {
+            u32::MAX
+        } else {
+            (1u32 << width) - 1
+        };
+        let scaled = ((u64::from(component) * u64::from(maximum) + 127) / 255) as u32;
+        scaled << shift
+    }
+}
+
+/// Statistics collected while rasterizing the glyphs of one render pass.
+#[derive(Debug, Default)]
+struct RenderStats {
+    /// Largest glyph coverage value seen in this render pass.
+    max_alpha: u8,
+    /// Number of rendered glyphs with a non-empty coverage bitmap.
+    non_empty_glyphs: usize,
 }
 
 /// Renderer for the status bar using fontdue for UTF-8 text rendering.
@@ -57,8 +155,12 @@ pub struct BarRenderer {
     fg_rgb: u32,
     /// Pixmap for double-buffered rendering.
     pixmap: Option<Pixmap>,
-    /// Image buffer for rendering (RGB24, native byte order).
+    /// Image buffer for rendering (packed 0xRRGGBB values).
     image_buffer: Vec<u32>,
+    /// Depth of the bar window and backing pixmap.
+    depth: u8,
+    /// RGB masks of the visual used by the bar window.
+    visual_masks: VisualMasks,
     /// Screen number for multi-monitor setups.
     screen_num: usize,
 }
@@ -70,8 +172,8 @@ impl BarRenderer {
         conn: Arc<RustConnection>,
         window: x11rb::protocol::xproto::Window,
         colormap: x11rb::protocol::xproto::Colormap,
-        _visual: x11rb::protocol::xproto::Visualid,
-        _depth: u8,
+        visual: x11rb::protocol::xproto::Visualid,
+        depth: u8,
         config: BarConfig,
         initial_width: u32,
         initial_height: u32,
@@ -104,16 +206,37 @@ impl BarRenderer {
         let font = Font::from_bytes(font_data, FontSettings::default())
             .map_err(|e| anyhow::anyhow!("Failed to load font: {}", e))?;
 
-        // Create pixmap for double-buffered rendering using the correct screen
+        // Create pixmap for double-buffered rendering using the correct screen.
         let pixmap = conn.generate_id()?;
         let screen_info = conn
             .setup()
             .roots
             .get(screen_num)
             .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", screen_num))?;
-        let screen_depth = screen_info.root_depth;
+        if screen_info.root_depth != depth {
+            anyhow::bail!(
+                "Bar depth {} does not match screen depth {}",
+                depth,
+                screen_info.root_depth
+            );
+        }
+        if screen_info.root_visual != visual {
+            anyhow::bail!(
+                "Bar visual {:?} does not match root visual {:?}",
+                visual,
+                screen_info.root_visual
+            );
+        }
+        let visual_info = screen_info
+            .allowed_depths
+            .iter()
+            .filter(|allowed_depth| allowed_depth.depth == depth)
+            .flat_map(|allowed_depth| &allowed_depth.visuals)
+            .find(|candidate| candidate.visual_id == visual)
+            .ok_or_else(|| anyhow::anyhow!("X11 visual {:?} not found in screen setup", visual))?;
+        let visual_masks = VisualMasks::from_visual(visual_info)?;
         conn.create_pixmap(
-            screen_depth,
+            depth,
             pixmap,
             window,
             initial_width as u16,
@@ -121,7 +244,7 @@ impl BarRenderer {
         )?
         .check()?;
 
-        // Image buffer for rendering (RGB24 packed in u32) - uses RGB values
+        // Image buffer for rendering (packed 0xRRGGBB values).
         let image_buffer = vec![bg_rgb; (initial_width * initial_height) as usize];
         let font_size = config.font_size as f64;
 
@@ -141,6 +264,8 @@ impl BarRenderer {
             fg_rgb,
             pixmap: Some(pixmap),
             image_buffer,
+            depth,
+            visual_masks,
             screen_num,
         })
     }
@@ -247,12 +372,19 @@ impl BarRenderer {
         x: i32,
         baseline_y: i32,
         color: u32,
+        stats: &mut RenderStats,
     ) -> Result<i32> {
         let mut cursor_x = x;
 
         for ch in text.chars() {
             // Clone glyph data to avoid borrow checker issues
             let glyph = self.get_glyph(ch)?.clone();
+
+            if !glyph.bitmap.is_empty() {
+                stats.non_empty_glyphs += 1;
+            }
+            let glyph_max_alpha = glyph.bitmap.iter().copied().max().unwrap_or(0);
+            stats.max_alpha = stats.max_alpha.max(glyph_max_alpha);
 
             // Calculate glyph position:
             // fontdue's bitmap is top-to-bottom. The top of the bitmap corresponds to ymax.
@@ -372,6 +504,22 @@ impl BarRenderer {
         Ok(())
     }
 
+    /// Calculate the vertical baseline for the font's line box.
+    ///
+    /// Fontdue uses a positive ascent and a negative descent. With that sign
+    /// convention, centering the line box in the available area yields
+    /// `(available_height + ascent + descent) / 2.0` as the baseline offset.
+    fn calculate_baseline(height: u32, padding: &BarPadding, metrics: Option<&LineMetrics>) -> i32 {
+        let available_height = height as f32 - padding.top as f32 - padding.bottom as f32;
+
+        match metrics {
+            Some(metrics) => (padding.top as f32
+                + (available_height + metrics.ascent + metrics.descent) / 2.0)
+                .round() as i32,
+            None => (padding.top as f32 + available_height / 2.0).round() as i32,
+        }
+    }
+
     /// Render the bar with current module outputs.
     pub fn render(&mut self, modules: &HashMap<String, ModuleOutput>) -> Result<()> {
         if self.width == 0 || self.height == 0 {
@@ -381,44 +529,31 @@ impl BarRenderer {
         // Clear image buffer with background color (RGB value)
         self.image_buffer.fill(self.bg_rgb);
 
-        // Calculate baseline: center vertically in the available space (height - padding),
-        // accounting for font ascent and descent.
-        // fontdue: ascent = ymax (positive), descent = -ymin (positive).
-        // Total line height = ascent + descent.
-        // Baseline from top of available space = (available_height + ascent - descent) / 2.
-        // Baseline from top of bar = padding.top + that.
         let metrics = self.font.horizontal_line_metrics(self.font_size as f32);
-        let baseline_y = if let Some(m) = metrics {
-            let available_height = self.height as i32
-                - self.config.padding.top as i32
-                - self.config.padding.bottom as i32;
-            let baseline_from_top = self.config.padding.top as i32
-                + (available_height + m.ascent as i32 - m.descent as i32) / 2;
+        let baseline_y =
+            Self::calculate_baseline(self.height, &self.config.padding, metrics.as_ref());
+        if let Some(metrics) = metrics {
+            let available_height = self.height as f32
+                - self.config.padding.top as f32
+                - self.config.padding.bottom as f32;
             debug!(
                 "Font metrics: ascent={}, descent={}, line_height={}, available_height={}, baseline_y={}",
-                m.ascent,
-                m.descent,
-                m.ascent + m.descent,
+                metrics.ascent,
+                metrics.descent,
+                metrics.ascent - metrics.descent,
                 available_height,
-                baseline_from_top
+                baseline_y
             );
-            baseline_from_top
         } else {
-            // Fallback: center in available space
-            let fallback = self.config.padding.top as i32
-                + (self.height as i32
-                    - self.config.padding.top as i32
-                    - self.config.padding.bottom as i32)
-                    / 2;
             warn!(
                 "No font metrics available, using fallback baseline_y={}",
-                fallback
+                baseline_y
             );
-            fallback
-        };
+        }
 
         // Render modules in order
         let mut x = self.config.padding.left as i32;
+        let mut stats = RenderStats::default();
 
         // Collect module names to avoid borrow checker issues
         let module_names: Vec<String> = self
@@ -449,8 +584,13 @@ impl BarRenderer {
                     .unwrap_or(self.fg_rgb);
 
                 // Render text to buffer
-                let text_width =
-                    self.render_text_to_buffer(&output.text, x, baseline_y, text_color)?;
+                let text_width = self.render_text_to_buffer(
+                    &output.text,
+                    x,
+                    baseline_y,
+                    text_color,
+                    &mut stats,
+                )?;
 
                 trace!(
                     "Module '{}' rendered at x={}, width={}, next_x={}",
@@ -469,6 +609,28 @@ impl BarRenderer {
 
         // Upload buffer to pixmap and copy to window
         self.upload_and_present()?;
+
+        let changed_pixels = self
+            .image_buffer
+            .iter()
+            .filter(|&&pixel| pixel != self.bg_rgb)
+            .count();
+        let min_pixel = self
+            .image_buffer
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(self.bg_rgb);
+        let max_pixel = self
+            .image_buffer
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.bg_rgb);
+        debug!(
+            "Render summary: max_alpha={}, non_empty_glyphs={}, changed_pixels={}, min_pixel={:#010x}, max_pixel={:#010x}",
+            stats.max_alpha, stats.non_empty_glyphs, changed_pixels, min_pixel, max_pixel
+        );
 
         Ok(())
     }
@@ -493,41 +655,41 @@ impl BarRenderer {
 
         let width = self.width as u16;
         let height = self.height as u16;
-        let screen_info = self
-            .conn
-            .setup()
-            .roots
-            .get(self.screen_num)
-            .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", self.screen_num))?;
-        let depth = screen_info.root_depth;
+        let depth = self.depth;
         let server_byte_order = self.conn.setup().image_byte_order;
 
-        // Find the pixmap format for this depth to get the correct bits_per_pixel
+        // Find the pixmap format for this depth to get the correct bits_per_pixel.
         let format = self
             .conn
             .setup()
             .pixmap_formats
             .iter()
-            .find(|f| f.depth == depth)
+            .find(|format| format.depth == depth)
             .ok_or_else(|| anyhow::anyhow!("No pixmap format for depth {}", depth))?;
         let bits_per_pixel = format.bits_per_pixel as u32;
-        let scanline_pad = format.scanline_pad as u32;
+        let scanline_pad_bits = format.scanline_pad as u32;
 
         debug!(
-            "Pixmap format for depth {}: bits_per_pixel={}, scanline_pad={}, server_byte_order={:?}",
-            depth, bits_per_pixel, scanline_pad, server_byte_order
+            "Pixmap format for depth {}: bits_per_pixel={}, scanline_pad_bits={}, server_byte_order={:?}, red_mask={:#x}, green_mask={:#x}, blue_mask={:#x}",
+            depth,
+            bits_per_pixel,
+            scanline_pad_bits,
+            server_byte_order,
+            self.visual_masks.red,
+            self.visual_masks.green,
+            self.visual_masks.blue
         );
 
-        // Convert our internal RGB24 buffer (u32 with 0xRRGGBB) to the format expected by X11
-        // for the given depth, bits_per_pixel, and server byte order.
-        // ZPixmap format uses the bits_per_pixel from the pixmap format.
-        let data = self.convert_buffer_to_x11_format(
+        // Convert the internal 0xRRGGBB buffer to the visual's actual pixel layout.
+        let data = Self::convert_buffer_to_x11_format(
+            &self.image_buffer,
             width as usize,
             height as usize,
             bits_per_pixel,
-            scanline_pad,
+            scanline_pad_bits,
             server_byte_order,
-        );
+            self.visual_masks,
+        )?;
 
         // Put image to pixmap
         let gc = self.gc;
@@ -541,24 +703,15 @@ impl BarRenderer {
                 0,
                 0,
                 0,
-                depth as u8,
+                depth,
                 &data,
             )?
             .check()?;
 
-        // Copy pixmap to window
+        // Copy pixmap to window. X11's argument order is source X/Y,
+        // destination X/Y, width, height.
         self.conn
-            .copy_area(
-                pixmap,
-                self.window,
-                gc,
-                0,
-                0,
-                width as i16,
-                height as i16,
-                0,
-                0,
-            )?
+            .copy_area(pixmap, self.window, gc, 0, 0, 0, 0, width, height)?
             .check()?;
 
         self.conn.flush()?;
@@ -567,97 +720,91 @@ impl BarRenderer {
 
     /// Convert the internal image buffer to X11 ZPixmap format.
     fn convert_buffer_to_x11_format(
-        &self,
+        pixels: &[u32],
         width: usize,
         height: usize,
         bits_per_pixel: u32,
-        scanline_pad: u32,
-        server_byte_order: x11rb::protocol::xproto::ImageOrder,
-    ) -> Vec<u8> {
-        let bytes_per_pixel = bits_per_pixel / 8;
-        let scanline_bytes = width * bytes_per_pixel as usize;
-        let padded_scanline_bytes =
-            scanline_bytes.div_ceil(scanline_pad as usize) * scanline_pad as usize;
-        let mut data = Vec::with_capacity(padded_scanline_bytes * height);
+        scanline_pad_bits: u32,
+        server_byte_order: ImageOrder,
+        visual_masks: VisualMasks,
+    ) -> Result<Vec<u8>> {
+        if !matches!(bits_per_pixel, 8 | 16 | 24 | 32) {
+            anyhow::bail!("Unsupported X11 bits_per_pixel: {}", bits_per_pixel);
+        }
+        if !matches!(scanline_pad_bits, 8 | 16 | 32) {
+            anyhow::bail!(
+                "Unsupported X11 scanline padding: {} bits",
+                scanline_pad_bits
+            );
+        }
 
-        // Our internal format: u32 with 0xRRGGBB (alpha is ignored/assumed 0xFF)
-        // Extract R, G, B components once
-        let pixels_rgb: Vec<(u8, u8, u8)> = self
-            .image_buffer
-            .iter()
-            .map(|&p| {
-                (
-                    ((p >> 16) & 0xFF) as u8,
-                    ((p >> 8) & 0xFF) as u8,
-                    (p & 0xFF) as u8,
-                )
-            })
-            .collect();
+        let required_pixels = width
+            .checked_mul(height)
+            .ok_or_else(|| anyhow::anyhow!("Image dimensions overflow"))?;
+        if pixels.len() < required_pixels {
+            anyhow::bail!(
+                "Image buffer has {} pixels, but {} are required",
+                pixels.len(),
+                required_pixels
+            );
+        }
 
-        let is_lsb_first = matches!(
-            server_byte_order,
-            x11rb::protocol::xproto::ImageOrder::LSB_FIRST
-        );
+        // X11 specifies scanline_pad in bits. Round the complete scanline up
+        // to that boundary before converting it to a byte stride.
+        let scanline_bits = width
+            .checked_mul(bits_per_pixel as usize)
+            .ok_or_else(|| anyhow::anyhow!("Scanline size overflow"))?;
+        let padded_scanline_bits =
+            scanline_bits.div_ceil(scanline_pad_bits as usize) * scanline_pad_bits as usize;
+        let stride_bytes = padded_scanline_bits / 8;
+        let data_length = stride_bytes
+            .checked_mul(height)
+            .ok_or_else(|| anyhow::anyhow!("Image data size overflow"))?;
+        let mut data = vec![0u8; data_length];
+        let bytes_per_pixel = (bits_per_pixel / 8) as usize;
 
         for py in 0..height {
+            let row_start = py * stride_bytes;
             for px in 0..width {
-                let idx = py * width + px;
-                let (r, g, b) = if idx < pixels_rgb.len() {
-                    pixels_rgb[idx]
-                } else {
-                    // Background color
-                    let bg = self.bg_pixel;
-                    (
-                        ((bg >> 16) & 0xFF) as u8,
-                        ((bg >> 8) & 0xFF) as u8,
-                        (bg & 0xFF) as u8,
-                    )
-                };
+                let pixel_index = py * width + px;
+                let rgb = pixels.get(pixel_index).copied().unwrap_or(0);
+                let pixel = visual_masks.encode_rgb(rgb);
+                let offset = row_start + px * bytes_per_pixel;
 
-                if bits_per_pixel == 24 {
-                    // 24-bit: 3 bytes per pixel (R, G, B order for MSBFirst, B, G, R for LSBFirst)
-                    // Note: For 24-bit, byte order doesn't affect per-pixel component order
-                    // since each component is 1 byte. The component order is determined by
-                    // the visual's masks, which we can't easily query. We assume RGB order.
-                    data.push(r);
-                    data.push(g);
-                    data.push(b);
-                } else if bits_per_pixel == 32 {
-                    // 32-bit: 4 bytes per pixel. Byte order matters for the 32-bit word.
-                    // Common formats:
-                    // - LSBFirst (little endian): BGRA (blue in lowest byte)
-                    // - MSBFirst (big endian): ARGB (alpha in highest byte)
-                    let a = 0xFFu8;
-                    if is_lsb_first {
-                        // LSBFirst: least significant byte first -> BGRA
-                        data.push(b);
-                        data.push(g);
-                        data.push(r);
-                        data.push(a);
-                    } else {
-                        // MSBFirst: most significant byte first -> ARGB
-                        data.push(a);
-                        data.push(r);
-                        data.push(g);
-                        data.push(b);
+                match (bits_per_pixel, server_byte_order) {
+                    (8, _) => data[offset] = pixel as u8,
+                    (16, ImageOrder::LSB_FIRST) => {
+                        data[offset] = pixel as u8;
+                        data[offset + 1] = (pixel >> 8) as u8;
                     }
-                } else {
-                    // Fallback: use native byte order for the pixel value
-                    let pixel = if idx < self.image_buffer.len() {
-                        self.image_buffer[idx]
-                    } else {
-                        self.bg_pixel
-                    };
-                    data.extend(pixel.to_ne_bytes());
+                    (16, ImageOrder::MSB_FIRST) => {
+                        data[offset] = (pixel >> 8) as u8;
+                        data[offset + 1] = pixel as u8;
+                    }
+                    (24, ImageOrder::LSB_FIRST) => {
+                        data[offset] = pixel as u8;
+                        data[offset + 1] = (pixel >> 8) as u8;
+                        data[offset + 2] = (pixel >> 16) as u8;
+                    }
+                    (24, ImageOrder::MSB_FIRST) => {
+                        data[offset] = (pixel >> 16) as u8;
+                        data[offset + 1] = (pixel >> 8) as u8;
+                        data[offset + 2] = pixel as u8;
+                    }
+                    (32, ImageOrder::LSB_FIRST) => {
+                        data[offset..offset + 4].copy_from_slice(&pixel.to_le_bytes())
+                    }
+                    (32, ImageOrder::MSB_FIRST) => {
+                        data[offset..offset + 4].copy_from_slice(&pixel.to_be_bytes())
+                    }
+                    _ => anyhow::bail!("Unsupported X11 image byte order: {:?}", server_byte_order),
                 }
             }
-            // Pad scanline to scanline_pad boundary
-            let used = width * bytes_per_pixel as usize;
-            if padded_scanline_bytes > used {
-                data.extend(std::iter::repeat_n(0, padded_scanline_bytes - used));
-            }
+            // Bytes between the end of the last pixel and the next scanline
+            // remain zero, as required for scanline padding.
         }
-        data
+
+        Ok(data)
     }
 }
 
@@ -683,6 +830,88 @@ mod tests {
         assert_eq!(BarRenderer::parse_color_str("#ff0000").unwrap(), 0xff0000);
         assert_eq!(BarRenderer::parse_color_str("#00ff00").unwrap(), 0x00ff00);
         assert_eq!(BarRenderer::parse_color_str("#0000ff").unwrap(), 0x0000ff);
+    }
+
+    #[test]
+    fn test_x11_conversion_uses_visual_masks() {
+        // This visual stores red in the low byte and blue in the high byte.
+        let masks = VisualMasks {
+            red: 0x0000FF,
+            green: 0x00FF00,
+            blue: 0xFF0000,
+        };
+        let data = BarRenderer::convert_buffer_to_x11_format(
+            &[0x112233],
+            1,
+            1,
+            24,
+            32,
+            ImageOrder::LSB_FIRST,
+            masks,
+        )
+        .unwrap();
+
+        assert_eq!(&data[..3], &[0x11, 0x22, 0x33]);
+        assert_eq!(data[3], 0, "scanline padding must be zero");
+    }
+
+    #[test]
+    fn test_x11_conversion_respects_server_byte_order() {
+        let masks = VisualMasks {
+            red: 0xFF0000,
+            green: 0x00FF00,
+            blue: 0x0000FF,
+        };
+        let lsb = BarRenderer::convert_buffer_to_x11_format(
+            &[0x112233],
+            1,
+            1,
+            32,
+            32,
+            ImageOrder::LSB_FIRST,
+            masks,
+        )
+        .unwrap();
+        let msb = BarRenderer::convert_buffer_to_x11_format(
+            &[0x112233],
+            1,
+            1,
+            32,
+            32,
+            ImageOrder::MSB_FIRST,
+            masks,
+        )
+        .unwrap();
+
+        assert_eq!(&lsb[..4], &[0x33, 0x22, 0x11, 0x00]);
+        assert_eq!(&msb[..4], &[0x00, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn test_x11_conversion_treats_scanline_pad_as_bits() {
+        let masks = VisualMasks {
+            red: 0xFF0000,
+            green: 0x00FF00,
+            blue: 0x0000FF,
+        };
+        let pixels = vec![0x112233; 6];
+        let data = BarRenderer::convert_buffer_to_x11_format(
+            &pixels,
+            3,
+            2,
+            24,
+            32,
+            ImageOrder::LSB_FIRST,
+            masks,
+        )
+        .unwrap();
+
+        // Three 24-bit pixels occupy 72 bits and are padded to 96 bits (12 bytes).
+        assert_eq!(data.len(), 24);
+        assert_eq!(&data[0..3], &[0x33, 0x22, 0x11]);
+        assert_eq!(&data[9..12], &[0, 0, 0]);
+        assert_eq!(&data[12..15], &[0x33, 0x22, 0x11]);
+        assert_eq!(&data[21..24], &[0, 0, 0]);
     }
 
     #[test]
@@ -920,7 +1149,7 @@ mod tests {
         );
     }
 
-    /// Test that the baseline calculation centers text vertically with padding.
+    /// Test that the baseline calculation centers the actual font line box.
     #[test]
     fn test_baseline_calculation() {
         let font_dirs = ["/usr/share/fonts", "/usr/local/share/fonts"];
@@ -951,46 +1180,34 @@ mod tests {
         let font_data = std::fs::read(&font_path).expect("should read font file");
         let font = Font::from_bytes(font_data, FontSettings::default()).expect("should load font");
 
-        let font_size = 12.0;
         let metrics = font
-            .horizontal_line_metrics(font_size as f32)
+            .horizontal_line_metrics(12.0)
             .expect("should have metrics");
-        println!(
-            "Font metrics: ascent={}, descent={}, line_gap={}",
-            metrics.ascent, metrics.descent, metrics.line_gap
-        );
+        assert!(metrics.ascent > 0.0, "fontdue ascent must be positive");
+        assert!(metrics.descent < 0.0, "fontdue descent must be negative");
 
-        // Simulate bar dimensions
         let bar_height = 28;
-        let padding_top = 2;
-        let padding_bottom = 2;
-        let available_height = bar_height - padding_top - padding_bottom; // 24
+        let padding = BarPadding {
+            left: 8,
+            right: 8,
+            top: 2,
+            bottom: 2,
+        };
+        let baseline_y = BarRenderer::calculate_baseline(bar_height, &padding, Some(&metrics));
 
-        // Baseline formula: padding_top + (available_height + ascent - descent) / 2
-        let baseline_y = padding_top as i32
-            + (available_height as i32 + metrics.ascent as i32 - metrics.descent as i32) / 2;
+        // Derive the line box from the returned baseline and fontdue's actual
+        // metrics. This checks the resulting position instead of repeating the
+        // baseline formula in the test.
+        let line_box_top = baseline_y as f32 - metrics.ascent;
+        let line_box_bottom = baseline_y as f32 - metrics.descent;
+        let line_box_center = (line_box_top + line_box_bottom) / 2.0;
+        let available_center = (padding.top as f32 + (bar_height - padding.bottom) as f32) / 2.0;
 
-        println!(
-            "Bar: height={}, padding_top={}, padding_bottom={}",
-            bar_height, padding_top, padding_bottom
-        );
-        println!("Available height: {}", available_height);
-        println!("Baseline y: {}", baseline_y);
-
-        // Verify the text is roughly centered:
-        // Top of text (ascent above baseline) = baseline_y - ascent
-        // Bottom of text (descent below baseline) = baseline_y + descent
-        // Center of text = (top + bottom) / 2 = baseline_y + (descent - ascent) / 2
-        // Center of available space = padding_top + available_height / 2
-        // These should be equal:
-        //   baseline_y + (descent - ascent) / 2 = padding_top + available_height / 2
-        //   baseline_y = padding_top + available_height / 2 + (ascent - descent) / 2
-        //   baseline_y = padding_top + (available_height + ascent - descent) / 2 ✓
-        let text_center = baseline_y + (metrics.descent as i32 - metrics.ascent as i32) / 2;
-        let space_center = padding_top as i32 + available_height as i32 / 2;
         assert!(
-            (text_center - space_center).abs() <= 1,
-            "Text should be centered (off by at most 1 pixel due to integer division)"
+            (line_box_center - available_center).abs() <= 1.0,
+            "font line box center {line_box_center} is not centered in {available_center} (baseline={baseline_y}, ascent={}, descent={})",
+            metrics.ascent,
+            metrics.descent
         );
     }
 }
