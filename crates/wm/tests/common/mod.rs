@@ -31,9 +31,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, MapState,
-    PropMode, Window, WindowClass,
+use x11rb::protocol::{
+    Event,
+    xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ConnectionExt, CreateWindowAux, EventMask, MapState,
+        PropMode, Window, WindowClass,
+    },
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -1462,6 +1465,42 @@ impl Client {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    /// Create a window that tracks button press events.
+    /// Returns the window ID. The caller must select BUTTON_PRESS event mask
+    /// and map the window. After a click, call `wait_for_button_press`
+    /// to verify the event was delivered.
+    pub fn create_click_tracker(&self, title: &str) -> Window {
+        let win = self.create_window(title, false);
+        // Select ButtonPress and ButtonRelease events
+        self.change_event_mask(win, EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+        win
+    }
+
+    /// Wait for a ButtonPress event on the given window.
+    /// Returns true if received within timeout.
+    pub fn wait_for_button_press(&self, win: Window, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            // Try to read the next event without blocking
+            if let Ok(Some(event)) = self.conn.poll_for_event() {
+                match event {
+                    Event::ButtonPress(press) if press.event == win => {
+                        return true;
+                    }
+                    Event::ButtonRelease(release) if release.event == win => {
+                        // Button release is also good enough - means press was delivered
+                        return true;
+                    }
+                    _ => {
+                        // Ignore other events
+                    }
+                }
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        false
     }
 }
 

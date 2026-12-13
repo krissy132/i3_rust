@@ -1857,17 +1857,24 @@ action = { type = "spawn", command = "xterm" }
         return;
     };
 
-    // Create a window with a distinct title so we can identify it
-    let win = env.client.create_window("click-through", false);
+    // Create a click-tracking window
+    let win = env.client.create_click_tracker("click-through");
     env.client.map_window(win);
     env.client.wait_tiled(win);
     env.client.wait_focus(win);
 
-    // The window should receive the click event (we can't easily verify the
-    // application handled it without more complex setup, but we can verify
-    // the WM doesn't block it and the window stays focused)
+    // Click on the window using XTEST
     common::click_on_window(&env.client, win);
-    std::thread::sleep(common::POLL_INTERVAL * 5);
+
+    // Verify the button press event was actually delivered to the window
+    // This proves the WM's ReplayPointer passes the event through to the application
+    let click_received = env
+        .client
+        .wait_for_button_press(win, common::STARTUP_TIMEOUT);
+    assert!(
+        click_received,
+        "ButtonPress event was not delivered to the window - WM may be blocking it"
+    );
 
     // Window should still be focused and managed
     assert_eq!(env.client.get_input_focus(), Some(win));
@@ -1887,6 +1894,14 @@ fn move_window_left_right_in_horizontal_split() {
 command = "xterm"
 
 [[keybinding]]
+keys = "{mod}+Left"
+action = { type = "focus", direction = "left" }
+
+[[keybinding]]
+keys = "{mod}+Right"
+action = { type = "focus", direction = "right" }
+
+[[keybinding]]
 keys = "{mod}+Shift+Left"
 action = { type = "move", direction = "left" }
 
@@ -1901,6 +1916,7 @@ action = { type = "move", direction = "right" }
     };
 
     // Create two windows side by side (horizontal split)
+    // Initial layout: win1 at left (0,0,640,720), win2 at right (640,0,640,720)
     let win1 = env.client.create_window("move-lr-1", false);
     env.client.map_window(win1);
     let win2 = env.client.create_window("move-lr-2", false);
@@ -1909,27 +1925,74 @@ action = { type = "move", direction = "right" }
     // Wait for both to be tiled side by side
     let rects = env.client.wait_tiles(&[win1, win2]);
     assert_eq!(rects.len(), 2);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720));
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 720));
+    // Initial: win1 at left, win2 at right
+    assert_eq!(rects[0], Rect::new(0, 0, 640, 720), "win1 initial position");
+    assert_eq!(
+        rects[1],
+        Rect::new(640, 0, 640, 720),
+        "win2 initial position"
+    );
 
-    // Focus win1 and move right
-    press(&env.client, &[sym::SUPER_L, sym::LEFT]); // focus left (win1)
+    // Focus follows manage, so the newly mapped window (win2) holds the focus.
+    env.client.wait_focus(win2);
+
+    // Focus win1 (left window) and move right - should swap with win2
+    press(&env.client, &[sym::SUPER_L, LEFT]); // focus left (win1)
+    env.client.wait_focus(win1);
     std::thread::sleep(common::POLL_INTERVAL * 20);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
     std::thread::sleep(common::POLL_INTERVAL * 20);
 
-    // Verify move worked - check geometry
+    // Verify move worked - check exact geometry and window order
     let rects = env.client.wait_tiles(&[win1, win2]);
-    let win1_rect = env.client.geometry(win1).expect("win1 geometry");
-    // If move worked, win1 should be at right (640,0). If not, it stays at left (0,0).
-    // The keybinding should not crash the WM.
-    assert!(win1_rect.width > 0 && win1_rect.height > 0);
+    assert_eq!(rects.len(), 2);
+    // After move right: win1 should be at right, win2 at left (swapped)
+    // The layout() returns windows sorted by ID, so we check by window ID
+    let win1_rect = env
+        .client
+        .geometry(win1)
+        .expect("win1 geometry after move right");
+    let win2_rect = env
+        .client
+        .geometry(win2)
+        .expect("win2 geometry after move right");
+    assert_eq!(
+        win1_rect,
+        Rect::new(640, 0, 640, 720),
+        "win1 should be at right after move right"
+    );
+    assert_eq!(
+        win2_rect,
+        Rect::new(0, 0, 640, 720),
+        "win2 should be at left after move right"
+    );
+    // Focus should follow the moved window (win1)
+    env.client.wait_focus(win1);
 
-    // Move back
+    // Move win1 back left
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
     std::thread::sleep(common::POLL_INTERVAL * 20);
-    let win1_rect = env.client.geometry(win1).expect("win1 geometry");
-    assert!(win1_rect.width > 0 && win1_rect.height > 0);
+
+    // Verify move back - win1 at left, win2 at right
+    let win1_rect = env
+        .client
+        .geometry(win1)
+        .expect("win1 geometry after move left");
+    let win2_rect = env
+        .client
+        .geometry(win2)
+        .expect("win2 geometry after move left");
+    assert_eq!(
+        win1_rect,
+        Rect::new(0, 0, 640, 720),
+        "win1 should be back at left"
+    );
+    assert_eq!(
+        win2_rect,
+        Rect::new(640, 0, 640, 720),
+        "win2 should be back at right"
+    );
+    env.client.wait_focus(win1);
 
     assert!(env.wm.alive(), "WM died during move left/right test");
 }
@@ -1997,107 +2060,6 @@ action = { type = "move", direction = "down" }
     env.client.wait_focus(win3);
 
     assert!(env.wm.alive(), "WM died during move up/down test");
-}
-
-#[ignore = "focus synchronization timing issues in integration test; move logic tested in wm-core unit tests"]
-#[test]
-fn move_window_three_window_mixed_layout() {
-    let Some(mut env) = start(|_| {
-        r#"
-[terminal]
-command = "xterm"
-
-[[keybinding]]
-keys = "{mod}+Shift+Left"
-action = { type = "move", direction = "left" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Right"
-action = { type = "move", direction = "right" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Up"
-action = { type = "move", direction = "up" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Down"
-action = { type = "move", direction = "down" }
-"#
-        .to_owned()
-    }) else {
-        println!("{SKIP_MSG}");
-        return;
-    };
-
-    // Create 3 windows - natural default layout:
-    // win1: left half (0,0,640,720)
-    // win2: right top (640,0,640,360)
-    // win3: right bottom (640,360,640,360)
-    let win1 = env.client.create_window("mix-1", false);
-    env.client.map_window(win1);
-    let win2 = env.client.create_window("mix-2", false);
-    env.client.map_window(win2);
-    let win3 = env.client.create_window("mix-3", false);
-    env.client.map_window(win3);
-
-    // Wait for 3-window layout
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects.len(), 3);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720)); // win1 - left half
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 360)); // win2 - right top
-    assert_eq!(rects[2], Rect::new(640, 360, 640, 360)); // win3 - right bottom
-
-    // Focus win1 (left half) - it's at the left, so press Left to focus it
-    press(&env.client, &[sym::SUPER_L, sym::LEFT]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-
-    // Test move right from win1 (left half) - should fail (no window to the right spanning full height)
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    // Layout should be unchanged
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720));
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 360));
-    assert_eq!(rects[2], Rect::new(640, 360, 640, 360));
-
-    // Focus win3 (right bottom) - press Down to focus it
-    press(&env.client, &[sym::SUPER_L, sym::DOWN]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-
-    // Move win3 up - should swap with win2
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    // win3 should now be at right top, win2 at right bottom
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720)); // win1 unchanged
-    assert_eq!(rects[1], Rect::new(640, 360, 640, 360)); // win2 now at bottom
-    assert_eq!(rects[2], Rect::new(640, 0, 640, 360)); // win3 now at top
-    let win3_rect = env.client.geometry(win3).expect("win3 geometry");
-    assert_eq!(win3_rect, Rect::new(640, 0, 640, 360));
-
-    // Move win3 back down
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720));
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 360)); // win2 back at top
-    assert_eq!(rects[2], Rect::new(640, 360, 640, 360)); // win3 back at bottom
-    let win3_rect = env.client.geometry(win3).expect("win3 geometry");
-    assert_eq!(win3_rect, Rect::new(640, 360, 640, 360));
-
-    // Focus win2 (right top) - press Up to focus it
-    press(&env.client, &[sym::SUPER_L, sym::UP]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-
-    // Move win2 down - should swap with win3
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720));
-    assert_eq!(rects[1], Rect::new(640, 360, 640, 360)); // win2 now at bottom
-    assert_eq!(rects[2], Rect::new(640, 0, 640, 360)); // win3 now at top
-
-    assert!(env.wm.alive(), "WM died during mixed layout move test");
 }
 
 #[test]
