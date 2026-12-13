@@ -2195,18 +2195,27 @@ impl X11Backend {
     }
 
     /// Update struts for a window (dock/panel) and re-apply layout.
+    ///
+    /// Struts are read from ANY window that has _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL
+    /// property, not just managed windows. This is per EWMH spec: dock/panel windows
+    /// are typically override-redirect and unmanaged, but their struts must still
+    /// reserve screen space.
     fn update_window_struts(&mut self, window: Window) {
         let struts = self.read_window_struts(window);
         if struts == Struts::default() {
             return;
         }
-        // Find which workspace this window is on (drop the lock before mutable ops)
-        let ws_num = { self.sess().window_workspace(window) };
-        if let Some(ws_num) = ws_num {
-            self.sess().set_workspace_struts(ws_num, struts);
-            // Re-apply layout with new struts
-            self.apply_layout();
+        // Struts apply to all workspaces (dock/panel windows typically set
+        // _NET_WM_DESKTOP = 0xFFFFFFFF for all desktops). Apply to all workspaces.
+        // Get workspace numbers first to avoid borrow conflict.
+        let workspace_numbers: Vec<u32> = self.sess().workspace_numbers();
+        let mut session = self.sess();
+        for ws_num in workspace_numbers {
+            session.set_workspace_struts(ws_num, struts);
         }
+        // Re-apply layout with new struts
+        drop(session);
+        self.apply_layout();
     }
 
     /// Read struts from a window's _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL property.
