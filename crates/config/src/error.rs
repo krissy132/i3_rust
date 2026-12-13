@@ -62,6 +62,10 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+
+    /// Bar configuration is invalid.
+    #[error("bar configuration error: {message}")]
+    Bar { message: String },
 }
 
 impl ConfigError {

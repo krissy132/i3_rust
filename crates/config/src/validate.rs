@@ -74,6 +74,9 @@ pub fn validate_with_key_names(
         }
     }
 
+    // Validate bar configuration
+    validate_bar_config(config)?;
+
     Ok(())
 }
 
@@ -101,6 +104,194 @@ fn validate_action(index: usize, action: &Action) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
+    let bar = match &config.bar {
+        Some(bar) => bar,
+        None => return Ok(()), // No bar config, nothing to validate
+    };
+
+    // Validate bar position
+    if bar.position != "top" && bar.position != "bottom" {
+        return Err(ConfigError::Bar {
+            message: "bar position must be 'top' or 'bottom'".to_string(),
+        });
+    }
+
+    // Validate bar height
+    if bar.height == 0 {
+        return Err(ConfigError::Bar {
+            message: "bar height must be greater than 0".to_string(),
+        });
+    }
+
+    // Validate colors are valid hex
+    fn is_valid_hex(color: &str) -> bool {
+        let color = color.trim_start_matches('#');
+        color.len() == 6 && color.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    if !is_valid_hex(&bar.background) {
+        return Err(ConfigError::Bar {
+            message: format!(
+                "bar background must be a valid hex color (e.g. '#1e1e2e'), got '{}'",
+                bar.background
+            ),
+        });
+    }
+    if !is_valid_hex(&bar.foreground) {
+        return Err(ConfigError::Bar {
+            message: format!(
+                "bar foreground must be a valid hex color (e.g. '#cdd6f4'), got '{}'",
+                bar.foreground
+            ),
+        });
+    }
+    if !is_valid_hex(&bar.accent) {
+        return Err(ConfigError::Bar {
+            message: format!(
+                "bar accent must be a valid hex color (e.g. '#78a9ff'), got '{}'",
+                bar.accent
+            ),
+        });
+    }
+
+    // Validate font size
+    if bar.font_size == 0 {
+        return Err(ConfigError::Bar {
+            message: "bar font_size must be greater than 0".to_string(),
+        });
+    }
+
+    // Validate update interval
+    if bar.update_interval_ms == 0 {
+        return Err(ConfigError::Bar {
+            message: "bar update_interval_ms must be greater than 0".to_string(),
+        });
+    }
+
+    // Validate modules
+    let known_modules = ["clock", "workspaces", "battery"];
+    for (idx, module) in bar.modules.iter().enumerate() {
+        if !known_modules.contains(&module.name.as_str()) {
+            return Err(ConfigError::Bar {
+                message: format!("unknown bar module '{}' at index {}", module.name, idx),
+            });
+        }
+        if !module.enabled {
+            continue; // Skip validation for disabled modules
+        }
+        // Validate module-specific config
+        match module.name.as_str() {
+            "clock" => {
+                if let Some(format) = module.config.get("format")
+                    && !format.is_str()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "clock module 'format' must be a string, got {:?}",
+                            format
+                        ),
+                    });
+                }
+                if let Some(show_seconds) = module.config.get("show_seconds")
+                    && !show_seconds.is_bool()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "clock module 'show_seconds' must be a boolean, got {:?}",
+                            show_seconds
+                        ),
+                    });
+                }
+            }
+            "workspaces" => {
+                for key in [
+                    "show_empty",
+                    "format_active",
+                    "format_inactive",
+                    "format_urgent",
+                    "format_empty",
+                ] {
+                    if let Some(val) = module.config.get(key)
+                        && !val.is_bool()
+                        && !val.is_str()
+                    {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "workspaces module '{}' must be boolean or string, got {:?}",
+                                key, val
+                            ),
+                        });
+                    }
+                }
+            }
+            "battery" => {
+                if let Some(warning) = module.config.get("warning_level") {
+                    if let Some(v) = warning.as_integer() {
+                        if !(1..=100).contains(&v) {
+                            return Err(ConfigError::Bar {
+                                message: format!(
+                                    "battery module 'warning_level' must be 1-100, got {}",
+                                    v
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "battery module 'warning_level' must be an integer, got {:?}",
+                                warning
+                            ),
+                        });
+                    }
+                }
+                if let Some(critical) = module.config.get("critical_level") {
+                    if let Some(v) = critical.as_integer() {
+                        if !(1..=100).contains(&v) {
+                            return Err(ConfigError::Bar {
+                                message: format!(
+                                    "battery module 'critical_level' must be 1-100, got {}",
+                                    v
+                                ),
+                            });
+                        }
+                    } else {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "battery module 'critical_level' must be an integer, got {:?}",
+                                critical
+                            ),
+                        });
+                    }
+                }
+                if let Some(show_perc) = module.config.get("show_percentage")
+                    && !show_perc.is_bool()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "battery module 'show_percentage' must be a boolean, got {:?}",
+                            show_perc
+                        ),
+                    });
+                }
+                if let Some(show_icon) = module.config.get("show_icon")
+                    && !show_icon.is_bool()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "battery module 'show_icon' must be a boolean, got {:?}",
+                            show_icon
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn action_type(action: &Action) -> &'static str {
     match action {
         Action::Spawn { .. } => "spawn",
@@ -120,12 +311,13 @@ fn action_type(action: &Action) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Direction, Keybinding, Terminal};
+    use crate::model::{Action, BarConfig, Direction, Keybinding, Terminal};
 
     fn config_with(bindings: Vec<Keybinding>) -> Config {
         Config {
             terminal: Terminal::default(),
             keybindings: bindings,
+            bar: Some(BarConfig::default()),
         }
     }
 

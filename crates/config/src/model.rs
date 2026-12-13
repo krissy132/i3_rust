@@ -5,9 +5,10 @@
 //! config file.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Whole config file, deserialized directly from TOML.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Config {
     /// Default terminal emulator settings.
     #[serde(default)]
@@ -18,6 +19,9 @@ pub struct Config {
     /// plan's example); the Rust field is plural.
     #[serde(default, rename = "keybinding")]
     pub keybindings: Vec<Keybinding>,
+    /// Status bar configuration.
+    #[serde(default)]
+    pub bar: Option<BarConfig>,
 }
 
 /// Settings for the terminal emulator.
@@ -101,6 +105,136 @@ pub enum Action {
     Reload,
 }
 
+/// Status bar configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarConfig {
+    /// Whether the bar is enabled.
+    pub enabled: bool,
+    /// Position: "top" or "bottom".
+    pub position: String,
+    /// Height in pixels.
+    pub height: u32,
+    /// Background color (hex string like "#1e1e2e").
+    pub background: String,
+    /// Foreground/text color (hex string).
+    pub foreground: String,
+    /// Accent color for highlights (hex string).
+    pub accent: String,
+    /// Font size in points.
+    pub font_size: u32,
+    /// Font family name.
+    pub font_family: String,
+    /// Padding around text (left, right, top, bottom).
+    pub padding: BarPadding,
+    /// Update interval in milliseconds.
+    pub update_interval_ms: u64,
+    /// List of module configurations in display order.
+    pub modules: Vec<BarModuleConfig>,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: "top".to_string(),
+            height: 28,
+            background: "#1e1e2e".to_string(),
+            foreground: "#cdd6f4".to_string(),
+            accent: "#78a9ff".to_string(),
+            font_size: 11,
+            font_family: "monospace".to_string(),
+            padding: BarPadding::default(),
+            update_interval_ms: 1000,
+            modules: vec![
+                BarModuleConfig {
+                    name: "workspaces".to_string(),
+                    enabled: true,
+                    config: {
+                        let mut map = std::collections::HashMap::new();
+                        map.insert("show_empty".to_string(), toml::Value::Boolean(false));
+                        map.insert(
+                            "format_active".to_string(),
+                            toml::Value::String("[{num}]".to_string()),
+                        );
+                        map.insert(
+                            "format_inactive".to_string(),
+                            toml::Value::String(" {num} ".to_string()),
+                        );
+                        map.insert(
+                            "format_urgent".to_string(),
+                            toml::Value::String("*{num}*".to_string()),
+                        );
+                        map.insert(
+                            "format_empty".to_string(),
+                            toml::Value::String(" {num} ".to_string()),
+                        );
+                        map
+                    },
+                },
+                BarModuleConfig {
+                    name: "clock".to_string(),
+                    enabled: true,
+                    config: {
+                        let mut map = std::collections::HashMap::new();
+                        map.insert(
+                            "format".to_string(),
+                            toml::Value::String("%H:%M | %d.%m.%Y".to_string()),
+                        );
+                        map.insert("show_seconds".to_string(), toml::Value::Boolean(false));
+                        map
+                    },
+                },
+                BarModuleConfig {
+                    name: "battery".to_string(),
+                    enabled: true,
+                    config: {
+                        let mut map = std::collections::HashMap::new();
+                        map.insert("show_percentage".to_string(), toml::Value::Boolean(true));
+                        map.insert("show_icon".to_string(), toml::Value::Boolean(true));
+                        map.insert("warning_level".to_string(), toml::Value::Integer(20));
+                        map.insert("critical_level".to_string(), toml::Value::Integer(10));
+                        map
+                    },
+                },
+            ],
+        }
+    }
+}
+
+/// Padding configuration for the bar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarPadding {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl Default for BarPadding {
+    fn default() -> Self {
+        Self {
+            left: 8,
+            right: 8,
+            top: 2,
+            bottom: 2,
+        }
+    }
+}
+
+/// Configuration for a single bar module.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarModuleConfig {
+    /// Module name (e.g., "clock", "workspaces", "battery").
+    pub name: String,
+    /// Whether this module is enabled.
+    pub enabled: bool,
+    /// Module-specific configuration options.
+    #[serde(default)]
+    pub config: HashMap<String, toml::Value>,
+}
+
 impl Config {
     /// Parse a config from a TOML string.
     ///
@@ -163,6 +297,7 @@ action = { type = "kill" }
                 keys: "Mod4+Shift+space".to_string(),
                 action: Action::ToggleFloat,
             }],
+            bar: Some(BarConfig::default()),
         };
         let text = config.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&text).expect("reparse");
