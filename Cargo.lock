@@ -432,6 +432,7 @@ dependencies = [
  "shellexpand",
  "toml",
  "tracing",
+ "ttf-parser",
  "x11rb",
 ]
 
@@ -439,6 +440,7 @@ dependencies = [
 name = "i3neu-config"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "directories",
  "proptest",
  "serde",

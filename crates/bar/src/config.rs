@@ -3,6 +3,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Largest bar height accepted by the X11 backend, in pixels.
+///
+/// This mirrors the config-layer limit. It is repeated here because the bar
+/// crate may also be constructed programmatically, without going through the
+/// config validator.
+pub const MAX_BAR_HEIGHT: u32 = 1024;
+
 /// Complete bar configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

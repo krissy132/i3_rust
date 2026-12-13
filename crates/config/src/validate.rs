@@ -10,12 +10,22 @@
 
 use std::collections::HashMap;
 
+use chrono::format::{Item, StrftimeItems};
+
 use crate::error::ConfigError;
 use crate::keys::KeyCombination;
 use crate::model::{Action, Config};
 
 /// Highest supported numbered workspace.
 pub const MAX_WORKSPACE: u32 = 99;
+
+/// Largest supported bar height in pixels.
+///
+/// A bar taller than this is not useful and would allow an accidentally large
+/// value to create unreasonably large backing buffers. The bar backend also
+/// applies its own runtime limit so programmatically constructed configs are
+/// safe as well.
+pub const MAX_BAR_HEIGHT: u32 = 1024;
 
 /// Validate a config; returns the first error found (with full context).
 ///
@@ -117,10 +127,15 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
         });
     }
 
-    // Validate bar height
-    if bar.height == 0 {
+    // Validate bar height. The upper bound is deliberately enforced in the
+    // pure config layer as well as in the X11 backend: a valid config must
+    // never be able to request an unreasonably large allocation.
+    if bar.height == 0 || bar.height > MAX_BAR_HEIGHT {
         return Err(ConfigError::Bar {
-            message: "bar height must be greater than 0".to_string(),
+            message: format!(
+                "bar height must be between 1 and {MAX_BAR_HEIGHT} pixels, got {}",
+                bar.height
+            ),
         });
     }
 
@@ -183,15 +198,22 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
         // Validate module-specific config
         match module.name.as_str() {
             "clock" => {
-                if let Some(format) = module.config.get("format")
-                    && !format.is_str()
-                {
-                    return Err(ConfigError::Bar {
-                        message: format!(
-                            "clock module 'format' must be a string, got {:?}",
-                            format
-                        ),
-                    });
+                if let Some(format) = module.config.get("format") {
+                    let Some(format) = format.as_str() else {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "clock module 'format' must be a string, got {:?}",
+                                format
+                            ),
+                        });
+                    };
+                    if StrftimeItems::new(format).any(|item| item == Item::Error) {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "clock module 'format' is not a valid chrono format: {format:?}"
+                            ),
+                        });
+                    }
                 }
                 if let Some(show_seconds) = module.config.get("show_seconds")
                     && !show_seconds.is_bool()
@@ -311,7 +333,7 @@ fn action_type(action: &Action) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Action, BarConfig, Direction, Keybinding, Terminal};
+    use crate::model::{Action, BarConfig, BarModuleConfig, Direction, Keybinding, Terminal};
 
     fn config_with(bindings: Vec<Keybinding>) -> Config {
         Config {
@@ -503,5 +525,58 @@ mod tests {
         // The malformed string is reported first, not the key name.
         let err = validate_with_key_names(&config, known).unwrap_err();
         assert!(matches!(err, ConfigError::Keys { index: 0, .. }));
+    }
+
+    #[test]
+    fn clock_format_is_validated() {
+        let mut config = config_with(vec![]);
+        let mut clock = BarModuleConfig {
+            name: "clock".to_string(),
+            enabled: true,
+            config: HashMap::new(),
+        };
+        clock.config.insert(
+            "format".to_string(),
+            toml::Value::String("%H:%M".to_string()),
+        );
+        config.bar = Some(BarConfig {
+            modules: vec![clock.clone()],
+            ..BarConfig::default()
+        });
+        assert!(validate(&config).is_ok());
+
+        clock
+            .config
+            .insert("format".to_string(), toml::Value::String("%Q".to_string()));
+        config.bar = Some(BarConfig {
+            modules: vec![clock],
+            ..BarConfig::default()
+        });
+        let error = validate(&config).unwrap_err();
+        assert!(error.to_string().contains("not a valid chrono format"));
+    }
+
+    #[test]
+    fn bar_height_is_bounded() {
+        let mut config = config_with(vec![]);
+
+        config.bar = Some(BarConfig {
+            height: 0,
+            ..BarConfig::default()
+        });
+        assert!(validate(&config).is_err());
+
+        config.bar = Some(BarConfig {
+            height: MAX_BAR_HEIGHT,
+            ..BarConfig::default()
+        });
+        assert!(validate(&config).is_ok());
+
+        config.bar = Some(BarConfig {
+            height: MAX_BAR_HEIGHT + 1,
+            ..BarConfig::default()
+        });
+        let err = validate(&config).unwrap_err();
+        assert!(err.to_string().contains("bar height"));
     }
 }

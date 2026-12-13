@@ -1,7 +1,7 @@
 //! Rendering for the status bar using fontdue for UTF-8 text rendering.
 
 use anyhow::{Context, Result};
-use fontdue::{Font, FontSettings, LineMetrics};
+use fontdue::LineMetrics;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, trace, warn};
@@ -13,7 +13,16 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use crate::config::{BarConfig, BarPadding};
+use crate::font::{self, FontChain};
 use crate::modules::ModuleOutput;
+
+/// Maximum number of pixels in the bar's backing buffer.
+///
+/// At four bytes per pixel this caps the image buffer at 64 MiB. The limit is
+/// checked before both the server-side pixmap and the client-side buffer are
+/// created, so an accidental resolution or height change cannot cause an
+/// unbounded allocation.
+const MAX_RENDER_PIXELS: usize = 16 * 1024 * 1024;
 
 /// A cached glyph bitmap.
 #[derive(Clone, Debug)]
@@ -30,6 +39,8 @@ struct GlyphCache {
     bearing_y: i32,
     /// Glyph advance width (distance to next glyph's pen position).
     advance: i32,
+    /// Baseline offset for the font that produced this glyph.
+    baseline: i32,
     /// Glyph bitmap data (alpha values, 8 bits per pixel), top-to-bottom, left-to-right.
     bitmap: Vec<u8>,
 }
@@ -139,8 +150,8 @@ pub struct BarRenderer {
     config: BarConfig,
     width: u32,
     height: u32,
-    /// Fontdue font for text rendering.
-    font: Font,
+    /// Primary font and lazily loaded fallback chain.
+    fonts: FontChain,
     /// Font size in points.
     font_size: f64,
     /// Glyph cache: character -> glyph data.
@@ -166,6 +177,32 @@ pub struct BarRenderer {
 }
 
 impl BarRenderer {
+    /// Validate dimensions and return the exact backing-buffer length.
+    fn checked_buffer_len(width: u32, height: u32) -> Result<usize> {
+        let pixels = width
+            .checked_mul(height)
+            .context("bar dimensions overflow the pixel count")?;
+        let pixels = usize::try_from(pixels).context("bar pixel count does not fit into usize")?;
+        if pixels > MAX_RENDER_PIXELS {
+            anyhow::bail!(
+                "bar backing buffer would contain {pixels} pixels; the limit is {MAX_RENDER_PIXELS}"
+            );
+        }
+        Ok(pixels)
+    }
+
+    /// Allocate a fallible backing buffer without aborting the process on an
+    /// allocator failure.
+    fn new_image_buffer(width: u32, height: u32, background: u32) -> Result<Vec<u32>> {
+        let len = Self::checked_buffer_len(width, height)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(len)
+            .context("could not reserve the bar backing buffer")?;
+        buffer.resize(len, background);
+        Ok(buffer)
+    }
+
     /// Create a new renderer.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -200,11 +237,10 @@ impl BarRenderer {
         let aux = ChangeWindowAttributesAux::new().background_pixel(bg_pixel);
         conn.change_window_attributes(window, &aux)?.check()?;
 
-        // Load font using fontdue
-        let font_path = Self::find_font_path(&config.font_family)?;
-        let font_data = std::fs::read(&font_path).context("Failed to read font file")?;
-        let font = Font::from_bytes(font_data, FontSettings::default())
-            .map_err(|e| anyhow::anyhow!("Failed to load font: {}", e))?;
+        // Resolve the requested family from OpenType metadata and prepare a
+        // lazy fallback chain for characters the primary font does not cover.
+        let font_selection = font::resolve(&config.font_family)?;
+        let fonts = FontChain::new(font_selection)?;
 
         // Create pixmap for double-buffered rendering using the correct screen.
         let pixmap = conn.generate_id()?;
@@ -235,17 +271,17 @@ impl BarRenderer {
             .find(|candidate| candidate.visual_id == visual)
             .ok_or_else(|| anyhow::anyhow!("X11 visual {:?} not found in screen setup", visual))?;
         let visual_masks = VisualMasks::from_visual(visual_info)?;
-        conn.create_pixmap(
-            depth,
-            pixmap,
-            window,
-            initial_width as u16,
-            initial_height as u16,
-        )?
-        .check()?;
 
-        // Image buffer for rendering (packed 0xRRGGBB values).
-        let image_buffer = vec![bg_rgb; (initial_width * initial_height) as usize];
+        // Validate every dimension and allocate the client-side buffer before
+        // asking the X server for a pixmap. Both allocations are bounded.
+        let pixmap_width =
+            u16::try_from(initial_width).context("bar width does not fit into X11")?;
+        let pixmap_height =
+            u16::try_from(initial_height).context("bar height does not fit into X11")?;
+        let image_buffer = Self::new_image_buffer(initial_width, initial_height, bg_rgb)?;
+        conn.create_pixmap(depth, pixmap, window, pixmap_width, pixmap_height)?
+            .check()?;
+
         let font_size = config.font_size as f64;
 
         Ok(Self {
@@ -255,7 +291,7 @@ impl BarRenderer {
             config,
             width: initial_width,
             height: initial_height,
-            font,
+            fonts,
             font_size,
             glyph_cache: HashMap::new(),
             bg_pixel,
@@ -268,46 +304,6 @@ impl BarRenderer {
             visual_masks,
             screen_num,
         })
-    }
-
-    /// Find a TTF font file for the given font family.
-    fn find_font_path(family: &str) -> Result<std::path::PathBuf> {
-        // Common font directories
-        let font_dirs = [
-            "/usr/share/fonts",
-            "/usr/local/share/fonts",
-            "/run/current-system/sw/share/fonts", // NixOS
-            "~/.fonts",
-            "~/.local/share/fonts",
-        ];
-
-        // Font file patterns to try (in order of preference)
-        let patterns = [
-            format!("**/*{}*.ttf", family),
-            format!("**/*{}*.TTF", family),
-            "**/DejaVuSans.ttf".to_string(),
-            "**/DejaVuSansMono.ttf".to_string(),
-            "**/NotoSans-Regular.ttf".to_string(),
-            "**/LiberationSans-Regular.ttf".to_string(),
-            "**/monospace.ttf".to_string(),
-            "**/*.ttf".to_string(),
-        ];
-
-        for dir in &font_dirs {
-            let dir_path = shellexpand::tilde(dir);
-            for pattern in &patterns {
-                let full_pattern = format!("{}/{}", dir_path, pattern);
-                if let Ok(matches) = glob::glob(&full_pattern) {
-                    for entry in matches.flatten() {
-                        if entry.exists() {
-                            return Ok(entry);
-                        }
-                    }
-                }
-            }
-        }
-
-        anyhow::bail!("No suitable TTF font found for family: {}", family);
     }
 
     /// Parse a hex color string to X11 pixel value.
@@ -329,13 +325,26 @@ impl BarRenderer {
     }
 
     /// Get or load a glyph from cache.
-    fn get_glyph(&mut self, ch: char) -> Result<&GlyphCache> {
-        if self.glyph_cache.contains_key(&ch) {
-            return Ok(self.glyph_cache.get(&ch).unwrap());
+    fn get_glyph(&mut self, ch: char) -> Result<Option<GlyphCache>> {
+        if let Some(glyph) = self.glyph_cache.get(&ch) {
+            return Ok(Some(glyph.clone()));
         }
 
-        // Rasterize glyph using fontdue
-        let (metrics, bitmap) = self.font.rasterize(ch, self.font_size as f32);
+        let Some(font_match) = self.fonts.font_for_char(ch) else {
+            tracing::warn!(
+                character = ?ch,
+                "no installed font contains a glyph for this character"
+            );
+            return Ok(None);
+        };
+
+        // Rasterize the selected primary or fallback font.
+        let (metrics, bitmap) = font_match.font.rasterize(ch, self.font_size as f32);
+        let line_metrics = font_match
+            .font
+            .horizontal_line_metrics(self.font_size as f32);
+        let baseline =
+            Self::calculate_baseline(self.height, &self.config.padding, line_metrics.as_ref());
 
         // fontdue metrics:
         // - xmin: left bearing (distance from pen to left edge of glyph)
@@ -353,16 +362,23 @@ impl BarRenderer {
             bearing_x: metrics.xmin as i32,
             bearing_y: metrics.ymin as i32,
             advance: metrics.advance_width as i32,
+            baseline,
             bitmap,
         };
 
         trace!(
-            "Glyph '{}': xmin={}, ymin={}, width={}, height={}, advance={}",
-            ch, metrics.xmin, metrics.ymin, metrics.width, metrics.height, metrics.advance_width
+            "Glyph '{}': xmin={}, ymin={}, width={}, height={}, advance={}, font={}",
+            ch,
+            metrics.xmin,
+            metrics.ymin,
+            metrics.width,
+            metrics.height,
+            metrics.advance_width,
+            font_match.path.display()
         );
 
-        self.glyph_cache.insert(ch, cache);
-        Ok(self.glyph_cache.get(&ch).unwrap())
+        self.glyph_cache.insert(ch, cache.clone());
+        Ok(Some(cache))
     }
 
     /// Render a text string to the image buffer at the given position.
@@ -370,15 +386,17 @@ impl BarRenderer {
         &mut self,
         text: &str,
         x: i32,
-        baseline_y: i32,
         color: u32,
         stats: &mut RenderStats,
     ) -> Result<i32> {
         let mut cursor_x = x;
 
         for ch in text.chars() {
-            // Clone glyph data to avoid borrow checker issues
-            let glyph = self.get_glyph(ch)?.clone();
+            // Clone glyph data to avoid borrow checker issues. A character with
+            // no real glyph is skipped instead of rendering `.notdef`.
+            let Some(glyph) = self.get_glyph(ch)? else {
+                continue;
+            };
 
             if !glyph.bitmap.is_empty() {
                 stats.non_empty_glyphs += 1;
@@ -392,7 +410,7 @@ impl BarRenderer {
             // We want the baseline to be at baseline_y, so the top of the glyph (ymax)
             // should be at baseline_y - ymax = baseline_y - (ymin + height).
             let glyph_x = cursor_x + glyph.bearing_x;
-            let glyph_y = baseline_y - (glyph.bearing_y + glyph.height as i32);
+            let glyph_y = glyph.baseline - (glyph.bearing_y + glyph.height as i32);
 
             trace!(
                 "Rendering '{}' at ({}, {}): bearing=({},{}), height={}, advance={}",
@@ -462,46 +480,54 @@ impl BarRenderer {
         Ok(())
     }
 
+    /// Resize the backing pixmap and image buffer.
+    ///
+    /// The replacement resources are prepared before the old ones are freed,
+    /// so a rejected size or failed allocation leaves the current renderer
+    /// unchanged.
+    pub fn resize(&mut self, new_width: u32, new_height: u32) -> Result<()> {
+        if new_width == self.width && new_height == self.height {
+            return Ok(());
+        }
+
+        let pixmap_width = u16::try_from(new_width).context("bar width does not fit into X11")?;
+        let pixmap_height =
+            u16::try_from(new_height).context("bar height does not fit into X11")?;
+        let new_image_buffer = Self::new_image_buffer(new_width, new_height, self.bg_rgb)?;
+        let pixmap = self.conn.generate_id()?;
+        let screen_info = self
+            .conn
+            .setup()
+            .roots
+            .get(self.screen_num)
+            .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", self.screen_num))?;
+        let screen_depth = screen_info.root_depth;
+        self.conn
+            .create_pixmap(
+                screen_depth,
+                pixmap,
+                self.window,
+                pixmap_width,
+                pixmap_height,
+            )?
+            .check()?;
+
+        if let Some(old_pixmap) = self.pixmap.take() {
+            let _ = self.conn.free_pixmap(old_pixmap);
+        }
+        self.width = new_width;
+        self.height = new_height;
+        self.pixmap = Some(pixmap);
+        self.image_buffer = new_image_buffer;
+        Ok(())
+    }
+
     /// Handle configure notify (resize).
     pub fn handle_configure(
         &mut self,
         ev: &x11rb::protocol::xproto::ConfigureNotifyEvent,
     ) -> Result<()> {
-        let new_width = ev.width as u32;
-        let new_height = ev.height as u32;
-
-        if new_width != self.width || new_height != self.height {
-            self.width = new_width;
-            self.height = new_height;
-
-            // Recreate pixmap and buffer
-            if let Some(old_pixmap) = self.pixmap.take() {
-                let _ = self.conn.free_pixmap(old_pixmap);
-            }
-
-            let pixmap = self.conn.generate_id()?;
-            let screen_info = self
-                .conn
-                .setup()
-                .roots
-                .get(self.screen_num)
-                .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", self.screen_num))?;
-            let screen_depth = screen_info.root_depth;
-            self.conn
-                .create_pixmap(
-                    screen_depth,
-                    pixmap,
-                    self.window,
-                    new_width as u16,
-                    new_height as u16,
-                )?
-                .check()?;
-
-            self.pixmap = Some(pixmap);
-            self.image_buffer = vec![self.bg_rgb; (new_width * new_height) as usize];
-        }
-
-        Ok(())
+        self.resize(u32::from(ev.width), u32::from(ev.height))
     }
 
     /// Calculate the vertical baseline for the font's line box.
@@ -529,7 +555,10 @@ impl BarRenderer {
         // Clear image buffer with background color (RGB value)
         self.image_buffer.fill(self.bg_rgb);
 
-        let metrics = self.font.horizontal_line_metrics(self.font_size as f32);
+        let metrics = self
+            .fonts
+            .primary_font()
+            .horizontal_line_metrics(self.font_size as f32);
         let baseline_y =
             Self::calculate_baseline(self.height, &self.config.padding, metrics.as_ref());
         if let Some(metrics) = metrics {
@@ -584,13 +613,8 @@ impl BarRenderer {
                     .unwrap_or(self.fg_rgb);
 
                 // Render text to buffer
-                let text_width = self.render_text_to_buffer(
-                    &output.text,
-                    x,
-                    baseline_y,
-                    text_color,
-                    &mut stats,
-                )?;
+                let text_width =
+                    self.render_text_to_buffer(&output.text, x, text_color, &mut stats)?;
 
                 trace!(
                     "Module '{}' rendered at x={}, width={}, next_x={}",
@@ -653,8 +677,8 @@ impl BarRenderer {
             return Ok(());
         };
 
-        let width = self.width as u16;
-        let height = self.height as u16;
+        let width = u16::try_from(self.width).context("bar width does not fit into X11")?;
+        let height = u16::try_from(self.height).context("bar height does not fit into X11")?;
         let depth = self.depth;
         let server_byte_order = self.conn.setup().image_byte_order;
 
@@ -760,7 +784,10 @@ impl BarRenderer {
         let data_length = stride_bytes
             .checked_mul(height)
             .ok_or_else(|| anyhow::anyhow!("Image data size overflow"))?;
-        let mut data = vec![0u8; data_length];
+        let mut data = Vec::new();
+        data.try_reserve_exact(data_length)
+            .context("could not reserve the X11 image buffer")?;
+        data.resize(data_length, 0);
         let bytes_per_pixel = (bits_per_pixel / 8) as usize;
 
         for py in 0..height {
@@ -821,6 +848,22 @@ impl Drop for BarRenderer {
 mod tests {
     use super::*;
     use fontdue::{Font, FontSettings};
+
+    #[test]
+    fn backing_buffer_size_is_bounded() {
+        assert_eq!(
+            BarRenderer::checked_buffer_len(1920, 28).unwrap(),
+            1920 * 28
+        );
+        assert!(
+            BarRenderer::checked_buffer_len(MAX_RENDER_PIXELS as u32 + 1, 1).is_err(),
+            "the pixel budget must be enforced"
+        );
+        assert!(
+            BarRenderer::checked_buffer_len(u32::MAX, 2).is_err(),
+            "dimension overflow must be rejected"
+        );
+    }
 
     #[test]
     fn test_parse_color_str() {

@@ -5,23 +5,29 @@ use std::io::{BufRead, BufReader};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Child, Command, Stdio};
 #[cfg(not(target_os = "windows"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "windows"))]
 use std::sync::{Arc, mpsc};
 #[cfg(not(target_os = "windows"))]
 use std::thread;
 #[cfg(not(target_os = "windows"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "windows"))]
+use i3neu_bar::Bar;
 #[cfg(not(target_os = "windows"))]
 use i3neu_bar::config::{BarConfig, BarPadding, ModuleConfig};
 #[cfg(not(target_os = "windows"))]
-use i3neu_bar::modules::ModuleOutput;
+use i3neu_bar::modules::workspaces::WorkspacesModule;
+use i3neu_bar::modules::{Module, ModuleOutput};
 #[cfg(not(target_os = "windows"))]
 use i3neu_bar::render::BarRenderer;
 #[cfg(not(target_os = "windows"))]
 use x11rb::connection::Connection;
 #[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xproto::{
-    ConnectionExt, CreateWindowAux, EventMask, ImageFormat, ImageOrder, WindowClass,
+    AtomEnum, ConnectionExt, CreateWindowAux, EventMask, ImageFormat, ImageOrder, MapState, Window,
+    WindowClass,
 };
 #[cfg(not(target_os = "windows"))]
 use x11rb::rust_connection::RustConnection;
@@ -176,11 +182,331 @@ fn renderer_uploads_masked_text_pixels_to_the_window() {
     );
 }
 
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn bar_follows_root_resolution_changes() {
+    let display = NestedDisplay::start();
+    set_display_mode(&display.name, 800, 600);
+
+    let (conn, screen_num) = connect_with_retry(&display.name);
+    let root = conn.setup().roots[screen_num].root;
+    let root_geometry = conn
+        .get_geometry(root)
+        .expect("must query the root geometry")
+        .reply()
+        .expect("must receive the root geometry");
+    assert_eq!(root_geometry.width, 800);
+    assert_eq!(root_geometry.height, 600);
+
+    let (bar_conn, bar_screen_num) = connect_with_retry(&display.name);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let config = BarConfig {
+        position: "bottom".to_string(),
+        height: 20,
+        font_family: "DejaVuSans".to_string(),
+        modules: Vec::new(),
+        ..BarConfig::default()
+    };
+    let thread = thread::spawn(move || {
+        let bar = Bar::new(bar_conn, bar_screen_num, config, Some(thread_shutdown))
+            .expect("must create the bar");
+        let result = bar.run();
+        done_tx.send(result).ok();
+    });
+
+    let bar_window = wait_for(|| find_dock_window(&conn, root)).expect("the bar must be mapped");
+    let initial_geometry = conn
+        .get_geometry(bar_window)
+        .expect("must query the bar geometry")
+        .reply()
+        .expect("must receive the bar geometry");
+    assert_eq!(initial_geometry.width, 800);
+    assert_eq!(initial_geometry.height, 20);
+    assert_eq!(initial_geometry.y, 580);
+
+    set_display_mode(&display.name, 640, 480);
+
+    wait_for(|| {
+        let geometry = conn.get_geometry(bar_window).ok()?.reply().ok()?;
+        (geometry.width == 640 && geometry.height == 20 && geometry.y == 460).then_some(())
+    })
+    .expect("the bar must follow the new root geometry");
+
+    let partial_atom = conn
+        .intern_atom(false, b"_NET_WM_STRUT_PARTIAL")
+        .expect("must intern _NET_WM_STRUT_PARTIAL")
+        .reply()
+        .expect("must receive _NET_WM_STRUT_PARTIAL")
+        .atom;
+    wait_for(|| {
+        let values = read_cardinals(&conn, bar_window, partial_atom, 12)?;
+        (values.len() == 12 && values[3] == 20 && values[10] == 0 && values[11] == 640)
+            .then_some(())
+    })
+    .expect("the strut must use the current root width");
+
+    shutdown.store(true, Ordering::Release);
+    // Wake the event loop if it is waiting for an X11 event.
+    set_display_mode(&display.name, 800, 600);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the bar must stop after the shutdown signal")
+        .expect("the bar event loop must not fail");
+    thread.join().expect("the bar thread must not panic");
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn workspace_occupancy_uses_only_the_ewmh_client_list() {
+    let display = TestDisplay::start();
+    let (conn, screen_num) = connect_with_retry(&display.name);
+    let root = conn.setup().roots[screen_num].root;
+
+    let managed = conn
+        .generate_id()
+        .expect("must generate a managed window id");
+    let unmanaged = conn
+        .generate_id()
+        .expect("must generate an unmanaged window id");
+    for window in [managed, unmanaged] {
+        conn.create_window(
+            conn.setup().roots[screen_num].root_depth,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            conn.setup().roots[screen_num].root_visual,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .expect("must create a test window")
+        .check()
+        .expect("must create a test window");
+    }
+
+    set_cardinal(&conn, root, "_NET_CURRENT_DESKTOP", &[0]);
+    set_cardinal(&conn, root, "_NET_NUMBER_OF_DESKTOPS", &[3]);
+    set_window_list(&conn, root, "_NET_CLIENT_LIST", &[managed]);
+    set_cardinal(&conn, managed, "_NET_WM_DESKTOP", &[1]);
+    // The unmanaged root child is on workspace 3. It must not make that
+    // workspace appear occupied.
+    set_cardinal(&conn, unmanaged, "_NET_WM_DESKTOP", &[2]);
+
+    let mut config = HashMap::new();
+    config.insert("show_empty".to_string(), toml::Value::Boolean(false));
+    config.insert(
+        "format_active".to_string(),
+        toml::Value::String("[{num}]".to_string()),
+    );
+    config.insert(
+        "format_inactive".to_string(),
+        toml::Value::String("({num})".to_string()),
+    );
+    config.insert(
+        "format_urgent".to_string(),
+        toml::Value::String("!{num}!".to_string()),
+    );
+    let mut module = WorkspacesModule::new(&ModuleConfig {
+        name: "workspaces".to_string(),
+        enabled: true,
+        config,
+    });
+    let ctx = i3neu_bar::modules::ModuleContext {
+        conn: &conn,
+        root,
+        screen_num,
+    };
+    let output = module
+        .update(&ctx)
+        .expect("the workspaces module must update");
+    assert_eq!(output.text, "[1](2)");
+
+    set_atom_list(
+        &conn,
+        managed,
+        "_NET_WM_STATE",
+        &["_NET_WM_STATE_DEMANDS_ATTENTION"],
+    );
+    let output = module
+        .update(&ctx)
+        .expect("the workspaces module must update urgent state");
+    assert_eq!(output.text, "[1]!2!");
+
+    set_atom_list(&conn, managed, "_NET_WM_STATE", &[]);
+    let output = module
+        .update(&ctx)
+        .expect("the workspaces module must clear urgent state");
+    assert_eq!(output.text, "[1](2)");
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn renderer_uploads_masked_text_pixels_to_the_window() {
     // no-assert-ok: X11 is unsupported on this platform
     eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn workspace_occupancy_uses_only_the_ewmh_client_list() {
+    // no-assert-ok: X11 is unsupported on this platform
+    eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn bar_follows_root_resolution_changes() {
+    // no-assert-ok: X11 is unsupported on this platform
+    eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_display_mode(display: &str, width: u16, height: u16) {
+    let mode = format!("{width}x{height}");
+    let output = Command::new("xrandr")
+        .args(["--display", display, "--output", "default", "--mode", &mode])
+        .output()
+        .expect("xrandr must be available for the RandR integration test");
+    assert!(
+        output.status.success(),
+        "xrandr must resize {display}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_dock_window(conn: &RustConnection, root: Window) -> Option<Window> {
+    let children = conn.query_tree(root).ok()?.reply().ok()?.children;
+    children.into_iter().find(|&window| {
+        conn.get_window_attributes(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|attributes| {
+                attributes.override_redirect && attributes.map_state == MapState::VIEWABLE
+            })
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_cardinals(
+    conn: &RustConnection,
+    window: Window,
+    property: u32,
+    count: usize,
+) -> Option<Vec<u32>> {
+    let reply = conn
+        .get_property(false, window, property, AtomEnum::CARDINAL, 0, count as u32)
+        .ok()?
+        .reply()
+        .ok()?;
+    reply.value32().map(|values| values.collect())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_cardinal(conn: &RustConnection, window: Window, name: &str, values: &[u32]) {
+    let atom = conn
+        .intern_atom(false, name.as_bytes())
+        .expect("must intern a cardinal property")
+        .reply()
+        .expect("must receive a cardinal property")
+        .atom;
+    let data: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect();
+    conn.change_property(
+        x11rb::protocol::xproto::PropMode::REPLACE,
+        window,
+        atom,
+        AtomEnum::CARDINAL,
+        32,
+        values.len() as u32,
+        &data,
+    )
+    .expect("must set a cardinal property")
+    .check()
+    .expect("must set a cardinal property");
+    conn.flush().expect("must flush property changes");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_window_list(conn: &RustConnection, window: Window, name: &str, values: &[Window]) {
+    let atom = conn
+        .intern_atom(false, name.as_bytes())
+        .expect("must intern a window-list property")
+        .reply()
+        .expect("must receive a window-list property")
+        .atom;
+    let data: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect();
+    conn.change_property(
+        x11rb::protocol::xproto::PropMode::REPLACE,
+        window,
+        atom,
+        AtomEnum::WINDOW,
+        32,
+        values.len() as u32,
+        &data,
+    )
+    .expect("must set a window-list property")
+    .check()
+    .expect("must set a window-list property");
+    conn.flush().expect("must flush property changes");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_atom_list(conn: &RustConnection, window: Window, property_name: &str, atom_names: &[&str]) {
+    let property = conn
+        .intern_atom(false, property_name.as_bytes())
+        .expect("must intern an atom-list property")
+        .reply()
+        .expect("must receive an atom-list property")
+        .atom;
+    let atoms: Vec<u32> = atom_names
+        .iter()
+        .map(|name| {
+            conn.intern_atom(false, name.as_bytes())
+                .expect("must intern an atom-list value")
+                .reply()
+                .expect("must receive an atom-list value")
+                .atom
+        })
+        .collect();
+    let data: Vec<u8> = atoms.iter().flat_map(|atom| atom.to_ne_bytes()).collect();
+    conn.change_property(
+        x11rb::protocol::xproto::PropMode::REPLACE,
+        window,
+        property,
+        AtomEnum::ATOM,
+        32,
+        atoms.len() as u32,
+        &data,
+    )
+    .expect("must set an atom-list property")
+    .check()
+    .expect("must set an atom-list property");
+    conn.flush().expect("must flush atom-list property changes");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = check() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -192,13 +518,18 @@ struct TestDisplay {
 #[cfg(not(target_os = "windows"))]
 impl TestDisplay {
     fn start() -> Self {
+        Self::start_with_size(320, 64)
+    }
+
+    fn start_with_size(width: u16, height: u16) -> Self {
+        let screen = format!("{width}x{height}x24");
         let mut child = Command::new("Xvfb")
             .args([
                 "-displayfd",
                 "1",
                 "-screen",
                 "0",
-                "320x64x24",
+                &screen,
                 "-nolisten",
                 "tcp",
             ])
@@ -234,6 +565,67 @@ impl TestDisplay {
 
 #[cfg(not(target_os = "windows"))]
 impl Drop for TestDisplay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct NestedDisplay {
+    _host: TestDisplay,
+    child: Child,
+    name: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl NestedDisplay {
+    fn start() -> Self {
+        let host = TestDisplay::start_with_size(1280, 1024);
+        let mut child = Command::new("Xephyr")
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "800x600x24",
+                "-resizeable",
+                "-nolisten",
+                "tcp",
+            ])
+            .env("DISPLAY", &host.name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Xephyr must be available for the RandR integration test");
+        let stdout = child.stdout.take().expect("Xephyr stdout must be piped");
+        let (display_tx, display_rx) = mpsc::channel();
+        let _ = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut display_number = String::new();
+            if reader.read_line(&mut display_number).is_ok() {
+                let _ = display_tx.send(display_number);
+            }
+        });
+
+        let display_number = display_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Xephyr must report its display number within ten seconds");
+        let display_number = display_number.trim();
+        assert!(
+            !display_number.is_empty(),
+            "Xephyr did not report a display number"
+        );
+
+        Self {
+            _host: host,
+            child,
+            name: format!(":{display_number}"),
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for NestedDisplay {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

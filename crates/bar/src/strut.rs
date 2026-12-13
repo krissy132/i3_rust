@@ -1,6 +1,6 @@
 //! Strut management for reserving screen space for the bar.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode, Window};
@@ -10,41 +10,32 @@ use x11rb::rust_connection::RustConnection;
 pub struct StrutManager {
     conn: Arc<RustConnection>,
     window: Window,
-    root: Window,
     position: String,
     height: u32,
 }
 
 impl StrutManager {
     /// Create a new strut manager.
-    pub fn new(
-        conn: Arc<RustConnection>,
-        window: Window,
-        root: Window,
-        position: String,
-        height: u32,
-    ) -> Self {
+    pub fn new(conn: Arc<RustConnection>, window: Window, position: String, height: u32) -> Self {
         Self {
             conn,
             window,
-            root,
             position,
             height,
         }
     }
 
-    /// Apply struts to reserve screen space.
-    pub fn apply(&self) -> Result<()> {
-        // Get screen dimensions
-        let setup = self.conn.setup();
-        let screen = setup
-            .roots
-            .iter()
-            .find(|s| s.root == self.root)
-            .context("root window not found in setup")?;
-        let screen_width = screen.width_in_pixels as u32;
-        let _screen_height = screen.height_in_pixels as u32;
+    /// Update the effective bar height used for the next strut update.
+    pub fn set_height(&mut self, height: u32) {
+        self.height = height;
+    }
 
+    /// Apply struts to reserve screen space.
+    ///
+    /// `screen_width` is the live root-window width. The dimensions stored in
+    /// the X11 connection setup are immutable and become stale after a RandR
+    /// resolution change.
+    pub fn apply(&self, screen_width: u32) -> Result<()> {
         // Calculate strut values
         let (left, right, top, bottom) = match self.position.as_str() {
             "top" => (0, 0, self.height, 0),
@@ -63,9 +54,8 @@ impl StrutManager {
             bottom_start_x,
             bottom_end_x,
         ) = match self.position.as_str() {
-            "top" => (0, 0, 0, 0, 0, screen_width, 0, 0),
-            "bottom" => (0, 0, 0, 0, 0, screen_width, 0, 0),
-            _ => (0, 0, 0, 0, 0, screen_width, 0, 0),
+            "top" | "bottom" => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
+            _ => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
         };
 
         // Set _NET_WM_STRUT (4 values: left, right, top, bottom)

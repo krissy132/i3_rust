@@ -1,8 +1,9 @@
 //! Clock module for the status bar.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 use toml::Value;
 
@@ -34,6 +35,27 @@ impl ClockModule {
             last_update: 0,
         }
     }
+
+    /// Format a timestamp without using `DelayedFormat`'s `Display` impl.
+    ///
+    /// Chrono's display implementation panics for malformed format strings.
+    /// `write_to` reports the same condition as a formatting error instead,
+    /// keeping a bad runtime configuration from taking down the bar.
+    fn format_timestamp(&self, timestamp: u64) -> Result<String> {
+        let datetime: DateTime<Local> = Local
+            .timestamp_opt(
+                i64::try_from(timestamp).context("clock timestamp is too large")?,
+                0,
+            )
+            .single()
+            .context("clock timestamp cannot be represented in the local timezone")?;
+        let mut text = String::new();
+        datetime
+            .format(&self.format)
+            .write_to(&mut text)
+            .with_context(|| format!("invalid clock format: {:?}", self.format))?;
+        Ok(text)
+    }
 }
 
 impl Module for ClockModule {
@@ -54,11 +76,7 @@ impl Module for ClockModule {
         }
         self.last_update = now;
 
-        let datetime: DateTime<Local> = Local
-            .timestamp_opt(now as i64, 0)
-            .single()
-            .unwrap_or_default();
-        let text = datetime.format(&self.format).to_string();
+        let text = self.format_timestamp(now)?;
 
         Ok(ModuleOutput {
             text,
@@ -69,5 +87,35 @@ impl Module for ClockModule {
     fn config(&self) -> &HashMap<String, Value> {
         static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(HashMap::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ModuleConfig;
+
+    fn module_with_format(format: &str) -> ClockModule {
+        let mut config = HashMap::new();
+        config.insert("format".to_string(), Value::String(format.to_string()));
+        ClockModule::new(&ModuleConfig {
+            name: "clock".to_string(),
+            enabled: true,
+            config,
+        })
+    }
+
+    #[test]
+    fn invalid_format_returns_an_error_instead_of_panicking() {
+        let module = module_with_format("%Q");
+        let error = module.format_timestamp(1_700_000_000).unwrap_err();
+        assert!(error.to_string().contains("invalid clock format"));
+    }
+
+    #[test]
+    fn valid_format_is_rendered() {
+        let module = module_with_format("%Y");
+        let text = module.format_timestamp(1_700_000_000).unwrap();
+        assert_eq!(text, "2023");
     }
 }

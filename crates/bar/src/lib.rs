@@ -14,6 +14,7 @@
 #![allow(unused_imports)]
 
 pub mod config;
+mod font;
 pub mod modules;
 pub mod render;
 pub mod strut;
@@ -26,16 +27,68 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use i3neu_wm_core::Rect;
 use x11rb::connection::Connection;
+use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent, ConnectionExt,
-    CreateWindowAux, EventMask, Gravity, PropMode, StackMode, Window, WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt, CreateWindowAux, EventMask, Gravity, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 pub use crate::config::BarConfig;
+use crate::config::MAX_BAR_HEIGHT;
 use crate::modules::{Module, ModuleContext, ModuleOutput};
 use crate::render::BarRenderer;
 use crate::strut::StrutManager;
+
+/// Geometry of the bar window in root-window coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BarGeometry {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+impl BarGeometry {
+    /// Compute safe geometry for the current root screen.
+    ///
+    /// The configured height is bounded before it is converted to an X11
+    /// dimension and is additionally capped to the screen height. This keeps
+    /// every cast lossless and prevents an oversized bar from reserving more
+    /// space than the screen contains.
+    fn new(
+        position: &str,
+        screen_width: u16,
+        screen_height: u16,
+        configured_height: u32,
+    ) -> Result<Self> {
+        if configured_height == 0 || configured_height > MAX_BAR_HEIGHT {
+            anyhow::bail!(
+                "bar height must be between 1 and {MAX_BAR_HEIGHT} pixels, got {configured_height}"
+            );
+        }
+        if screen_width == 0 || screen_height == 0 {
+            anyhow::bail!("bar cannot be created on an empty screen");
+        }
+
+        let height = configured_height.min(u32::from(screen_height));
+        let y = match position {
+            "top" => 0i32,
+            "bottom" => i32::from(screen_height) - height as i32,
+            other => anyhow::bail!("unsupported bar position: {other}"),
+        };
+        let x = 0i16;
+        let y = i16::try_from(y).context("bar y coordinate does not fit into X11")?;
+        let height = u16::try_from(height).context("bar height does not fit into X11")?;
+
+        Ok(Self {
+            x,
+            y,
+            width: screen_width,
+            height,
+        })
+    }
+}
 
 /// The main status bar struct.
 pub struct Bar {
@@ -44,6 +97,7 @@ pub struct Bar {
     root: Window,
     config: BarConfig,
     window: Window,
+    geometry: BarGeometry,
     renderer: BarRenderer,
     strut_manager: StrutManager,
     modules: Vec<Box<dyn Module>>,
@@ -71,18 +125,20 @@ impl Bar {
         let visual = screen.root_visual;
         let default_colormap = screen.default_colormap;
 
+        // Subscribe before creating any bar resources so a failure cannot leave
+        // an orphaned dock window behind. RandR screen-change events keep the
+        // bar aligned with the root window after a resolution change.
+        conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE)?
+            .check()?;
+
         // Create the bar window
         let window = conn.generate_id().context("generate window id")?;
 
-        // Calculate initial geometry
-        let screen_width = screen.width_in_pixels;
-        let screen_height = screen.height_in_pixels as i16;
-        let bar_height = config.height as u16;
-        let (x, y, width) = match config.position.as_str() {
-            "top" => (0i16, 0i16, screen_width),
-            "bottom" => (0i16, screen_height - bar_height as i16, screen_width),
-            _ => (0i16, 0i16, screen_width),
-        };
+        // The setup dimensions describe the server's initial screen and do not
+        // change after RandR resizes it. Query the live root geometry instead.
+        let (screen_width, screen_height) = Self::root_size(&conn, root)?;
+        let geometry =
+            BarGeometry::new(&config.position, screen_width, screen_height, config.height)?;
 
         // Create window as override-redirect dock
         let aux = CreateWindowAux::new()
@@ -94,10 +150,10 @@ impl Bar {
             depth,
             window,
             root,
-            x,
-            y,
-            width,
-            bar_height,
+            geometry.x,
+            geometry.y,
+            geometry.width,
+            geometry.height,
             0,
             WindowClass::INPUT_OUTPUT,
             visual,
@@ -129,15 +185,14 @@ impl Bar {
         let strut_manager = StrutManager::new(
             conn.clone(),
             window,
-            root,
             config.position.clone(),
-            u32::from(bar_height),
+            u32::from(geometry.height),
         );
-        strut_manager.apply()?;
+        strut_manager.apply(u32::from(geometry.width))?;
 
         // Create renderer with initial geometry (window is created with known size)
-        let initial_width = screen_width as u32;
-        let initial_height = config.height;
+        let initial_width = u32::from(geometry.width);
+        let initial_height = u32::from(geometry.height);
         let renderer = BarRenderer::new(
             conn.clone(),
             window,
@@ -159,6 +214,7 @@ impl Bar {
             root,
             config,
             window,
+            geometry,
             renderer,
             strut_manager,
             modules,
@@ -166,6 +222,52 @@ impl Bar {
             running: Arc::new(Mutex::new(true)),
             shutdown_signal,
         })
+    }
+
+    /// Read the live size of the root window.
+    fn root_size(conn: &RustConnection, root: Window) -> Result<(u16, u16)> {
+        let geometry = conn.get_geometry(root)?.reply()?;
+        if geometry.width == 0 || geometry.height == 0 {
+            anyhow::bail!("root window has an empty geometry");
+        }
+        Ok((geometry.width, geometry.height))
+    }
+
+    /// Recompute the bar geometry and all size-dependent resources.
+    fn refresh_geometry(&mut self) -> Result<()> {
+        let (screen_width, screen_height) = Self::root_size(&self.conn, self.root)?;
+        let geometry = BarGeometry::new(
+            &self.config.position,
+            screen_width,
+            screen_height,
+            self.config.height,
+        )?;
+
+        if geometry != self.geometry {
+            // Allocate the new backing resources before changing the window.
+            // A failed allocation therefore leaves the previous bar usable.
+            self.renderer
+                .resize(u32::from(geometry.width), u32::from(geometry.height))?;
+            self.conn
+                .configure_window(
+                    self.window,
+                    &ConfigureWindowAux::new()
+                        .x(i32::from(geometry.x))
+                        .y(i32::from(geometry.y))
+                        .width(u32::from(geometry.width))
+                        .height(u32::from(geometry.height)),
+                )?
+                .check()?;
+            self.geometry = geometry;
+        }
+
+        // Struts depend on both the current root width and the effective bar
+        // height, so refresh them even when the window geometry did not move.
+        self.strut_manager
+            .set_height(u32::from(self.geometry.height));
+        self.strut_manager.apply(u32::from(self.geometry.width))?;
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Create module instances from configuration.
@@ -262,6 +364,12 @@ impl Bar {
                     // Could handle button clicks on modules here
                 }
             }
+            Event::RandrScreenChangeNotify(ev) if ev.root == self.root => {
+                self.refresh_geometry()?;
+                self.update_modules()?;
+                self.renderer.render(&self.module_outputs)?;
+                self.conn.flush()?;
+            }
             _ => {}
         }
         Ok(())
@@ -309,5 +417,32 @@ impl Drop for Bar {
         let _ = self.strut_manager.remove();
         let _ = (*self.conn).destroy_window(self.window);
         let _ = (*self.conn).flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_geometry_rejects_oversized_height() {
+        let err = BarGeometry::new("top", 1920, 1080, MAX_BAR_HEIGHT + 1).unwrap_err();
+        assert!(err.to_string().contains("bar height"));
+    }
+
+    #[test]
+    fn bar_geometry_caps_height_to_the_screen() {
+        let geometry = BarGeometry::new("bottom", 1920, 200, 1024).unwrap();
+        assert_eq!(geometry.width, 1920);
+        assert_eq!(geometry.height, 200);
+        assert_eq!(geometry.y, 0);
+    }
+
+    #[test]
+    fn bottom_bar_geometry_uses_screen_coordinates() {
+        let geometry = BarGeometry::new("bottom", 1920, 1080, 28).unwrap();
+        assert_eq!(geometry.x, 0);
+        assert_eq!(geometry.y, 1052);
+        assert_eq!(geometry.height, 28);
     }
 }

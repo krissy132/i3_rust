@@ -15,7 +15,7 @@
 //! X11 backend (`x11.rs`) is a thin layer that calls these methods and applies
 //! the returned rects to the real server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use i3neu_wm_core::{CoreError, Direction, Orientation, Rect, Tree, WindowId};
 
@@ -799,6 +799,12 @@ pub struct Session {
     /// **Global Window -> Workspace mapping** (O(1) lookup).
     /// Invariant: keys == union of all workspace registries' keys.
     window_workspace: HashMap<u32, u32>,
+    /// Live urgency flags for managed windows.
+    ///
+    /// Urgency is derived from the EWMH `_NET_WM_STATE_DEMANDS_ATTENTION`
+    /// state and is deliberately not part of the persisted snapshot: it is a
+    /// transient client hint, not layout or policy state.
+    urgent_windows: HashSet<u32>,
 }
 
 impl Default for Session {
@@ -817,6 +823,7 @@ impl Session {
             current_workspace: 1,
             workspace_monitors: HashMap::new(),
             window_workspace: HashMap::new(),
+            urgent_windows: HashSet::new(),
         }
     }
 
@@ -834,6 +841,7 @@ impl Session {
             current_workspace,
             workspace_monitors: HashMap::new(),
             window_workspace,
+            urgent_windows: HashSet::new(),
         }
     }
 
@@ -970,6 +978,7 @@ impl Session {
             .window_workspace
             .remove(&id)
             .ok_or(CoreError::WindowNotFound(WindowId(id)))?;
+        self.urgent_windows.remove(&id);
         self.workspace_mut(ws_num).unmanage(id)?;
         Ok(())
     }
@@ -987,6 +996,38 @@ impl Session {
             .get(&id)
             .and_then(|ws| self.workspaces.get(ws))
             .and_then(|ws| ws.title(id))
+    }
+
+    /// Set whether a managed window demands attention.
+    ///
+    /// The flag mirrors the client's EWMH
+    /// `_NET_WM_STATE_DEMANDS_ATTENTION` state. It is intentionally live-only
+    /// and is not included in persistence snapshots.
+    pub fn set_urgent(&mut self, id: u32, urgent: bool) -> Result<(), CoreError> {
+        if !self.window_workspace.contains_key(&id) {
+            return Err(CoreError::WindowNotFound(WindowId(id)));
+        }
+        if urgent {
+            self.urgent_windows.insert(id);
+        } else {
+            self.urgent_windows.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Whether a managed window currently demands attention.
+    pub fn is_urgent(&self, id: u32) -> bool {
+        self.urgent_windows.contains(&id)
+    }
+
+    /// Whether any managed window on a workspace demands attention.
+    pub fn workspace_is_urgent(&self, number: u32) -> bool {
+        self.workspace(number).is_some_and(|workspace| {
+            workspace
+                .managed_ids()
+                .iter()
+                .any(|id| self.urgent_windows.contains(id))
+        })
     }
 
     /// True if the window is currently managed (in any workspace).
@@ -1196,6 +1237,14 @@ impl Session {
                 return Err(CoreError::InvalidTree);
             }
         }
+        // Urgency may only refer to managed windows.
+        if self
+            .urgent_windows
+            .iter()
+            .any(|id| !self.window_workspace.contains_key(id))
+        {
+            return Err(CoreError::InvalidTree);
+        }
         Ok(())
     }
 
@@ -1230,6 +1279,7 @@ impl Session {
             current_workspace,
             workspace_monitors: HashMap::new(),
             window_workspace,
+            urgent_windows: HashSet::new(),
         })
     }
 
@@ -1407,6 +1457,39 @@ mod tests {
         assert_eq!(s.managed_ids(), vec![1]);
         assert_eq!(s.title(1), Some("new"));
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn urgency_tracks_windows_and_follows_workspace_moves() {
+        let mut s = session();
+        s.manage(1, "urgent").unwrap();
+        s.set_urgent(1, true).unwrap();
+        assert!(s.is_urgent(1));
+        assert!(s.workspace_is_urgent(1));
+        assert!(!s.workspace_is_urgent(2));
+
+        s.switch_workspace(2);
+        s.manage(2, "other urgent").unwrap();
+        s.set_urgent(2, true).unwrap();
+        assert!(s.workspace_is_urgent(1));
+        assert!(s.workspace_is_urgent(2));
+
+        s.move_window_to_workspace(1, 2).unwrap();
+        assert!(s.is_urgent(1));
+        assert!(!s.workspace_is_urgent(1));
+        assert!(s.workspace_is_urgent(2));
+
+        s.unmanage(1).unwrap();
+        assert!(!s.is_urgent(1));
+        assert!(s.workspace_is_urgent(2));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn urgency_can_only_be_set_for_managed_windows() {
+        let mut s = session();
+        let err = s.set_urgent(999, true).unwrap_err();
+        assert!(matches!(err, CoreError::WindowNotFound(_)));
     }
 
     #[test]

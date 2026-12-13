@@ -76,7 +76,7 @@ fn workspaces(state: &WmState) -> Vec<WorkspaceInfo> {
             session.workspace(num).map(|ws| WorkspaceInfo {
                 name: num.to_string(),
                 focused: num == current,
-                urgent: false,
+                urgent: session.workspace_is_urgent(num),
                 window_count: ws.managed_ids().len() as u32,
                 rect: rect_info(&ws.screen()),
             })
@@ -119,7 +119,7 @@ fn windows(state: &WmState, workspace: Option<&str>) -> Vec<WindowInfo> {
                     window_class: String::new(),
                     workspace: num.to_string(),
                     focused: focused == Some(id),
-                    urgent: false,
+                    urgent: session.is_urgent(id),
                     floating: false,
                     rect: rect_info(&rect),
                 });
@@ -342,6 +342,29 @@ mod tests {
                     workspaces[0].rect,
                     i3neu_protocol::RectInfo::new(0, 0, 1000, 800)
                 );
+            }
+            other => panic!("expected Workspaces, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_urgency_is_reported_for_windows_and_workspaces() {
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "urgent").unwrap();
+        session.lock().unwrap().set_urgent(101, true).unwrap();
+        let mut state = state().with_session(session);
+
+        match handle_request(&mut state, Request::GetWindows { workspace: None }) {
+            Reply::Windows { windows } => {
+                assert_eq!(windows.len(), 1);
+                assert!(windows[0].urgent);
+            }
+            other => panic!("expected Windows, got {other:?}"),
+        }
+        match handle_request(&mut state, Request::GetWorkspaces) {
+            Reply::Workspaces { workspaces } => {
+                assert_eq!(workspaces.len(), 1);
+                assert!(workspaces[0].urgent);
             }
             other => panic!("expected Workspaces, got {other:?}"),
         }

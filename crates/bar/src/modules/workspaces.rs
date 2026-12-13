@@ -9,6 +9,70 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
 
+fn intern_atom(ctx: &ModuleContext<'_>, name: &[u8]) -> Result<u32> {
+    Ok(ctx.conn.intern_atom(true, name)?.reply()?.atom)
+}
+
+fn read_cardinal(conn: &RustConnection, window: Window, property: u32) -> Option<u32> {
+    if property == 0 {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, window, property, AtomEnum::CARDINAL, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.format != 32 {
+        return None;
+    }
+    let bytes = reply.value.get(..4)?;
+    Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+}
+
+fn read_window_list(conn: &RustConnection, root: Window, property: u32) -> Vec<Window> {
+    if property == 0 {
+        return Vec::new();
+    }
+    let Ok(cookie) = conn.get_property(false, root, property, AtomEnum::WINDOW, 0, 65_536) else {
+        return Vec::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return Vec::new();
+    };
+    if reply.format != 32 {
+        return Vec::new();
+    }
+    reply
+        .value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_ne_bytes(*bytes))
+        .collect()
+}
+
+fn window_has_state(
+    conn: &RustConnection,
+    window: Window,
+    state_property: u32,
+    state: u32,
+) -> bool {
+    let Ok(cookie) = conn.get_property(false, window, state_property, AtomEnum::ATOM, 0, 1_024)
+    else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    reply.format == 32
+        && reply
+            .value
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|bytes| u32::from_ne_bytes(*bytes) == state)
+}
+
 /// Workspaces module displaying workspace numbers and status.
 pub struct WorkspacesModule {
     show_empty: bool,
@@ -68,152 +132,59 @@ impl WorkspacesModule {
 
     /// Get workspace info from EWMH atoms.
     fn get_workspace_info(&self, ctx: &ModuleContext) -> Result<(u32, Vec<u32>, Vec<u32>)> {
-        // Get _NET_CURRENT_DESKTOP (0-indexed)
-        let net_current_desktop = ctx
-            .conn
-            .intern_atom(true, b"_NET_CURRENT_DESKTOP")?
-            .reply()?
-            .atom;
-        let current_desktop = if net_current_desktop != 0 {
-            let reply = ctx
-                .conn
-                .get_property(
-                    false,
-                    ctx.root,
-                    net_current_desktop,
-                    AtomEnum::CARDINAL,
-                    0,
-                    1,
-                )?
-                .reply()?;
-            if reply.format == 32 && reply.value.len() >= 4 {
-                u32::from_ne_bytes(reply.value[0..4].try_into().unwrap()) + 1 // Convert to 1-indexed
-            } else {
-                1
-            }
-        } else {
-            1
-        };
+        let net_current_desktop = intern_atom(ctx, b"_NET_CURRENT_DESKTOP")?;
+        let current_desktop = read_cardinal(ctx.conn, ctx.root, net_current_desktop)
+            .filter(|desktop| *desktop != u32::MAX)
+            .map(|desktop| desktop + 1)
+            .unwrap_or(1);
 
-        // Get _NET_NUMBER_OF_DESKTOPS
-        let net_number_of_desktops = ctx
-            .conn
-            .intern_atom(true, b"_NET_NUMBER_OF_DESKTOPS")?
-            .reply()?
-            .atom;
-        let num_desktops = if net_number_of_desktops != 0 {
-            let reply = ctx
-                .conn
-                .get_property(
-                    false,
-                    ctx.root,
-                    net_number_of_desktops,
-                    AtomEnum::CARDINAL,
-                    0,
-                    1,
-                )?
-                .reply()?;
-            if reply.format == 32 && reply.value.len() >= 4 {
-                u32::from_ne_bytes(reply.value[0..4].try_into().unwrap()).max(1)
-            } else {
-                1
-            }
-        } else {
-            1
-        };
+        let net_number_of_desktops = intern_atom(ctx, b"_NET_NUMBER_OF_DESKTOPS")?;
+        let num_desktops = read_cardinal(ctx.conn, ctx.root, net_number_of_desktops)
+            .unwrap_or(1)
+            .max(1);
 
-        // Get workspaces with windows by scanning _NET_WM_DESKTOP on all windows
-        // This is a simplified approach - in reality we'd query the WM via IPC
-        // For now, we'll just return all workspaces up to num_desktops
+        let net_client_list = intern_atom(ctx, b"_NET_CLIENT_LIST")?;
+        let clients = read_window_list(ctx.conn, ctx.root, net_client_list);
+
+        let net_wm_desktop = intern_atom(ctx, b"_NET_WM_DESKTOP")?;
+        let net_wm_state = intern_atom(ctx, b"_NET_WM_STATE")?;
+        let net_wm_state_demands_attention = intern_atom(ctx, b"_NET_WM_STATE_DEMANDS_ATTENTION")?;
+
         let mut workspaces_with_windows = Vec::new();
         let mut urgent_workspaces = Vec::new();
 
-        // Query all windows on root to find their desktops
-        let children = ctx.conn.query_tree(ctx.root)?.reply()?.children;
-
-        let net_wm_desktop = ctx
-            .conn
-            .intern_atom(true, b"_NET_WM_DESKTOP")?
-            .reply()?
-            .atom;
-
-        let net_wm_state = ctx.conn.intern_atom(true, b"_NET_WM_STATE")?.reply()?.atom;
-
-        let net_wm_state_demands_attention = ctx
-            .conn
-            .intern_atom(true, b"_NET_WM_STATE_DEMANDS_ATTENTION")?
-            .reply()?
-            .atom;
-
-        for window in children {
-            // Check _NET_WM_DESKTOP
-            if net_wm_desktop != 0 {
-                if let Ok(reply) =
-                    ctx.conn
-                        .get_property(false, window, net_wm_desktop, AtomEnum::CARDINAL, 0, 1)
-                {
-                    if let Ok(reply) = reply.reply() {
-                        if reply.format == 32 && reply.value.len() >= 4 {
-                            let desktop = u32::from_ne_bytes(reply.value[0..4].try_into().unwrap());
-                            if desktop != 0xFFFFFFFF && desktop < num_desktops {
-                                let ws_num = desktop + 1; // Convert to 1-indexed
-                                if !workspaces_with_windows.contains(&ws_num) {
-                                    workspaces_with_windows.push(ws_num);
-                                }
-                            }
-                        }
-                    }
-                }
+        // Only windows published in _NET_CLIENT_LIST are managed by the WM.
+        // Root children that the WM does not manage must not make a workspace
+        // appear occupied.
+        for window in clients {
+            let Some(desktop) = read_cardinal(ctx.conn, window, net_wm_desktop) else {
+                continue;
+            };
+            if desktop == u32::MAX || desktop >= num_desktops {
+                continue;
+            }
+            let workspace = desktop + 1;
+            if !workspaces_with_windows.contains(&workspace) {
+                workspaces_with_windows.push(workspace);
             }
 
-            // Check for urgency (_NET_WM_STATE_DEMANDS_ATTENTION)
-            if self.show_urgent && net_wm_state != 0 && net_wm_state_demands_attention != 0 {
-                if let Ok(reply) =
-                    ctx.conn
-                        .get_property(false, window, net_wm_state, AtomEnum::ATOM, 0, 64)
-                {
-                    if let Ok(reply) = reply.reply() {
-                        if reply.format == 32 {
-                            for chunk in reply.value.as_chunks::<4>().0 {
-                                let atom = u32::from_ne_bytes(*chunk);
-                                if atom == net_wm_state_demands_attention {
-                                    if net_wm_desktop != 0 {
-                                        if let Ok(d_reply) = ctx.conn.get_property(
-                                            false,
-                                            window,
-                                            net_wm_desktop,
-                                            AtomEnum::CARDINAL,
-                                            0,
-                                            1,
-                                        ) {
-                                            if let Ok(d_reply) = d_reply.reply() {
-                                                if d_reply.format == 32 && d_reply.value.len() >= 4
-                                                {
-                                                    let desktop = u32::from_ne_bytes(
-                                                        d_reply.value[0..4].try_into().unwrap(),
-                                                    );
-                                                    if desktop != 0xFFFFFFFF
-                                                        && desktop < num_desktops
-                                                    {
-                                                        let ws_num = desktop + 1;
-                                                        if !urgent_workspaces.contains(&ws_num) {
-                                                            urgent_workspaces.push(ws_num);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if self.show_urgent
+                && net_wm_state != 0
+                && net_wm_state_demands_attention != 0
+                && window_has_state(
+                    ctx.conn,
+                    window,
+                    net_wm_state,
+                    net_wm_state_demands_attention,
+                )
+                && !urgent_workspaces.contains(&workspace)
+            {
+                urgent_workspaces.push(workspace);
             }
         }
 
-        workspaces_with_windows.sort();
-        urgent_workspaces.sort();
+        workspaces_with_windows.sort_unstable();
+        urgent_workspaces.sort_unstable();
 
         Ok((current_desktop, workspaces_with_windows, urgent_workspaces))
     }

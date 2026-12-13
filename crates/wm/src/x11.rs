@@ -160,9 +160,11 @@ struct Atoms {
     net_supported: u32,
     net_supporting_wm_check: u32,
     net_active_window: u32,
-    // EWMH state atoms (for fullscreen)
+    net_client_list: u32,
+    // EWMH state atoms
     net_wm_state: u32,
     net_wm_state_fullscreen: u32,
+    net_wm_state_demands_attention: u32,
     // Strut atoms (for dock/panel detection)
     net_wm_strut: u32,
     net_wm_strut_partial: u32,
@@ -424,9 +426,11 @@ impl X11Backend {
                 net_supported: 0,
                 net_supporting_wm_check: 0,
                 net_active_window: 0,
-                // EWMH state atoms (for fullscreen)
+                net_client_list: 0,
+                // EWMH state atoms
                 net_wm_state: 0,
                 net_wm_state_fullscreen: 0,
+                net_wm_state_demands_attention: 0,
                 // Strut atoms (for dock/panel detection)
                 net_wm_strut: 0,
                 net_wm_strut_partial: 0,
@@ -876,6 +880,20 @@ impl X11Backend {
             .sum();
         // Publish the restored session (with the restored tree) to the shared mutex
         *self.sess() = session;
+        // Adopt the current EWMH states of every managed window. This covers
+        // windows that were already demanding attention before the WM started.
+        let managed_windows: Vec<Window> = {
+            let session = self.sess();
+            session
+                .workspace_numbers()
+                .into_iter()
+                .flat_map(|number| session.managed_ids_on_workspace(number))
+                .collect()
+        };
+        for window in managed_windows {
+            self.watch_managed_window_properties(window);
+            let _ = self.sync_window_ewmh_state(window);
+        }
         self.update_desktop_count_and_names();
         self.update_current_desktop();
         self.apply_layout();
@@ -957,6 +975,11 @@ impl X11Backend {
             net_active_window = self.atoms.net_active_window,
             "interned _NET_ACTIVE_WINDOW"
         );
+        self.atoms.net_client_list = self.intern_atom("_NET_CLIENT_LIST", false);
+        tracing::debug!(
+            net_client_list = self.atoms.net_client_list,
+            "interned _NET_CLIENT_LIST"
+        );
         // EWMH state atoms — create if they don't exist
         self.atoms.net_wm_state = self.intern_atom("_NET_WM_STATE", false);
         tracing::debug!(
@@ -967,6 +990,12 @@ impl X11Backend {
         tracing::debug!(
             net_wm_state_fullscreen = self.atoms.net_wm_state_fullscreen,
             "interned _NET_WM_STATE_FULLSCREEN"
+        );
+        self.atoms.net_wm_state_demands_attention =
+            self.intern_atom("_NET_WM_STATE_DEMANDS_ATTENTION", false);
+        tracing::debug!(
+            net_wm_state_demands_attention = self.atoms.net_wm_state_demands_attention,
+            "interned _NET_WM_STATE_DEMANDS_ATTENTION"
         );
         // Strut atoms (for dock/panel detection)
         self.atoms.net_wm_strut = self.intern_atom("_NET_WM_STRUT", false);
@@ -1120,6 +1149,7 @@ impl X11Backend {
         // Initialize desktop count and names (workspace 1)
         self.update_desktop_count_and_names();
         self.update_current_desktop();
+        self.update_client_list();
 
         // Flush to ensure all properties are set
         let _ = self.conn.flush();
@@ -1137,6 +1167,9 @@ impl X11Backend {
         }
         if self.atoms.net_active_window != 0 {
             atoms.push(self.atoms.net_active_window);
+        }
+        if self.atoms.net_client_list != 0 {
+            atoms.push(self.atoms.net_client_list);
         }
         if self.atoms.net_number_of_desktops != 0 {
             atoms.push(self.atoms.net_number_of_desktops);
@@ -1159,12 +1192,15 @@ impl X11Backend {
         if self.atoms.delete_window != 0 {
             atoms.push(self.atoms.delete_window);
         }
-        // Fullscreen state atoms
+        // Window-state atoms
         if self.atoms.net_wm_state != 0 {
             atoms.push(self.atoms.net_wm_state);
         }
         if self.atoms.net_wm_state_fullscreen != 0 {
             atoms.push(self.atoms.net_wm_state_fullscreen);
+        }
+        if self.atoms.net_wm_state_demands_attention != 0 {
+            atoms.push(self.atoms.net_wm_state_demands_attention);
         }
         atoms
     }
@@ -2124,18 +2160,19 @@ impl X11Backend {
                     let _ = self.sess().set_floating(req.window, true);
                     tracing::debug!(window = req.window, "dialog window auto-floated");
                 }
-                // Select PropertyChange on the client window to track title changes.
-                // ButtonPress is handled via passive grabs on the root window (see refresh_button_grabs).
-                let _ = self.conn.change_window_attributes(
-                    req.window,
-                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-                );
+                // Select PropertyChange on the client window to track title and
+                // EWMH state changes. ButtonPress is handled via passive grabs
+                // on the root window (see refresh_button_grabs).
+                self.watch_managed_window_properties(req.window);
                 // Map first, then lay out: `SetInputFocus` on a window that is
                 // not yet viewable fails with a `Match` error, so the layout —
                 // and with it the focus change to the newly managed window —
                 // has to come *after* the map. (Seen live: the focus stayed on
                 // PointerRoot forever because the focus call ran first.)
                 let _ = self.conn.map_window(req.window);
+                // Read the initial EWMH states (fullscreen and urgency) before
+                // laying the window out.
+                let _ = self.sync_window_ewmh_state(req.window);
                 self.apply_layout();
                 tracing::debug!(window = req.window, "window managed");
             }
@@ -2197,6 +2234,28 @@ impl X11Backend {
         self.unmanage(window);
         if struts_changed {
             self.recalculate_struts();
+        }
+    }
+
+    /// Watch a managed window for property changes.
+    ///
+    /// The watch remains active while the window is unmapped on a hidden
+    /// workspace, so a client can still add or remove
+    /// `_NET_WM_STATE_DEMANDS_ATTENTION` there.
+    fn watch_managed_window_properties(&self, window: Window) {
+        let event_mask = self
+            .conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map_or(EventMask::PROPERTY_CHANGE, |attributes| {
+                attributes.your_event_mask | EventMask::PROPERTY_CHANGE
+            });
+        if let Ok(cookie) = self.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().event_mask(event_mask),
+        ) {
+            let _ = cookie.check();
         }
     }
 
@@ -2316,21 +2375,19 @@ impl X11Backend {
             return;
         }
 
-        if notify.state != Property::NEW_VALUE {
-            return;
-        }
-
-        // Handle _NET_WM_STATE changes (e.g., fullscreen state changes from client)
+        // Handle _NET_WM_STATE changes for both NEW_VALUE and DELETE. A
+        // deleted property means that none of the states is active anymore.
         if notify.atom == self.atoms.net_wm_state {
             if !self.sess().is_managed(notify.window) {
                 return;
             }
-            let fullscreen = self.get_window_fullscreen_state(notify.window);
-            if let Err(err) = self.sess().set_fullscreen(notify.window, fullscreen) {
-                tracing::debug!(window = notify.window, %err, "set_fullscreen from property notify failed");
-            } else {
+            if self.sync_window_ewmh_state(notify.window) {
                 self.apply_layout();
             }
+            return;
+        }
+
+        if notify.state != Property::NEW_VALUE {
             return;
         }
 
@@ -2924,34 +2981,60 @@ impl X11Backend {
         );
     }
 
-    /// Check if a window currently has the _NET_WM_STATE_FULLSCREEN state.
-    fn get_window_fullscreen_state(&self, window: Window) -> bool {
-        if self.atoms.net_wm_state == 0 || self.atoms.net_wm_state_fullscreen == 0 {
-            return false;
+    /// Read the EWMH state atoms currently set on a window.
+    fn get_window_ewmh_states(&self, window: Window) -> Vec<u32> {
+        if self.atoms.net_wm_state == 0 {
+            return Vec::new();
         }
-        let reply = match self.conn.get_property(
+        let Ok(cookie) = self.conn.get_property(
             false,
             window,
             self.atoms.net_wm_state,
             AtomEnum::ATOM,
             0,
             64,
-        ) {
-            Ok(cookie) => match cookie.reply() {
-                Ok(reply) => reply,
-                Err(_) => return false,
-            },
-            Err(_) => return false,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return Vec::new();
         };
         if reply.format != 32 {
-            return false;
+            return Vec::new();
         }
         reply
             .value
             .as_chunks::<4>()
             .0
             .iter()
-            .any(|chunk| u32::from_ne_bytes(*chunk) == self.atoms.net_wm_state_fullscreen)
+            .map(|chunk| u32::from_ne_bytes(*chunk))
+            .collect()
+    }
+
+    /// Synchronize the live EWMH window states with the session.
+    ///
+    /// Returns `true` when the fullscreen state changed and the caller must
+    /// apply a new layout. Urgency changes only update the session metadata;
+    /// they never affect window geometry.
+    fn sync_window_ewmh_state(&self, window: Window) -> bool {
+        let states = self.get_window_ewmh_states(window);
+        let fullscreen = self.atoms.net_wm_state_fullscreen != 0
+            && states.contains(&self.atoms.net_wm_state_fullscreen);
+        let urgent = self.atoms.net_wm_state_demands_attention != 0
+            && states.contains(&self.atoms.net_wm_state_demands_attention);
+
+        let mut session = self.sess();
+        if !session.is_managed(window) {
+            return false;
+        }
+        let fullscreen_changed = session.is_fullscreen(window) != fullscreen;
+        if let Err(err) = session.set_fullscreen(window, fullscreen) {
+            tracing::debug!(window, %err, "set_fullscreen from EWMH state failed");
+        }
+        if let Err(err) = session.set_urgent(window, urgent) {
+            tracing::debug!(window, %err, "set_urgent from EWMH state failed");
+        }
+        fullscreen_changed
     }
 
     /// Toggle floating state of the focused window.
@@ -3123,6 +3206,45 @@ impl X11Backend {
             .and_then(|reply| String::from_utf8(reply.value).ok())
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
+    }
+
+    /// Publish the authoritative list of windows managed by this WM.
+    ///
+    /// `_NET_CLIENT_LIST` is the EWMH source that distinguishes managed clients
+    /// from unrelated root children. It contains windows on every workspace,
+    /// including windows currently unmapped because another workspace is active.
+    fn update_client_list(&self) {
+        if self.atoms.net_client_list == 0 {
+            return;
+        }
+
+        let mut windows = {
+            let session = self.sess();
+            session
+                .workspace_numbers()
+                .into_iter()
+                .flat_map(|number| session.managed_ids_on_workspace(number))
+                .collect::<Vec<_>>()
+        };
+        windows.sort_unstable();
+        windows.dedup();
+
+        let data: Vec<u8> = windows
+            .iter()
+            .flat_map(|window| window.to_ne_bytes())
+            .collect();
+        if let Ok(cookie) = self.conn.change_property(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_client_list,
+            AtomEnum::WINDOW,
+            32,
+            windows.len() as u32,
+            &data,
+        ) {
+            let _ = cookie.check();
+        }
+        let _ = self.conn.flush();
     }
 
     /// Update the EWMH _NET_CURRENT_DESKTOP property (0-indexed).
@@ -3378,6 +3500,8 @@ impl X11Backend {
         }
         // Update EWMH _NET_WM_DESKTOP for all managed windows
         self.update_window_desktop_hints();
+        // Keep the EWMH client list in sync with the authoritative registry.
+        self.update_client_list();
         // Tree or focus changed: persist the new state. The call only hands
         // the snapshot to the writer thread, so it cannot block the loop.
         self.persist_state();
