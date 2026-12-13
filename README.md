@@ -8,12 +8,15 @@ An i3-like tiling window manager written in Rust, built around two principles:
 2. **Easy to configure** — a small GUI app lets you edit the configuration by
    declaring what should happen when a key combination is pressed.
 
-> **Watermark / license attribution:** This project is inspired by
-> [i3](https://github.com/i3/i3), an excellent tiling window manager. The
-> behavioral reference material used during development comes from i3, which is
-> Copyright © 2009 Michael Stapelberg and contributors, distributed under the
-> BSD 3-Clause License. This project's own code is licensed under the MIT
-> License (see [LICENSE](LICENSE)). No code is copied verbatim from i3.
+> **i3 attribution:** This project was inspired by
+> [i3](https://github.com/i3/i3), an excellent tiling window manager. Parts of
+> the i3 source code were used as an implementation and behavioral reference
+> and were adapted during development. i3 is Copyright © 2009 Michael
+> Stapelberg and contributors and is distributed under the BSD 3-Clause License.
+> This project is an independent Rust implementation, not a direct or
+> mechanical Rust translation of i3. Original Rust code is licensed under the
+> MIT License (see [LICENSE](LICENSE)); adapted i3 material remains subject to
+> the BSD 3-Clause License (see [NOTICE](NOTICE)).
 
 ## Status
 
@@ -212,5 +215,8 @@ crates/
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Includes attribution for the i3 behavioral
-reference (BSD-3-Clause, © 2009 Michael Stapelberg and contributors).
+The original Rust code is licensed under the MIT License — see
+[LICENSE](LICENSE). Parts adapted from i3 remain subject to the BSD 3-Clause
+License; the upstream attribution and license text are provided in
+[NOTICE](NOTICE). This is an independent Rust implementation, not a direct
+Rust translation of i3.
