@@ -226,12 +226,12 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
                 }
             }
             "battery" => {
-                if let Some(warning) = module.config.get("warning_level") {
-                    if let Some(v) = warning.as_integer() {
+                if let Some(low) = module.config.get("low_threshold") {
+                    if let Some(v) = low.as_integer() {
                         if !(1..=100).contains(&v) {
                             return Err(ConfigError::Bar {
                                 message: format!(
-                                    "battery module 'warning_level' must be 1-100, got {}",
+                                    "battery module 'low_threshold' must be 1-100, got {}",
                                     v
                                 ),
                             });
@@ -239,18 +239,18 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
                     } else {
                         return Err(ConfigError::Bar {
                             message: format!(
-                                "battery module 'warning_level' must be an integer, got {:?}",
-                                warning
+                                "battery module 'low_threshold' must be an integer, got {:?}",
+                                low
                             ),
                         });
                     }
                 }
-                if let Some(critical) = module.config.get("critical_level") {
+                if let Some(critical) = module.config.get("critical_threshold") {
                     if let Some(v) = critical.as_integer() {
                         if !(1..=100).contains(&v) {
                             return Err(ConfigError::Bar {
                                 message: format!(
-                                    "battery module 'critical_level' must be 1-100, got {}",
+                                    "battery module 'critical_threshold' must be 1-100, got {}",
                                     v
                                 ),
                             });
@@ -258,7 +258,7 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
                     } else {
                         return Err(ConfigError::Bar {
                             message: format!(
-                                "battery module 'critical_level' must be an integer, got {:?}",
+                                "battery module 'critical_threshold' must be an integer, got {:?}",
                                 critical
                             ),
                         });
