@@ -4,8 +4,12 @@
 # Empty stray artifact from an old test run
 /layout.svg
 
-# German-language planning doc, kept local (public repo is English-only)
-/plan.md
-
-# opencode notes, not part of the project
-/.opencode/notes.md
+# The published repository contains source code, the license and README.md
+# only. Everything that is local tooling, agent context or planning material
+# stays on this machine.
+/*.md
+!/README.md
+/.github/
+/scripts/
+/.opencode/
+/.gitattributes

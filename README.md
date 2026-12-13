@@ -17,57 +17,74 @@ An i3-like tiling window manager written in Rust, built around two principles:
 
 ## Status
 
-Workspaces (multi-workspace tiling with crash recovery across workspaces) are
-implemented. The layout engine, config model, IPC protocol, X11 backend,
-keybindings and crash recovery are tested; the GUI is still work in progress.
+The window manager is usable: tiling, workspaces, floating windows, fullscreen,
+multi-monitor support, click-to-focus, keybindings, a built-in status bar and
+crash recovery all run against a real X server and are covered by real X11
+integration tests. The configuration GUI is still a placeholder.
 
-Crash recovery is real, not a plan: the WM persists the window tree on every
-layout change and, after a `kill -9` or restart on the **same X server**,
-restores the tiling structure, split ratios, focus and the windows that are
-still alive. Windows closed while the WM was down are dropped; windows mapped
-while it was down are adopted. On a different X server the old state is ignored
-(window ids are not portable), and a missing, corrupt or unwritable state file
-only means an empty session — startup is never blocked.
-
-Current limitation: there is no controlled restart/shutdown IPC command yet.
-The background writer coalesces changes and flushes a pending state on a normal
-process exit, so after `kill -9` the restored state is the last complete state
-that reached disk.
+Crash recovery is real, not a plan: the WM persists the window tree, the window
+registry (tiling/floating state, floating geometry, fullscreen flag, titles) and
+the workspace policy on every layout change. After a `kill -9` or restart on the
+**same X server** it restores the structure, split ratios, focus and the windows
+that are still alive. Windows closed while the WM was down are dropped; windows
+mapped while it was down are adopted. On a different X server the old state is
+ignored (window ids are not portable), and a missing, corrupt or unwritable
+state file only means an empty session — startup is never blocked.
 
 ## Features
 
 - Tiling window management with a fully index-based, testable layout engine
-  (`wm-core`, no X11 dependencies)
+  (`wm-core`, no X11 dependencies, property-tested)
+- Workspaces 1–99: switch workspaces and move windows between them
+- Floating windows: toggle any window out of the tiling tree; floating geometry
+  survives a restart
+- Fullscreen via EWMH (`_NET_WM_STATE_FULLSCREEN`), as an overlay on top of the
+  window's tiling/floating base state
+- Click-to-focus through passive pointer grabs; clicks are replayed to the
+  application instead of being swallowed
+- Multi-monitor support via RandR (hotplug aware): workspaces are assigned to
+  monitors, workspace 1 lives on the primary monitor
+- A configurable status bar that runs in its own thread inside the WM process:
+  EWMH dock window with `_NET_WM_STRUT_PARTIAL`, modules for workspaces, clock
+  and battery, UTF-8 text rendering with a pure-Rust font rasterizer
+- EWMH struts from all mapped docks (including override-redirect panels) are
+  collected, clipped per monitor and applied to every workspace
 - TOML configuration with atomic reload, validation, and a fallback chain
   (user config → last-known-good backup → built-in default) — *it always starts*
-- Crash recovery: versioned window-tree snapshots persisted atomically after
-  every change and restored on the same X server
 - BadWindow-tolerant, panic-proof event loop with a per-event supervisor
-- Modern IPC protocol (JSON over Unix socket): `status`, `reload`,
-  `config --check`
-- A simple egui-based GUI for editing keybindings (planned)
+- IPC protocol (JSON lines over a Unix socket): `status`, `reload`, config
+  queries
 - X11 via `x11rb` (pure Rust protocol implementation, no libX11/XCB at runtime)
+- A simple egui-based GUI for editing keybindings (planned)
 
 ## Building
 
 ```sh
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace -- -D warnings
-```
-
-For the full, reproducible quality gate (the same one CI runs: formatting,
-compilation of all test targets, two independent full test runs, release
-build, clippy with all features), run:
-
-```sh
-scripts/check.sh
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all
 ```
 
 The X11 integration tests (real Xvfb, real WM, real `xterm` clients) require
 `Xvfb` and `xterm` to be installed — `apt-get install xvfb xterm`. They are
 mandatory: on platforms that support X11, a missing or broken X environment
 fails the tests instead of skipping them.
+
+## Running
+
+```sh
+# start the window manager (no subcommand also starts it)
+cargo run -p i3neu-wm
+
+# talk to the running WM
+i3neu status
+i3neu reload
+```
+
+`i3neu run` accepts `--config <path>`, `--socket <path>`, `--state <path>` and
+`--display <display>`. The IPC socket defaults to
+`$XDG_RUNTIME_DIR/i3neu/ipc.sock`; `$I3NEU_IPC_SOCKET` overrides it.
 
 ## Configuration
 
@@ -102,19 +119,63 @@ one key-name → keysym table. A name that passes the check can always be grabbe
 — the WM reads the key codes from the X server's keyboard mapping at runtime, so
 nothing is hard-coded for one layout.
 
+### Status bar
+
+The bar is part of the WM and enabled by default. It is configured in the same
+file; every key has a default, so a partial section is fine:
+
+```toml
+[bar]
+enabled = true
+position = "top"          # or "bottom"
+height = 28
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+accent = "#78a9ff"
+font_size = 11
+font_family = "monospace" # any TTF family found under the system font dirs
+update_interval_ms = 1000
+
+[[bar.modules]]
+name = "workspaces"
+enabled = true
+config = { show_empty = false, format_active = "[{num}]", format_inactive = " {num} " }
+
+[[bar.modules]]
+name = "clock"
+enabled = true
+config = { format = "%H:%M | %d.%m.%Y", show_seconds = false }
+
+[[bar.modules]]
+name = "battery"
+enabled = true
+config = { show_percentage = true, show_icon = true, low_threshold = 20, critical_threshold = 10 }
+```
+
+The bar reserves screen space with EWMH struts, so tiled windows never end up
+under it, and the reservation follows multi-monitor layouts.
+
 ### Keybindings
 
-Every binding from the active config is grabbed on the root window, in `ASYNC`
-mode, for every combination of the lock modifiers (Caps Lock, and wherever the
-server reports Num Lock). Pressing a bound combination runs its action:
+Every binding from the active config is grabbed on the root window, for every
+combination of the lock modifiers (Caps Lock, and wherever the server reports
+Num Lock). Pressing a bound combination runs its action:
 
-| Action | Status |
+| Action | Behavior |
 |---|---|
-| `spawn` / `exec` | implemented — starts a command via `sh -c`, detached from the WM in its own process group, and reaps the child so no zombie is left |
-| `focus` / `move` / `resize` | implemented — uses the same layout engine as the rest of the WM, then re-tiles and sets the input focus |
-| `kill` | implemented — asks the client politely with `WM_DELETE_WINDOW` when it offers the protocol, otherwise closes its connection |
-| `reload` | implemented — atomically re-reads the config and re-grabs, from a keybinding *and* from an IPC `reload` request |
-| `workspace`, `toggle_float` | **not implemented yet** — logged as "not implemented yet" per key press, never silently faked (single workspace, no floating support) |
+| `spawn` / `exec` | starts a command via `sh -c`, detached from the WM in its own process group, and reaps the child so no zombie is left |
+| `focus` / `move` / `resize` | uses the same layout engine as the rest of the WM, then re-tiles and sets the input focus |
+| `workspace` | switches to the numbered workspace (1–99); EWMH `_NET_CURRENT_DESKTOP` is kept in sync |
+| `move_to_workspace` | moves the focused window to the numbered workspace and re-tiles both |
+| `toggle_float` | moves the focused window between the tiling tree and floating state |
+| `toggle_fullscreen` | toggles the EWMH fullscreen state; the tiling/floating base state is preserved |
+| `kill` | asks the client politely with `WM_DELETE_WINDOW` when it offers the protocol, otherwise closes its connection |
+| `reload` | atomically re-reads the config and re-grabs, from a keybinding *and* from an IPC `reload` request |
+
+The built-in default config binds `Mod4+Return` (spawn), `Mod4+d` (rofi), `Mod4+q`
+(kill), `Mod4+r` (reload), `Mod4+{Left,Right,Up,Down}` (focus),
+`Mod4+Shift+{Left,Right,Up,Down}` (move), `Mod4+1..9` (workspace) and
+`Mod4+Shift+1..9` (move to workspace).
 
 An unknown key name, a key another client already holds, or a command that
 cannot be started is logged and skipped: the rest of the bindings keep working,
@@ -129,18 +190,23 @@ X server by a random root-window token; a state file from another server is
 ignored. If it is missing or corrupted, the WM starts with an empty session
 instead of failing.
 
-## Architecture
+The format is versioned (currently version 3, a unified window registry per
+workspace); older files are migrated on load. Writes happen on a dedicated
+thread, so the event loop never blocks on disk. There is no controlled
+restart/shutdown IPC command yet: the pending state is flushed on a normal
+process exit, and after `kill -9` the restored state is the last complete state
+that reached disk.
 
-See [AGENTS.md](AGENTS.md) for crate boundaries, error-handling rules, and
-dependency versions. In short:
+## Architecture
 
 ```
 crates/
 ├── config/     # TOML config model, parser, validation, fallback logic
 ├── wm-core/    # window tree + split layout engine (display-server independent)
-├── protocol/   # IPC message types (JSON)
-├── wm/         # binary: x11rb event loop, EWMH, keybindings, CLI
-└── gui/        # config editor (egui)
+├── protocol/   # IPC message types (JSON) + line framing + Unix socket layer
+├── wm/         # binary: x11rb event loop, EWMH, keybindings, bar startup, CLI
+├── bar/        # status bar: EWMH dock, struts, modules, rendering
+└── gui/        # config editor (placeholder)
 ```
 
 ## License
