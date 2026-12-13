@@ -49,11 +49,17 @@ pub struct Bar {
     modules: Vec<Box<dyn Module>>,
     module_outputs: HashMap<String, ModuleOutput>,
     running: Arc<Mutex<bool>>,
+    shutdown_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Bar {
     /// Create a new status bar instance.
-    pub fn new(conn: RustConnection, screen_num: usize, config: BarConfig) -> Result<Self> {
+    pub fn new(
+        conn: RustConnection,
+        screen_num: usize,
+        config: BarConfig,
+        shutdown_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self> {
         let conn = Arc::new(conn);
         let setup = conn.setup();
         let screen = setup
@@ -129,7 +135,9 @@ impl Bar {
         );
         strut_manager.apply()?;
 
-        // Create renderer
+        // Create renderer with initial geometry (window is created with known size)
+        let initial_width = screen_width as u32;
+        let initial_height = config.height;
         let renderer = BarRenderer::new(
             conn.clone(),
             window,
@@ -137,6 +145,9 @@ impl Bar {
             visual,
             depth,
             config.clone(),
+            initial_width,
+            initial_height,
+            screen_num,
         )?;
 
         // Initialize modules
@@ -153,6 +164,7 @@ impl Bar {
             modules,
             module_outputs: HashMap::new(),
             running: Arc::new(Mutex::new(true)),
+            shutdown_signal,
         })
     }
 
@@ -196,9 +208,14 @@ impl Bar {
         let update_interval = Duration::from_millis(self.config.update_interval_ms);
 
         loop {
-            // Check if we should stop
+            // Check if we should stop (internal flag or external shutdown signal)
             if !*self.running.lock().unwrap() {
                 break;
+            }
+            if let Some(signal) = &self.shutdown_signal {
+                if signal.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
             }
 
             // Process X11 events
