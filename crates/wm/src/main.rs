@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use clap::Parser;
-use serde_json;
 
 use cli::{Cli, Command, ConfigCommand};
 use i3neu_protocol::{Reply, Request};
@@ -64,7 +63,7 @@ fn run_bar(
             };
 
             tracing::info!("starting status bar");
-            match Bar::new(conn, 0, bar_config) {
+            match Bar::new(conn, 0, bar_config, Some(shutdown.clone())) {
                 Ok(bar) => {
                     // Run the bar event loop
                     if let Err(err) = bar.run() {

@@ -6,10 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 i3neu-config = { path = "../config" }
 i3neu-wm-core = { path = "../wm-core" }
 i3neu-protocol = { path = "../protocol" }
+i3neu-bar = { path = "../bar" }
 x11rb = { workspace = true, features = ["randr"] }
 xkeysym = { workspace = true }
 thiserror = { workspace = true }

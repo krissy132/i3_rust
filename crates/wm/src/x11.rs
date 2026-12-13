@@ -18,7 +18,7 @@
 //! [`X11Backend::connect`] fails there with a clear message instead of
 //! pretending to work.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::panic;
 use std::path::PathBuf;
@@ -34,9 +34,9 @@ use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo, N
 use x11rb::protocol::xproto::{
     Allow, AtomEnum, ButtonIndex, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux,
     ClientMessageData, ClientMessageEvent, ConfigureRequestEvent, ConfigureWindowAux,
-    ConnectionExt, EventMask, GrabMode, InputFocus, KeyPressEvent, MapRequestEvent, Mapping,
-    MappingNotifyEvent, ModMask, PropMode, Property, PropertyNotifyEvent, StackMode, Window,
-    WindowClass,
+    ConnectionExt, EventMask, GrabMode, InputFocus, KeyPressEvent, MapRequestEvent, MapState,
+    Mapping, MappingNotifyEvent, ModMask, PropMode, Property, PropertyNotifyEvent, StackMode,
+    Window, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
@@ -370,6 +370,12 @@ pub struct X11Backend {
     action_receiver: Option<std::sync::mpsc::Receiver<X11Action>>,
     /// Detected monitors (outputs) from RandR.
     monitors: Vec<Monitor>,
+    /// The root screen rect, needed to clip struts to a workspace's monitor.
+    screen_rect: Rect,
+    /// Viewable top-level windows and the struts read from them. Windows
+    /// without struts are kept (with `Struts::default()`) so the property
+    /// change watch is installed exactly once while they stay mapped.
+    strut_windows: HashMap<Window, Struts>,
 }
 
 impl X11Backend {
@@ -444,6 +450,8 @@ impl X11Backend {
             intentional_unmaps: std::collections::HashMap::new(),
             action_receiver: None,
             monitors: Vec::new(),
+            screen_rect,
+            strut_windows: HashMap::new(),
         };
         backend.resolve_atoms();
 
@@ -880,6 +888,8 @@ impl X11Backend {
             managed,
             "startup window takeover complete"
         );
+        // Scan for struts on all existing windows (including override-redirect docks/panels)
+        self.adopt_existing_strut_windows();
     }
 
     /// Snapshot the session and hand it to the background writer.
@@ -1386,6 +1396,9 @@ impl X11Backend {
                 }
             }
         }
+        drop(session);
+        // Workspace rectangles changed: re-clip the dock reservations.
+        self.refresh_struts();
     }
 
     // -----------------------------------------------------------------------
@@ -2065,6 +2078,7 @@ impl X11Backend {
         tracing::trace!(event = ?event, "received event");
         match event {
             Event::MapRequest(req) => self.on_map_request(req),
+            Event::MapNotify(notify) => self.on_map_notify(notify),
             Event::UnmapNotify(notify) => self.on_unmap_notify(notify.window),
             Event::DestroyNotify(notify) => self.on_destroy(notify.window),
             Event::PropertyNotify(notify) => self.on_property_notify(notify),
@@ -2132,9 +2146,30 @@ impl X11Backend {
         }
     }
 
+    /// A window was mapped (MapNotify).
+    ///
+    /// Docks/panels are typically override-redirect and never send a
+    /// MapRequest, but their struts must still reserve space. Every mapped
+    /// top-level window is therefore watched for strut property changes while
+    /// it stays viewable — including windows that have no struts yet, because a
+    /// panel may set them only after mapping.
+    fn on_map_notify(&mut self, notify: &x11rb::protocol::xproto::MapNotifyEvent) {
+        // Only care about top-level windows (children of root)
+        if notify.event != self.root {
+            return;
+        }
+        if self.watch_strut_window(notify.window) {
+            self.recalculate_struts();
+        }
+    }
+
     /// A window was unmapped: drop it from the session and re-tile, unless it
     /// was an intentional unmap for workspace switching.
+    ///
+    /// An unmapped dock/panel no longer reserves space, even if its window
+    /// still exists and keeps its strut property.
     fn on_unmap_notify(&mut self, window: Window) {
+        let struts_changed = self.unwatch_strut_window(window);
         if let Some(count) = self.intentional_unmaps.get_mut(&window) {
             *count -= 1;
             if *count == 0 {
@@ -2144,28 +2179,144 @@ impl X11Backend {
                 window,
                 "intentional unmap for workspace switch, not unmanaging"
             );
+            if struts_changed {
+                self.recalculate_struts();
+            }
             return;
         }
         self.unmanage(window);
+        if struts_changed {
+            self.recalculate_struts();
+        }
     }
 
     /// A window was destroyed. A destroy always unmaps first, but never rely
     /// on seeing that event — cleanup is idempotent, so just run it.
     fn on_destroy(&mut self, window: Window) {
+        let struts_changed = self.unwatch_strut_window(window);
         self.unmanage(window);
+        if struts_changed {
+            self.recalculate_struts();
+        }
+    }
+
+    /// Start watching a viewable top-level window for strut changes.
+    ///
+    /// Returns `true` when the window was newly tracked. Windows without
+    /// struts are tracked too (with an empty [`Struts`]) so a later property
+    /// change is observed without another map event.
+    fn watch_strut_window(&mut self, window: Window) -> bool {
+        if self.strut_windows.contains_key(&window) {
+            return false;
+        }
+        let attributes = match self.conn.get_window_attributes(window) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(attributes) => attributes,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
+        if attributes.map_state != MapState::VIEWABLE {
+            return false;
+        }
+        // Keep existing selections (e.g. title changes on managed windows) and
+        // add the property watch needed for strut updates.
+        let event_mask = attributes.your_event_mask | EventMask::PROPERTY_CHANGE;
+        let _ = self
+            .conn
+            .change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(event_mask),
+            )
+            .map(|cookie| cookie.check());
+        let struts = self.read_window_struts(window);
+        if struts != Struts::default() {
+            tracing::debug!(window, ?struts, "watching dock/panel struts");
+        }
+        self.strut_windows.insert(window, struts);
+        true
+    }
+
+    /// Stop watching an unmapped/destroyed window.
+    ///
+    /// Returns `true` if the window contributed struts, so the caller knows a
+    /// recalculation (and layout pass) is needed.
+    fn unwatch_strut_window(&mut self, window: Window) -> bool {
+        self.strut_windows
+            .remove(&window)
+            .is_some_and(|struts| struts != Struts::default())
+    }
+
+    /// Track all viewable top-level windows that already exist, including
+    /// docks/panels mapped before the WM started.
+    fn adopt_existing_strut_windows(&mut self) {
+        let children = match self.conn.query_tree(self.root) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => reply.children,
+                Err(_) => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        for window in children {
+            self.watch_strut_window(window);
+        }
+        self.recalculate_struts();
+    }
+
+    /// Recompute the reserved area from every currently mapped dock/panel and
+    /// apply it to all existing workspaces.
+    ///
+    /// The combined struts are rebuilt from scratch on every change, so a
+    /// removed/destroyed dock can never leave a stale reservation behind and a
+    /// dock can never be counted twice.
+    fn recalculate_struts(&mut self) {
+        self.refresh_struts();
+        self.apply_layout();
+    }
+
+    /// Recompute and store per-workspace struts without applying the layout.
+    ///
+    /// Struts are root-relative; each workspace is clipped to the monitor it
+    /// occupies, so a dock on one monitor does not shrink another monitor's
+    /// workspace.
+    fn refresh_struts(&mut self) {
+        let docks: Vec<Struts> = self.strut_windows.values().copied().collect();
+        let workspace_numbers = self.sess().workspace_numbers();
+        let mut session = self.sess();
+        for ws_num in workspace_numbers {
+            let Some(workspace) = session.workspace(ws_num) else {
+                continue;
+            };
+            let mut combined = Struts::default();
+            for dock in &docks {
+                combined.merge(dock.clip_to(workspace.screen(), self.screen_rect));
+            }
+            session.set_workspace_struts(ws_num, combined);
+        }
     }
 
     /// A title changed: refresh the cached title for the session.
     /// Also handles strut changes and fullscreen state changes from dock/panel windows.
     fn on_property_notify(&mut self, notify: &PropertyNotifyEvent) {
-        if notify.state != Property::NEW_VALUE {
+        // Handle strut changes (both NEW_VALUE and DELETE). Only viewable
+        // windows are watched; an unmapped dock must not reserve anything.
+        if notify.atom == self.atoms.net_wm_strut || notify.atom == self.atoms.net_wm_strut_partial
+        {
+            if self.strut_windows.contains_key(&notify.window) {
+                let struts = self.read_window_struts(notify.window);
+                if self.strut_windows.get(&notify.window) != Some(&struts) {
+                    self.strut_windows.insert(notify.window, struts);
+                    self.recalculate_struts();
+                }
+            } else if self.watch_strut_window(notify.window) {
+                // A property event can arrive before the MapNotify for a
+                // window that was mapped right after setting its struts.
+                self.recalculate_struts();
+            }
             return;
         }
 
-        // Handle strut changes
-        if notify.atom == self.atoms.net_wm_strut || notify.atom == self.atoms.net_wm_strut_partial
-        {
-            self.update_window_struts(notify.window);
+        if notify.state != Property::NEW_VALUE {
             return;
         }
 
@@ -2192,30 +2343,6 @@ impl X11Backend {
         if let Some(title) = self.window_title(notify.window) {
             self.sess().set_title(notify.window, title);
         }
-    }
-
-    /// Update struts for a window (dock/panel) and re-apply layout.
-    ///
-    /// Struts are read from ANY window that has _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL
-    /// property, not just managed windows. This is per EWMH spec: dock/panel windows
-    /// are typically override-redirect and unmanaged, but their struts must still
-    /// reserve screen space.
-    fn update_window_struts(&mut self, window: Window) {
-        let struts = self.read_window_struts(window);
-        if struts == Struts::default() {
-            return;
-        }
-        // Struts apply to all workspaces (dock/panel windows typically set
-        // _NET_WM_DESKTOP = 0xFFFFFFFF for all desktops). Apply to all workspaces.
-        // Get workspace numbers first to avoid borrow conflict.
-        let workspace_numbers: Vec<u32> = self.sess().workspace_numbers();
-        let mut session = self.sess();
-        for ws_num in workspace_numbers {
-            session.set_workspace_struts(ws_num, struts);
-        }
-        // Re-apply layout with new struts
-        drop(session);
-        self.apply_layout();
     }
 
     /// Read struts from a window's _NET_WM_STRUT or _NET_WM_STRUT_PARTIAL property.
@@ -2576,6 +2703,8 @@ impl X11Backend {
             height = notify.height,
             "RandR screen change detected; re-detecting monitors"
         );
+        // The root screen is the coordinate space struts are relative to.
+        self.screen_rect = Rect::new(0, 0, u32::from(notify.width), u32::from(notify.height));
         // Re-detect monitors
         self.detect_monitors();
         // Re-apply layout for all workspaces
@@ -2634,6 +2763,9 @@ impl X11Backend {
         };
         if previous != number {
             tracing::debug!(from = previous, to = number, "switched workspace");
+            // A new workspace is created without struts; apply the reservations
+            // of the currently mapped docks before its windows are laid out.
+            self.refresh_struts();
             // Update EWMH _NET_CURRENT_DESKTOP (0-indexed)
             self.update_current_desktop();
             // Update _NET_WM_DESKTOP for all managed windows

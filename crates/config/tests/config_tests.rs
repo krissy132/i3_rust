@@ -1,7 +1,8 @@
 //! Integration and property tests for the config crate.
 
 use i3neu_config::{
-    Action, Config, Direction, Keybinding, Terminal, load_str, save_atomic, validate,
+    Action, Config, Direction, Keybinding, Terminal, load_str, model::BarConfig, save_atomic,
+    validate,
 };
 use proptest::prelude::*;
 
@@ -32,6 +33,7 @@ fn sample_config() -> Config {
                 },
             },
         ],
+        bar: Some(BarConfig::default()),
     }
 }
 
@@ -74,6 +76,7 @@ fn any_config() -> impl Strategy<Value = Config> {
             let mut config = Config {
                 terminal: Terminal { command: cmd },
                 keybindings: bindings,
+                bar: Some(BarConfig::default()),
             };
             // Deduplicate keys to keep the config valid for validation tests.
             let mut seen = std::collections::HashSet::new();

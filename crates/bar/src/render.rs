@@ -97,12 +97,12 @@ impl BarRenderer {
 
         // Create pixmap for double-buffered rendering using the correct screen
         let pixmap = conn.generate_id()?;
-        let screen_depth = conn
+        let screen_info = conn
             .setup()
             .roots
             .get(screen_num)
-            .map(|s| s.root_depth)
-            .unwrap_or_else(|| conn.setup().roots[0].root_depth);
+            .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", screen_num))?;
+        let screen_depth = screen_info.root_depth;
         conn.create_pixmap(
             screen_depth,
             pixmap,
@@ -314,13 +314,13 @@ impl BarRenderer {
             }
 
             let pixmap = self.conn.generate_id()?;
-            let screen_depth = self
+            let screen_info = self
                 .conn
                 .setup()
                 .roots
                 .get(self.screen_num)
-                .map(|s| s.root_depth)
-                .unwrap_or_else(|| self.conn.setup().roots[0].root_depth);
+                .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", self.screen_num))?;
+            let screen_depth = screen_info.root_depth;
             self.conn
                 .create_pixmap(
                     screen_depth,
@@ -414,7 +414,13 @@ impl BarRenderer {
 
         let width = self.width as u16;
         let height = self.height as u16;
-        let depth = self.conn.setup().roots[0].root_depth;
+        let screen_info = self
+            .conn
+            .setup()
+            .roots
+            .get(self.screen_num)
+            .ok_or_else(|| anyhow::anyhow!("Invalid screen number: {}", self.screen_num))?;
+        let depth = screen_info.root_depth;
 
         // Convert buffer to bytes (32-bit, native byte order)
         // X11 expects the data in the format matching the depth

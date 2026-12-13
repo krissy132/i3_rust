@@ -323,6 +323,9 @@ fn reload_via_ipc_switches_keybindings() {
 [terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{{mod}}+Return"
 action = {{ type = "spawn", command = "touch {old}" }}
@@ -384,6 +387,9 @@ action = {{ type = "reload" }}
         r#"
 [terminal]
 command = "xterm"
+
+[bar]
+enabled = false
 
 [[keybinding]]
 keys = "{{mod}}+Return"
@@ -474,6 +480,9 @@ fn no_zombie_processes_after_spawn() {
     let config = r#"
 [terminal]
 command = "xterm"
+
+[bar]
+enabled = false
 
 [[keybinding]]
 keys = "{mod}+Return"

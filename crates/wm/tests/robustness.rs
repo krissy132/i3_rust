@@ -95,11 +95,12 @@ fn broken_config_at_startup_still_starts_with_fallback() {
     let client = common::Client::connect(&xvfb);
     let win = client.create_window("fallback", false);
     client.map_window(win);
-    assert_eq!(
-        client.wait_tiled(win),
-        FULL,
-        "WM does not tile with a fallback config"
-    );
+    // With fallback config (bar enabled by default), the tiling area excludes
+    // the bar. The bar starts concurrently with the IPC server, so wait for
+    // the final rectangle instead of sampling the first stable tiling (which
+    // can still be the full screen before the bar window is mapped).
+    let expected_with_bar = Rect::new(0, 28, 1280, 692);
+    client.wait_rects(&[(win, expected_with_bar)]);
 
     // The fallback was reported on stderr.
     let stderr = wm.stderr();

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{ConfigError, ConfigSource, LoadReport};
-use crate::model::{Action, Config, Direction, Keybinding, Terminal};
+use crate::model::{Action, BarConfig, Config, Direction, Keybinding, Terminal};
 use crate::{parse, validate};
 
 /// Suffix appended to the config file name for the last-known-good backup
@@ -56,52 +56,91 @@ pub fn default_config() -> Config {
     };
     Config {
         terminal: terminal.clone(),
-        keybindings: vec![
-            Keybinding {
-                keys: "Mod4+Return".to_string(),
-                action: Action::Spawn {
-                    command: terminal.command.clone(),
+        keybindings: {
+            let mut bindings = vec![
+                Keybinding {
+                    keys: "Mod4+Return".to_string(),
+                    action: Action::Spawn {
+                        command: terminal.command.clone(),
+                    },
                 },
-            },
-            Keybinding {
-                keys: "Mod4+d".to_string(),
-                action: Action::Exec {
-                    command: "rofi -show drun".to_string(),
+                Keybinding {
+                    keys: "Mod4+d".to_string(),
+                    action: Action::Exec {
+                        command: "rofi -show drun".to_string(),
+                    },
                 },
-            },
-            Keybinding {
-                keys: "Mod4+q".to_string(),
-                action: Action::Kill,
-            },
-            Keybinding {
-                keys: "Mod4+Left".to_string(),
-                action: Action::Focus {
-                    direction: Direction::Left,
+                Keybinding {
+                    keys: "Mod4+q".to_string(),
+                    action: Action::Kill,
                 },
-            },
-            Keybinding {
-                keys: "Mod4+Right".to_string(),
-                action: Action::Focus {
-                    direction: Direction::Right,
+                Keybinding {
+                    keys: "Mod4+Left".to_string(),
+                    action: Action::Focus {
+                        direction: Direction::Left,
+                    },
                 },
-            },
-            Keybinding {
-                keys: "Mod4+Up".to_string(),
-                action: Action::Focus {
-                    direction: Direction::Up,
+                Keybinding {
+                    keys: "Mod4+Right".to_string(),
+                    action: Action::Focus {
+                        direction: Direction::Right,
+                    },
                 },
-            },
-            Keybinding {
-                keys: "Mod4+Down".to_string(),
-                action: Action::Focus {
-                    direction: Direction::Down,
+                Keybinding {
+                    keys: "Mod4+Up".to_string(),
+                    action: Action::Focus {
+                        direction: Direction::Up,
+                    },
                 },
-            },
-            Keybinding {
-                keys: "Mod4+r".to_string(),
-                action: Action::Reload,
-            },
-        ],
+                Keybinding {
+                    keys: "Mod4+Down".to_string(),
+                    action: Action::Focus {
+                        direction: Direction::Down,
+                    },
+                },
+                Keybinding {
+                    keys: "Mod4+r".to_string(),
+                    action: Action::Reload,
+                },
+                Keybinding {
+                    keys: "Mod4+Shift+Left".to_string(),
+                    action: Action::Move {
+                        direction: Direction::Left,
+                    },
+                },
+                Keybinding {
+                    keys: "Mod4+Shift+Right".to_string(),
+                    action: Action::Move {
+                        direction: Direction::Right,
+                    },
+                },
+                Keybinding {
+                    keys: "Mod4+Shift+Up".to_string(),
+                    action: Action::Move {
+                        direction: Direction::Up,
+                    },
+                },
+                Keybinding {
+                    keys: "Mod4+Shift+Down".to_string(),
+                    action: Action::Move {
+                        direction: Direction::Down,
+                    },
+                },
+            ];
+            // Add workspace switch keybindings (Mod4+1..9)
+            for i in 1..=9 {
+                bindings.push(Keybinding {
+                    keys: format!("Mod4+{i}"),
+                    action: Action::Workspace { number: i },
+                });
+                bindings.push(Keybinding {
+                    keys: format!("Mod4+Shift+{i}"),
+                    action: Action::MoveToWorkspace { number: i },
+                });
+            }
+            bindings
+        },
+        bar: Some(BarConfig::default()),
     }
 }
 
@@ -256,11 +295,12 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 
 # ─── Keybinding Cheatsheet ──────────────────────────────────────
 # Mod4 = Super/Windows key
-# Mod4+Return     → Open terminal (default: auto-detected)
-# Mod4+d          → Open application launcher (rofi -show drun)
-# Mod4+q          → Close focused window
-# Mod4+←/→/↑/↓    → Move focus left/right/up/down
-# Mod4+r          → Reload configuration
+# Mod4+Return          → Open terminal (default: auto-detected)
+# Mod4+d               → Open application launcher (rofi -show drun)
+# Mod4+q               → Close focused window
+# Mod4+←/→/↑/↓         → Move focus left/right/up/down
+# Mod4+Shift+←/→/↑/↓   → Move window left/right/up/down
+# Mod4+r               → Reload configuration
 # ────────────────────────────────────────────────────────────────
 "#;
     text.push_str(footer);
@@ -387,6 +427,7 @@ mod tests {
                 command: "one".to_string(),
             },
             keybindings: vec![],
+            bar: Some(BarConfig::default()),
         };
         save_atomic(&v1, &path, None).expect("save v1");
 
@@ -395,6 +436,7 @@ mod tests {
                 command: "two".to_string(),
             },
             keybindings: vec![],
+            bar: Some(BarConfig::default()),
         };
         save_atomic(&v2, &path, Some(&backup)).expect("save v2");
 
@@ -430,9 +472,10 @@ mod tests {
     #[test]
     fn default_config_has_expected_keybindings() {
         let config = default_config();
-        // Should have terminal spawn, rofi, kill, focus 4 directions, reload = 8 keybindings
-        assert_eq!(config.keybindings.len(), 8);
+        // 12 base + 9 workspace switch + 9 move-to-workspace = 30 keybindings
+        assert_eq!(config.keybindings.len(), 30);
         let keys: Vec<&str> = config.keybindings.iter().map(|k| k.keys.as_str()).collect();
+        // Base bindings
         assert!(keys.contains(&"Mod4+Return"));
         assert!(keys.contains(&"Mod4+d"));
         assert!(keys.contains(&"Mod4+q"));
@@ -441,6 +484,18 @@ mod tests {
         assert!(keys.contains(&"Mod4+Up"));
         assert!(keys.contains(&"Mod4+Down"));
         assert!(keys.contains(&"Mod4+r"));
+        assert!(keys.contains(&"Mod4+Shift+Left"));
+        assert!(keys.contains(&"Mod4+Shift+Right"));
+        assert!(keys.contains(&"Mod4+Shift+Up"));
+        assert!(keys.contains(&"Mod4+Shift+Down"));
+        // Workspace switch bindings
+        for i in 1..=9 {
+            assert!(keys.contains(&format!("Mod4+{i}").as_str()));
+        }
+        // Move to workspace bindings
+        for i in 1..=9 {
+            assert!(keys.contains(&format!("Mod4+Shift+{i}").as_str()));
+        }
     }
 
     #[test]
@@ -468,7 +523,7 @@ mod tests {
         let (config, report) = load_with_fallback(&path, None);
         assert_eq!(report.source, ConfigSource::Primary);
         assert!(validate::validate(&config).is_ok());
-        assert_eq!(config.keybindings.len(), 8);
+        assert_eq!(config.keybindings.len(), 30);
 
         std::fs::remove_dir_all(&dir).ok();
     }

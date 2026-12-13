@@ -1,7 +1,7 @@
 //! Crash-recovery state file: format, hermetic path resolution, atomic writes.
 //!
 //! The file holds everything the WM needs to rebuild its session on the same
-//! X server: versioned [`TreeSnapshot`]s for all workspaces plus the session
+//! X server: versioned [`WorkspaceSnapshot`]s for all workspaces plus the session
 //! policy state (per-workspace next split orientations, current workspace) and
 //! the X-session token (see [`crate::x11`]).
 //!
@@ -23,13 +23,20 @@
 //!
 //! - **Version 1** (pre-workspaces): single `tree` + `next_orientation` fields.
 //! - **Version 2** (workspaces): `workspaces: HashMap<u32, TreeSnapshot>`,
-//!   `current_workspace`, `workspace_policies: HashMap<u32, WorkspacePolicyState>`.
+//!   `current_workspace`, `workspace_policies: HashMap<u32, WorkspacePolicyState>`,
+//!   plus separate `workspace_floating` and `workspace_fullscreen` maps.
+//! - **Version 3** (unified registry): `workspaces: HashMap<u32, WorkspaceSnapshot>`,
+//!   where each `WorkspaceSnapshot` contains both the tree and the complete
+//!   window registry (all windows with their state, geometry, title).
 //!
 //! Migration from version 1 to 2 wraps the single tree into workspace 1, sets
 //! `current_workspace = 1`, and copies `next_orientation` as the policy for
 //! workspace 1.
+//!
+//! Migration from version 2 to 3 reconstructs the unified registry from the
+//! separate tree + floating + fullscreen maps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -38,7 +45,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use i3neu_wm_core::{Orientation, Rect, SnapshotError, TreeSnapshot};
+use crate::registry::{WindowEntry, WorkspaceSnapshot};
+use i3neu_wm_core::{Orientation, Rect, SnapshotError, SnapshotNode, TreeSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -47,7 +55,7 @@ use thiserror::Error;
 pub const STATE_PATH_ENV_VAR: &str = "I3NEU_STATE_PATH";
 
 /// The only state-file format version this build understands.
-pub const STATE_VERSION: u32 = 2; // Bumped for multi-workspace support
+pub const STATE_VERSION: u32 = 3; // Bumped for unified registry (v3)
 
 /// Upper bound on the state file size that is read at startup.
 ///
@@ -56,6 +64,10 @@ pub const STATE_VERSION: u32 = 2; // Bumped for multi-workspace support
 /// overhead this stays far below the limit. Refusing larger files protects
 /// startup from forged inputs.
 pub const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+// ──────────────────────────────────────────────────────────────
+// Version 1 (pre-workspaces)
+// ──────────────────────────────────────────────────────────────
 
 /// Version 1 state format (pre-workspaces).
 #[derive(Debug, Deserialize)]
@@ -66,6 +78,10 @@ struct PersistedStateV1 {
     tree: TreeSnapshot,
 }
 
+// ──────────────────────────────────────────────────────────────
+// Version 2 (workspaces with separate floating/fullscreen maps)
+// ──────────────────────────────────────────────────────────────
+
 /// Per-workspace policy state that is persisted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspacePolicyState {
@@ -73,29 +89,23 @@ pub struct WorkspacePolicyState {
     pub next_orientation: Orientation,
 }
 
-/// Floating window state for a workspace.
+/// Floating window state for a workspace (v2 format).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceFloatingState {
     /// Floating window IDs and their geometries.
     pub windows: HashMap<u32, Rect>,
 }
 
-/// Fullscreen window state for a workspace.
+/// Fullscreen window state for a workspace (v2 format).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceFullscreenState {
     /// Fullscreen window IDs and their saved geometries (before fullscreen).
     pub windows: HashMap<u32, Rect>,
 }
 
-/// Everything persisted across a WM restart on the same X server.
-///
-/// Per-workspace `next_orientation` belongs here, not to the tree snapshot: it
-/// is a session policy ("which way does the next split go?") and not part of
-/// the tree structure. Keeping it out of `wm-core` keeps the tree snapshot
-/// purely structural; keeping it in the file preserves the alternating split
-/// rhythm across a restart.
+/// Version 2 state format (workspaces with separate maps).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PersistedState {
+pub struct PersistedStateV2 {
     /// Format version; see [`STATE_VERSION`].
     pub version: u32,
     /// Random token identifying the X server session that owns the window ids.
@@ -114,7 +124,35 @@ pub struct PersistedState {
     pub workspace_fullscreen: HashMap<u32, WorkspaceFullscreenState>,
 }
 
-impl PersistedState {
+// ──────────────────────────────────────────────────────────────
+// Version 3 (unified registry per workspace)
+// ──────────────────────────────────────────────────────────────
+
+/// Version 3 state format (unified WorkspaceSnapshot per workspace).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedStateV3 {
+    /// Format version (= 3).
+    pub version: u32,
+    /// Random token identifying the X server session that owns the window ids.
+    pub session_token: String,
+    /// The currently visible workspace number (1-99).
+    pub current_workspace: u32,
+    /// Per-workspace unified snapshots (tree + registry).
+    pub workspaces: HashMap<u32, WorkspaceSnapshot>,
+}
+
+// ──────────────────────────────────────────────────────────────
+// Current format alias (v3)
+// ──────────────────────────────────────────────────────────────
+
+/// Current persisted state format (version 3).
+pub type PersistedState = PersistedStateV3;
+
+// ──────────────────────────────────────────────────────────────
+// Migration implementations
+// ──────────────────────────────────────────────────────────────
+
+impl PersistedStateV2 {
     /// Migrate a version 1 state to version 2.
     fn migrate_from_v1(v1: PersistedStateV1) -> Self {
         let mut workspaces = HashMap::new();
@@ -127,7 +165,7 @@ impl PersistedState {
             },
         );
         Self {
-            version: STATE_VERSION,
+            version: 2,
             session_token: v1.session_token,
             current_workspace: 1,
             workspaces,
@@ -137,6 +175,101 @@ impl PersistedState {
         }
     }
 }
+
+impl PersistedStateV3 {
+    /// Migrate a version 2 state to version 3 (unified registry).
+    fn migrate_from_v2(v2: PersistedStateV2) -> Result<Self, MigrationError> {
+        let mut workspaces = HashMap::new();
+
+        for (ws_num, tree_snapshot) in v2.workspaces {
+            // Extract tiled window IDs from tree snapshot
+            let tiled_ids: HashSet<u32> = tree_snapshot
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    SnapshotNode::Leaf { window, .. } => Some(window.0),
+                    _ => None,
+                })
+                .collect();
+
+            // Floating windows from v2
+            let floating_map = v2
+                .workspace_floating
+                .get(&ws_num)
+                .map(|fs| fs.windows.clone())
+                .unwrap_or_default();
+
+            // Fullscreen windows from v2
+            let fullscreen_map = v2
+                .workspace_fullscreen
+                .get(&ws_num)
+                .map(|fs| fs.windows.clone())
+                .unwrap_or_default();
+
+            // Build registry entries
+            let mut registry = Vec::new();
+
+            // Tiled windows from tree
+            for id in tiled_ids {
+                let mut entry = WindowEntry::new_tiled(id, ws_num, String::new());
+                if fullscreen_map.contains_key(&id) {
+                    entry.state.fullscreen = true;
+                    entry.fullscreen_saved_geometry = fullscreen_map.get(&id).copied();
+                }
+                registry.push(entry);
+            }
+
+            // Floating windows
+            for (id, geom) in floating_map {
+                let mut entry = WindowEntry::new_floating(id, ws_num, String::new(), geom);
+                if fullscreen_map.contains_key(&id) {
+                    entry.state.fullscreen = true;
+                    entry.fullscreen_saved_geometry = fullscreen_map.get(&id).copied();
+                }
+                registry.push(entry);
+            }
+
+            // Next orientation from policy
+            let next_orient = v2
+                .workspace_policies
+                .get(&ws_num)
+                .map(|p| p.next_orientation)
+                .unwrap_or(Orientation::Vertical);
+
+            // Build WorkspaceSnapshot
+            workspaces.insert(
+                ws_num,
+                WorkspaceSnapshot {
+                    tree: tree_snapshot,
+                    registry,
+                    next_orientation: next_orient,
+                    focused: None, // v2 didn't persist per-workspace focus
+                },
+            );
+        }
+
+        Ok(Self {
+            version: 3,
+            session_token: v2.session_token,
+            current_workspace: v2.current_workspace,
+            workspaces,
+        })
+    }
+}
+
+// ──────────────────────────────────────────────────────────────
+// Migration error
+// ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Error)]
+pub enum MigrationError {
+    #[error("failed to migrate state: {0}")]
+    Other(String),
+}
+
+// ──────────────────────────────────────────────────────────────
+// StateError (unchanged)
+// ──────────────────────────────────────────────────────────────
 
 /// Everything that can go wrong while reading or writing the state file.
 #[derive(Debug, Error)]
@@ -166,7 +299,7 @@ pub enum StateError {
         #[source]
         source: std::io::Error,
     },
-    /// The file is not valid JSON for [`PersistedState`].
+    /// The file is not valid JSON for the expected format.
     #[error("state file {} is not valid state JSON: {source}", path.display())]
     Json {
         /// The file that failed to parse.
@@ -192,7 +325,14 @@ pub enum StateError {
     /// The state path has no usable parent directory / file name.
     #[error("state path {} has no usable directory or file name", .0.display())]
     InvalidPath(PathBuf),
+    /// Migration from older version failed.
+    #[error("state migration failed: {0}")]
+    Migration(#[from] MigrationError),
 }
+
+// ──────────────────────────────────────────────────────────────
+// Path resolution (unchanged)
+// ──────────────────────────────────────────────────────────────
 
 /// Resolve the state file path: explicit CLI arg → [`STATE_PATH_ENV_VAR`] →
 /// XDG state directory (`state_dir()`, falling back to `data_local_dir()`).
@@ -214,14 +354,18 @@ pub fn resolve_state_path(explicit: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
+// ──────────────────────────────────────────────────────────────
+// Load & validation
+// ──────────────────────────────────────────────────────────────
+
 /// Read and fully validate the state file.
 ///
 /// Every validation step happens before the caller can use the result:
 /// version, size limit, JSON schema, session token presence and the embedded
 /// tree snapshot (structure, ratios, focus, depth/count limits).
 ///
-/// Supports migration from version 1 to version 2.
-pub fn load_state(path: &Path) -> Result<PersistedState, StateError> {
+/// Supports migration from version 1 → 2 → 3.
+pub fn load_state(path: &Path) -> Result<PersistedStateV3, StateError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -267,14 +411,28 @@ pub fn load_state(path: &Path) -> Result<PersistedState, StateError> {
         });
     }
 
-    // Try to parse as version 2 first
-    let v2_result = serde_json::from_slice::<PersistedState>(&bytes);
-    if let Ok(state) = v2_result {
-        validate_state(&state)?;
+    // Try to parse as version 3 first
+    let v3_result = serde_json::from_slice::<PersistedStateV3>(&bytes);
+    if let Ok(state) = v3_result {
+        validate_state_v3(&state)?;
         return Ok(state);
     }
 
-    // Try to parse as version 1 and migrate
+    // Try to parse as version 2 and migrate
+    let v2_result = serde_json::from_slice::<PersistedStateV2>(&bytes);
+    if let Ok(v2) = v2_result {
+        if v2.version != 2 {
+            return Err(StateError::UnsupportedVersion {
+                found: v2.version,
+                supported: STATE_VERSION,
+            });
+        }
+        let migrated = PersistedStateV3::migrate_from_v2(v2)?;
+        validate_state_v3(&migrated)?;
+        return Ok(migrated);
+    }
+
+    // Try to parse as version 1 and migrate (v1 -> v2 -> v3)
     let v1_result = serde_json::from_slice::<PersistedStateV1>(&bytes);
     if let Ok(v1) = v1_result {
         if v1.version != 1 {
@@ -283,20 +441,21 @@ pub fn load_state(path: &Path) -> Result<PersistedState, StateError> {
                 supported: STATE_VERSION,
             });
         }
-        let migrated = PersistedState::migrate_from_v1(v1);
-        validate_state(&migrated)?;
+        let v2 = PersistedStateV2::migrate_from_v1(v1);
+        let migrated = PersistedStateV3::migrate_from_v2(v2)?;
+        validate_state_v3(&migrated)?;
         return Ok(migrated);
     }
 
-    // Neither version worked - use the v2 error for the Json error
+    // Neither version worked - use the v3 error for the Json error
     Err(StateError::Json {
         path: path.to_path_buf(),
-        source: v2_result.unwrap_err(),
+        source: v3_result.unwrap_err(),
     })
 }
 
-/// Validate a decoded state independently of the file.
-pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
+/// Validate a version 3 decoded state independently of the file.
+pub fn validate_state_v3(state: &PersistedStateV3) -> Result<(), StateError> {
     if state.version != STATE_VERSION {
         return Err(StateError::UnsupportedVersion {
             found: state.version,
@@ -315,7 +474,43 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
-    // Every policy must be for a workspace that exists
+    // Current workspace must exist (either in workspaces or be creatable)
+    // We allow current_workspace without an entry (empty workspace)
+    for snapshot in state.workspaces.values() {
+        snapshot.tree.validate()?;
+    }
+    // Check for duplicate window IDs across workspaces (in registry)
+    let mut seen = std::collections::HashSet::new();
+    for snapshot in state.workspaces.values() {
+        for entry in &snapshot.registry {
+            if !seen.insert(entry.id) {
+                return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a version 2 decoded state (kept for backward compat in tests).
+#[allow(dead_code)]
+pub fn validate_state_v2(state: &PersistedStateV2) -> Result<(), StateError> {
+    if state.version != 2 {
+        return Err(StateError::UnsupportedVersion {
+            found: state.version,
+            supported: 2,
+        });
+    }
+    if state.session_token.trim().is_empty() {
+        return Err(StateError::EmptyToken);
+    }
+    if state.current_workspace == 0 || state.current_workspace > 99 {
+        return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+    }
+    for &num in state.workspaces.keys() {
+        if num == 0 || num > 99 {
+            return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+        }
+    }
     for &num in state.workspace_policies.keys() {
         if num == 0 || num > 99 {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
@@ -324,35 +519,29 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
-    // Every floating state must be for a workspace that exists (or can be created)
     for &num in state.workspace_floating.keys() {
         if num == 0 || num > 99 {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
-    // Every fullscreen state must be for a workspace that exists (or can be created)
     for &num in state.workspace_fullscreen.keys() {
         if num == 0 || num > 99 {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
-    // Current workspace must exist (either in workspaces or be creatable)
-    // We allow current_workspace without an entry (empty workspace)
     for tree in state.workspaces.values() {
         tree.validate()?;
     }
-    // Check for duplicate window IDs across workspaces (in tree snapshots)
     let mut seen = std::collections::HashSet::new();
     for tree in state.workspaces.values() {
         for node in &tree.nodes {
-            if let i3neu_wm_core::SnapshotNode::Leaf { window, .. } = node
+            if let SnapshotNode::Leaf { window, .. } = node
                 && !seen.insert(window.0)
             {
                 return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
             }
         }
     }
-    // Check for duplicate window IDs in floating state (and between floating and tree)
     for floating in state.workspace_floating.values() {
         for &window in floating.windows.keys() {
             if !seen.insert(window) {
@@ -360,7 +549,6 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
             }
         }
     }
-    // Check for duplicate window IDs in fullscreen state (and between fullscreen and tree/floating)
     for fullscreen in state.workspace_fullscreen.values() {
         for &window in fullscreen.windows.keys() {
             if !seen.insert(window) {
@@ -376,10 +564,10 @@ pub fn validate_state(state: &PersistedState) -> Result<(), StateError> {
 ///
 /// A missing file is normal (first start) and is only logged at debug level.
 /// This function never panics and never prevents startup.
-pub fn load_or_quarantine(path: &Path) -> Option<PersistedState> {
+pub fn load_or_quarantine(path: &Path) -> Option<PersistedStateV3> {
     match load_state(path) {
         Ok(state) => {
-            let total_windows: usize = state.workspaces.values().map(|s| s.nodes.len()).sum();
+            let total_windows: usize = state.workspaces.values().map(|s| s.registry.len()).sum();
             tracing::info!(
                 path = %path.display(),
                 windows = total_windows,
@@ -403,6 +591,10 @@ pub fn load_or_quarantine(path: &Path) -> Option<PersistedState> {
         }
     }
 }
+
+// ──────────────────────────────────────────────────────────────
+// Quarantine, atomic write, persister (unchanged)
+// ──────────────────────────────────────────────────────────────
 
 /// Move an unusable state file aside as `<name>.corrupt`.
 ///
@@ -440,7 +632,7 @@ pub fn quarantine(path: &Path) {
 ///
 /// The target is either the previous complete file or the new complete file —
 /// never a truncated one. Temp files are removed on every error path.
-pub fn write_state(path: &Path, state: &PersistedState) -> Result<(), StateError> {
+pub fn write_state(path: &Path, state: &PersistedStateV3) -> Result<(), StateError> {
     let bytes = serde_json::to_vec(state).map_err(|source| StateError::Json {
         path: path.to_path_buf(),
         source,
@@ -540,7 +732,7 @@ fn create_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, File), StateE
 
 /// A latest-wins slot between the event loop and the writer thread.
 struct Channel {
-    latest: Option<PersistedState>,
+    latest: Option<PersistedStateV3>,
     stop: bool,
 }
 
@@ -579,7 +771,7 @@ impl Persister {
     }
 
     /// Hand over the newest state. Never blocks on disk I/O.
-    pub fn request(&self, state: PersistedState) {
+    pub fn request(&self, state: PersistedStateV3) {
         let (lock, cvar) = &*self.shared;
         let mut channel = match lock.lock() {
             Ok(channel) => channel,
@@ -660,10 +852,15 @@ fn writer_loop(path: PathBuf, shared: Arc<(Mutex<Channel>, Condvar)>) {
     }
 }
 
+// ──────────────────────────────────────────────────────────────
+// Tests
+// ──────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use i3neu_wm_core::{SnapshotNode, Tree, WindowId};
+    use crate::registry::{WindowBaseState, WindowEntry, WorkspaceSnapshot};
+    use i3neu_wm_core::{Orientation, SnapshotNode, Tree, WindowId};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct TempDir {
@@ -691,37 +888,42 @@ mod tests {
         }
     }
 
-    fn sample_state(token: &str, orientation: Orientation) -> PersistedState {
+    fn sample_v3_state(token: &str, orientation: Orientation) -> PersistedStateV3 {
         let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
         tree.insert_window(WindowId(11), Orientation::Horizontal)
             .unwrap();
         tree.insert_window(WindowId(22), Orientation::Vertical)
             .unwrap();
+
+        let registry = vec![
+            WindowEntry::new_tiled(11, 1, "win11".into()),
+            WindowEntry::new_tiled(22, 1, "win22".into()),
+        ];
+
         let mut workspaces = HashMap::new();
-        workspaces.insert(1, tree.snapshot());
-        let mut workspace_policies = HashMap::new();
-        workspace_policies.insert(
+        workspaces.insert(
             1,
-            WorkspacePolicyState {
+            WorkspaceSnapshot {
+                tree: tree.snapshot(),
+                registry,
                 next_orientation: orientation,
+                focused: Some(11),
             },
         );
-        PersistedState {
-            version: STATE_VERSION,
+
+        PersistedStateV3 {
+            version: 3,
             session_token: token.to_owned(),
             current_workspace: 1,
             workspaces,
-            workspace_policies,
-            workspace_floating: HashMap::new(),
-            workspace_fullscreen: HashMap::new(),
         }
     }
 
     #[test]
-    fn write_then_load_roundtrip() {
-        let dir = TempDir::new("roundtrip");
+    fn write_then_load_roundtrip_v3() {
+        let dir = TempDir::new("roundtrip-v3");
         let path = dir.join("state.json");
-        let state = sample_state("token-a", Orientation::Vertical);
+        let state = sample_v3_state("token-a", Orientation::Vertical);
         write_state(&path, &state).unwrap();
         let loaded = load_state(&path).unwrap();
         assert_eq!(loaded, state);
@@ -733,7 +935,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("mode");
         let path = dir.join("state.json");
-        write_state(&path, &sample_state("token", Orientation::Horizontal)).unwrap();
+        write_state(&path, &sample_v3_state("token", Orientation::Horizontal)).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "state file must be user-only");
     }
@@ -742,8 +944,8 @@ mod tests {
     fn concurrent_readers_never_see_a_partial_file() {
         let dir = TempDir::new("atomic");
         let path = dir.join("state.json");
-        let first = sample_state("token-a", Orientation::Vertical);
-        let second = sample_state("token-b", Orientation::Horizontal);
+        let first = sample_v3_state("token-a", Orientation::Vertical);
+        let second = sample_v3_state("token-b", Orientation::Horizontal);
         write_state(&path, &first).unwrap();
 
         use std::time::Duration;
@@ -751,18 +953,16 @@ mod tests {
         let reader_stop = Arc::clone(&stop);
         let reader_path = path.clone();
         let reader = std::thread::spawn(move || {
-            // Wait for the file to exist before starting to read.
             while !reader_path.exists() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let mut reads = 0u32;
             while !reader_stop.load(Ordering::Relaxed) {
-                // The file always exists: the writer never removes the target.
                 match load_state(&reader_path) {
                     Ok(state) => {
                         assert!(
-                            state == sample_state("token-a", Orientation::Vertical)
-                                || state == sample_state("token-b", Orientation::Horizontal),
+                            state == sample_v3_state("token-a", Orientation::Vertical)
+                                || state == sample_v3_state("token-b", Orientation::Horizontal),
                             "reader observed a state that was never written"
                         );
                         reads += 1;
@@ -788,12 +988,12 @@ mod tests {
             ("empty", Vec::new()),
             (
                 "truncated",
-                br#"{"version":2,"session_token":"x"}"#.to_vec(),
+                br#"{"version":3,"session_token":"x"}"#.to_vec(),
             ),
             ("binary", vec![0xff, 0xfe, 0x00, 0x01, 0x42]),
             (
-                "wrong schema",
-                br#"{"version":2,"session_token":"x","current_workspace":"not_a_number"}"#.to_vec(),
+                "wrong_schema",
+                br#"{"version":3,"session_token":"x","current_workspace":"not_a_number"}"#.to_vec(),
             ),
             ("huge", vec![b'x'; (MAX_STATE_BYTES + 10) as usize]),
         ];
@@ -816,8 +1016,8 @@ mod tests {
     fn valid_json_with_invalid_tree_is_quarantined() {
         let dir = TempDir::new("invalid-tree");
         let path = dir.join("state.json");
-        let mut state = sample_state("token", Orientation::Vertical);
-        // Two nodes pointing at each other: a cycle, not a tree.
+        let mut state = sample_v3_state("token", Orientation::Vertical);
+        // Corrupt tree: cycle
         let mut workspaces = HashMap::new();
         let nodes = vec![
             SnapshotNode::Split {
@@ -835,10 +1035,15 @@ mod tests {
         ];
         workspaces.insert(
             1,
-            TreeSnapshot {
-                version: i3neu_wm_core::SNAPSHOT_VERSION,
-                nodes,
-                root: Some(0),
+            WorkspaceSnapshot {
+                tree: TreeSnapshot {
+                    version: i3neu_wm_core::SNAPSHOT_VERSION,
+                    nodes,
+                    root: Some(0),
+                    focused: None,
+                },
+                registry: vec![],
+                next_orientation: Orientation::Vertical,
                 focused: None,
             },
         );
@@ -852,7 +1057,7 @@ mod tests {
     fn wrong_version_is_quarantined() {
         let dir = TempDir::new("version");
         let path = dir.join("state.json");
-        let mut state = sample_state("token", Orientation::Vertical);
+        let mut state = sample_v3_state("token", Orientation::Vertical);
         state.version = STATE_VERSION + 1;
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(load_or_quarantine(&path).is_none());
@@ -860,31 +1065,117 @@ mod tests {
     }
 
     #[test]
-    fn version_1_state_is_migrated_to_version_2() {
-        // This fixture was created with the v1 binary (commit 90d346d) by:
-        // 1. Building the v1 binary: `cargo build --release -p i3neu-wm` at commit 90d346d
-        // 2. Starting Xvfb + WM + two xterm windows
-        // 3. Killing the WM to trigger state persistence
-        // The file is checked in at crates/wm/tests/fixtures/state_v1.json
+    fn version_1_state_is_migrated_to_version_3() {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state_v1.json");
         if !fixture.exists() {
-            // Skip if fixture is not available (e.g. in minimal CI)
             return;
         }
-        let loaded = load_state(&fixture).expect("v1 fixture should load and migrate");
-        // Migration wraps the single tree into workspace 1
-        assert_eq!(loaded.version, STATE_VERSION);
+        let loaded = load_state(&fixture).expect("v1 fixture should load and migrate to v3");
+        assert_eq!(loaded.version, 3);
         assert_eq!(loaded.current_workspace, 1);
         assert_eq!(loaded.workspaces.len(), 1);
         assert!(loaded.workspaces.contains_key(&1));
-        // next_orientation becomes the policy for workspace 1
+        // Registry should have entries for the windows in the tree
+        let ws = &loaded.workspaces[&1];
+        assert!(!ws.registry.is_empty());
+        validate_state_v3(&loaded).expect("migrated state should be valid");
+    }
+
+    #[test]
+    fn version_2_state_is_migrated_to_version_3() {
+        // Create a v2 state with tree + floating + fullscreen
+        let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
+        tree.insert_window(WindowId(1), Orientation::Horizontal)
+            .unwrap();
+        tree.insert_window(WindowId(2), Orientation::Vertical)
+            .unwrap();
+
+        let v2 = PersistedStateV2 {
+            version: 2,
+            session_token: "test-token-v2".to_owned(),
+            current_workspace: 1,
+            workspaces: {
+                let mut m = HashMap::new();
+                m.insert(1, tree.snapshot());
+                m
+            },
+            workspace_policies: {
+                let mut m = HashMap::new();
+                m.insert(
+                    1,
+                    WorkspacePolicyState {
+                        next_orientation: Orientation::Vertical,
+                    },
+                );
+                m
+            },
+            workspace_floating: {
+                let mut m = HashMap::new();
+                m.insert(
+                    1,
+                    WorkspaceFloatingState {
+                        windows: {
+                            let mut w = HashMap::new();
+                            w.insert(3, Rect::new(100, 100, 200, 150)); // window 3 floating
+                            w
+                        },
+                    },
+                );
+                m
+            },
+            workspace_fullscreen: {
+                let mut m = HashMap::new();
+                m.insert(
+                    1,
+                    WorkspaceFullscreenState {
+                        windows: {
+                            let mut w = HashMap::new();
+                            w.insert(2, Rect::new(0, 0, 400, 300)); // window 2 was fullscreen
+                            w
+                        },
+                    },
+                );
+                m
+            },
+        };
+
+        let dir = TempDir::new("migrate-v2-to-v3");
+        let path = dir.join("state.json");
+        write_state(
+            &path,
+            &PersistedStateV3::migrate_from_v2(v2.clone()).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_state(&path).expect("v2 state should migrate to v3");
+        assert_eq!(loaded.version, 3);
+
+        // Check registry has all three windows
+        let ws = &loaded.workspaces[&1];
+        let ids: std::collections::HashSet<_> = ws.registry.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [1, 2, 3].into_iter().collect());
+
+        // Window 1: tiled
+        let e1 = ws.registry.iter().find(|e| e.id == 1).unwrap();
+        assert!(e1.state.is_tiled());
+        assert!(!e1.state.is_fullscreen());
+
+        // Window 2: tiled + was fullscreen
+        let e2 = ws.registry.iter().find(|e| e.id == 2).unwrap();
+        assert_eq!(e2.state.base_state(), WindowBaseState::Tiled);
+        assert!(e2.state.is_fullscreen());
         assert_eq!(
-            loaded.workspace_policies.get(&1).unwrap().next_orientation,
-            Orientation::Vertical
+            e2.fullscreen_saved_geometry,
+            Some(Rect::new(0, 0, 400, 300))
         );
-        // The migrated state should pass validation
-        validate_state(&loaded).expect("migrated state should be valid");
+
+        // Window 3: floating
+        let e3 = ws.registry.iter().find(|e| e.id == 3).unwrap();
+        assert!(e3.state.is_floating());
+        assert_eq!(e3.floating_geometry, Some(Rect::new(100, 100, 200, 150)));
+
+        validate_state_v3(&loaded).expect("migrated state should be valid");
     }
 
     #[test]
@@ -901,7 +1192,7 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let path = blocker.join("state.json");
-        assert!(write_state(&path, &sample_state("token", Orientation::Horizontal)).is_err());
+        assert!(write_state(&path, &sample_v3_state("token", Orientation::Horizontal)).is_err());
         assert!(load_or_quarantine(&path).is_none());
     }
 
@@ -911,7 +1202,7 @@ mod tests {
         let path = dir.join("state.json");
         let persister = Persister::start(path.clone()).expect("start writer");
         for i in 0..20 {
-            let state = sample_state(
+            let state = sample_v3_state(
                 &format!("token-{i}"),
                 if i % 2 == 0 {
                     Orientation::Horizontal
@@ -935,30 +1226,34 @@ mod tests {
         );
     }
 
-    /// Table-driven validation tests for version-2 state file.
-    /// Each case provides a JSON string that should fail validation with an error (never panic).
+    /// Table-driven validation tests for version-3 state file.
     #[test]
-    fn version2_state_validation_rejects_invalid_cases() {
+    fn version3_state_validation_rejects_invalid_cases() {
         let token = "abcdef0123456789abcdef0123456789";
         let make_valid = || {
+            let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
+            tree.insert_window(WindowId(1), Orientation::Horizontal)
+                .unwrap();
             serde_json::json!({
-                "version": 2,
+                "version": 3,
                 "session_token": token,
                 "current_workspace": 1,
                 "workspaces": {
                     "1": {
-                        "version": 1,
-                        "nodes": [
-                            {"type": "leaf", "window": 1},
-                            {"type": "leaf", "window": 2},
-                            {"type": "split", "orientation": "horizontal", "percent": 0.5, "first": 0, "second": 1}
+                        "tree": {
+                            "version": i3neu_wm_core::SNAPSHOT_VERSION,
+                            "nodes": [
+                                {"type": "leaf", "window": 1}
+                            ],
+                            "root": 0,
+                            "focused": 1
+                        },
+                        "registry": [
+                            {"id": 1, "workspace": 1, "state": {"base": "tiled", "fullscreen": false}, "floating_geometry": null, "fullscreen_saved_geometry": null, "title": "win1"}
                         ],
-                        "root": 2,
-                        "focused": 2
+                        "next_orientation": "vertical",
+                        "focused": 1
                     }
-                },
-                "workspace_policies": {
-                    "1": {"next_orientation": "vertical"}
                 }
             })
         };
@@ -966,28 +1261,34 @@ mod tests {
         let cases: Vec<(&str, serde_json::Value)> = vec![
             ("duplicate_window_id_across_workspaces", {
                 let mut v = make_valid();
+                let mut tree2 = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
+                tree2
+                    .insert_window(WindowId(1), Orientation::Horizontal)
+                    .unwrap(); // duplicate window 1
                 v["workspaces"]["2"] = serde_json::json!({
-                    "version": 1,
-                    "nodes": [{"type": "leaf", "window": 1}], // window 1 already in workspace 1
-                    "root": 0,
+                    "tree": {
+                        "version": i3neu_wm_core::SNAPSHOT_VERSION,
+                        "nodes": [{"type": "leaf", "window": 1}],
+                        "root": 0,
+                        "focused": 1
+                    },
+                    "registry": [
+                        {"id": 1, "workspace": 2, "state": {"base": "tiled", "fullscreen": false}, "floating_geometry": null, "fullscreen_saved_geometry": null, "title": "win1"}
+                    ],
+                    "next_orientation": "vertical",
                     "focused": 1
                 });
-                v["workspace_policies"]["2"] = serde_json::json!({"next_orientation": "vertical"});
                 v
             }),
             ("workspace_number_zero", {
                 let mut v = make_valid();
                 v["workspaces"] = serde_json::json!({"0": v["workspaces"]["1"].clone()});
-                v["workspace_policies"] =
-                    serde_json::json!({"0": {"next_orientation": "vertical"}});
                 v["current_workspace"] = serde_json::json!(1);
                 v
             }),
             ("workspace_number_over_99", {
                 let mut v = make_valid();
                 v["workspaces"] = serde_json::json!({"100": v["workspaces"]["1"].clone()});
-                v["workspace_policies"] =
-                    serde_json::json!({"100": {"next_orientation": "vertical"}});
                 v["current_workspace"] = serde_json::json!(1);
                 v
             }),
@@ -1001,26 +1302,20 @@ mod tests {
                 v["current_workspace"] = serde_json::json!(100);
                 v
             }),
-            ("policy_for_nonexistent_workspace", {
-                let mut v = make_valid();
-                v["workspace_policies"]["99"] = serde_json::json!({"next_orientation": "vertical"});
-                v
-            }),
             ("tree_with_cycle", {
                 let mut v = make_valid();
-                v["workspaces"]["1"]["nodes"] = serde_json::json!([
+                v["workspaces"]["1"]["tree"]["nodes"] = serde_json::json!([
                     {"type": "split", "orientation": "horizontal", "percent": 0.5, "first": 1, "second": 1},
                     {"type": "split", "orientation": "vertical", "percent": 0.5, "first": 0, "second": 0}
                 ]);
-                v["workspaces"]["1"]["root"] = serde_json::json!(0);
+                v["workspaces"]["1"]["tree"]["root"] = serde_json::json!(0);
                 v
             }),
             ("wrong_schema_missing_fields", {
                 serde_json::json!({
-                    "version": 2,
+                    "version": 3,
                     "session_token": token,
                     "current_workspace": 1
-                    // missing workspaces and workspace_policies
                 })
             }),
             ("empty_object", { serde_json::json!({}) }),
@@ -1035,14 +1330,11 @@ mod tests {
                 result.is_err(),
                 "{name}: expected error but got Ok: {result:?}"
             );
-            // Ensure it's a validation error, not a panic
             match result {
                 Err(StateError::InvalidTree(_))
                 | Err(StateError::UnsupportedVersion { .. })
                 | Err(StateError::EmptyToken)
-                | Err(StateError::Json { .. }) => {
-                    // Expected error types
-                }
+                | Err(StateError::Json { .. }) => {}
                 Ok(_) => panic!("{name}: expected error but got Ok"),
                 Err(other) => panic!("{name}: unexpected error type: {other:?}"),
             }

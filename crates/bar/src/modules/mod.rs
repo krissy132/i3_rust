@@ -1,0 +1,53 @@
+//! Module system for the status bar.
+
+use anyhow::Result;
+use std::collections::HashMap;
+use toml::Value;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::Window;
+use x11rb::rust_connection::RustConnection;
+
+/// Context passed to modules during update.
+pub struct ModuleContext<'a> {
+    pub conn: &'a RustConnection,
+    pub root: Window,
+    pub screen_num: usize,
+}
+
+/// Output from a module.
+#[derive(Debug, Clone, Default)]
+pub struct ModuleOutput {
+    /// Text to display.
+    pub text: String,
+    /// Foreground color override (optional).
+    pub fg: Option<String>,
+    /// Background color override (optional).
+    pub bg: Option<String>,
+    /// Click handler name (optional).
+    pub click_handler: Option<String>,
+    /// Whether this output is urgent (e.g., critical battery).
+    pub urgent: bool,
+    /// Whether this output is in a warning state (e.g., low battery).
+    pub warning: bool,
+}
+
+/// Trait for bar modules.
+pub trait Module: Send + Sync {
+    /// Module name (unique identifier).
+    fn name(&self) -> &str;
+
+    /// Update the module and return its output.
+    fn update(&mut self, ctx: &ModuleContext) -> Result<ModuleOutput>;
+
+    /// Get module-specific configuration.
+    fn config(&self) -> &HashMap<String, Value> {
+        // Use a simple empty map - this is only used as a fallback default
+        // and is never mutated, so we can use a static reference
+        static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+}
+
+pub mod battery;
+pub mod clock;
+pub mod workspaces;

@@ -192,8 +192,8 @@ impl Default for BarConfig {
                         let mut map = std::collections::HashMap::new();
                         map.insert("show_percentage".to_string(), toml::Value::Boolean(true));
                         map.insert("show_icon".to_string(), toml::Value::Boolean(true));
-                        map.insert("warning_level".to_string(), toml::Value::Integer(20));
-                        map.insert("critical_level".to_string(), toml::Value::Integer(10));
+                        map.insert("low_threshold".to_string(), toml::Value::Integer(20));
+                        map.insert("critical_threshold".to_string(), toml::Value::Integer(10));
                         map
                     },
                 },

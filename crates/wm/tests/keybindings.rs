@@ -105,7 +105,26 @@ fn start(build: impl Fn(&Xvfb) -> String) -> Option<Keys> {
     // where X11 is unsupported (the loud skip marker was already printed).
     let xvfb = Xvfb::start()?;
     let client = Client::connect(&xvfb);
-    let config = build(&xvfb).replace("{mod}", common::super_modifier(&client));
+    let mut config = build(&xvfb).replace("{mod}", common::super_modifier(&client));
+    // Automatically disable the bar for all keybinding tests
+    if !config.contains("[bar]") {
+        // Find the end of the [terminal] section (after the last key-value pair)
+        // Look for the next section header after [terminal] or end of terminal section
+        if let Some(idx) = config.find("[terminal]") {
+            // Find the next section header after [terminal]
+            let after_terminal = &config[idx + "[terminal]".len()..];
+            if let Some(next_section) = after_terminal.find("\n[") {
+                let insert_pos = idx + "[terminal]".len() + next_section;
+                config.insert_str(insert_pos, "\n[bar]\nenabled = false\n");
+            } else if let Some(next_keybinding) = after_terminal.find("[[keybinding]") {
+                let insert_pos = idx + "[terminal]".len() + next_keybinding;
+                config.insert_str(insert_pos, "\n[bar]\nenabled = false\n");
+            } else {
+                // Fallback: append at end of config
+                config.push_str("\n\n[bar]\nenabled = false\n");
+            }
+        }
+    }
     let path = unique("keys-config.toml");
     fs::write(&path, config).expect("write the keybinding test config");
     let wm = Wm::start_with(&xvfb, Some(&path));
@@ -983,6 +1002,12 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 }
 
 const WORKSPACE_KEYS_CONFIG: &str = r#"
+[terminal]
+command = "xterm"
+
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{mod}+F1"
 action = { type = "workspace", number = 1 }
@@ -1882,6 +1907,94 @@ action = { type = "spawn", command = "xterm" }
     assert!(env.wm.alive(), "WM died on click-through test");
 }
 
+#[test]
+fn click_focuses_inactive_window_and_replays_exactly_one_press() {
+    let Some(mut env) = start(|_| {
+        r#"
+[terminal]
+command = "xterm"
+
+[[keybinding]]
+keys = "{mod}+Left"
+action = { type = "focus", direction = "left" }
+
+[[keybinding]]
+keys = "{mod}+Right"
+action = { type = "focus", direction = "right" }
+"#
+        .to_owned()
+    }) else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Two click trackers, side by side. Both select ButtonPress and
+    // ButtonRelease, so any lost, duplicated or misrouted event is visible.
+    let left = env.client.create_click_tracker("replay-left");
+    env.client.map_window(left);
+    env.client.wait_tiled(left);
+    env.client.wait_focus(left);
+
+    let right = env.client.create_click_tracker("replay-right");
+    env.client.map_window(right);
+    env.client.wait_tiled(right);
+    env.client.wait_focus(right);
+
+    // The right window is focused; move the focus to the left one via a real
+    // keybinding, so the click below starts from a genuinely unfocused target.
+    press(&env.client, &[sym::SUPER_L, LEFT]);
+    env.client.wait_focus(left);
+    assert_eq!(
+        env.client.get_input_focus(),
+        Some(left),
+        "precondition: left window must own the focus"
+    );
+    assert_ne!(env.client.get_input_focus(), Some(right));
+
+    let (click_x, click_y) = common::click_on_window(&env.client, right);
+    let (presses, releases) = env.client.wait_for_button_events(common::STARTUP_TIMEOUT);
+
+    // Click-to-focus must have moved the focus to the clicked window.
+    env.client.wait_focus(right);
+
+    let presses_on_right: Vec<_> = presses.iter().filter(|p| p.event == right).collect();
+    assert_eq!(
+        presses_on_right.len(),
+        1,
+        "expected exactly one replayed ButtonPress on the clicked window, got {presses:?}"
+    );
+    assert!(
+        presses.iter().all(|p| p.event != left),
+        "the previously focused window must not receive the press: {presses:?}"
+    );
+
+    let press = presses_on_right[0];
+    assert_eq!(press.detail, 1, "the original left-button press");
+    assert_eq!(
+        (press.root_x, press.root_y),
+        (click_x, click_y),
+        "the replayed press must keep the original pointer position"
+    );
+
+    let releases_on_right: Vec<_> = releases.iter().filter(|r| r.event == right).collect();
+    assert_eq!(
+        releases_on_right.len(),
+        1,
+        "expected exactly one ButtonRelease on the clicked window, got {releases:?}"
+    );
+    assert!(
+        releases.iter().all(|r| r.event != left),
+        "the previously focused window must not receive the release: {releases:?}"
+    );
+
+    // End-to-end counts: exactly one press and one release were delivered in
+    // total, so no event was duplicated or replayed twice.
+    assert_eq!(presses.len(), 1, "one press in total, got {presses:?}");
+    assert_eq!(releases.len(), 1, "one release in total, got {releases:?}");
+
+    assert!(env.wm.alive(), "WM died during click replay test");
+}
+
 // ---------------------------------------------------------------------------
 // Window Movement tests (Phase 2)
 // ---------------------------------------------------------------------------
@@ -1936,62 +2049,26 @@ action = { type = "move", direction = "right" }
     // Focus follows manage, so the newly mapped window (win2) holds the focus.
     env.client.wait_focus(win2);
 
-    // Focus win1 (left window) and move right - should swap with win2
+    // Focus win1 (left window) and move right - should swap with win2.
     press(&env.client, &[sym::SUPER_L, LEFT]); // focus left (win1)
     env.client.wait_focus(win1);
-    std::thread::sleep(common::POLL_INTERVAL * 20);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
-    std::thread::sleep(common::POLL_INTERVAL * 20);
 
-    // Verify move worked - check exact geometry and window order
-    let rects = env.client.wait_tiles(&[win1, win2]);
-    assert_eq!(rects.len(), 2);
-    // After move right: win1 should be at right, win2 at left (swapped)
-    // The layout() returns windows sorted by ID, so we check by window ID
-    let win1_rect = env
-        .client
-        .geometry(win1)
-        .expect("win1 geometry after move right");
-    let win2_rect = env
-        .client
-        .geometry(win2)
-        .expect("win2 geometry after move right");
-    assert_eq!(
-        win1_rect,
-        Rect::new(640, 0, 640, 720),
-        "win1 should be at right after move right"
-    );
-    assert_eq!(
-        win2_rect,
-        Rect::new(0, 0, 640, 720),
-        "win2 should be at left after move right"
-    );
+    // Verify the exact swapped geometry; no sleep is needed because the
+    // expected rectangles differ from the initial ones.
+    env.client.wait_rects(&[
+        (win1, Rect::new(640, 0, 640, 720)),
+        (win2, Rect::new(0, 0, 640, 720)),
+    ]);
     // Focus should follow the moved window (win1)
     env.client.wait_focus(win1);
 
     // Move win1 back left
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
-    std::thread::sleep(common::POLL_INTERVAL * 20);
-
-    // Verify move back - win1 at left, win2 at right
-    let win1_rect = env
-        .client
-        .geometry(win1)
-        .expect("win1 geometry after move left");
-    let win2_rect = env
-        .client
-        .geometry(win2)
-        .expect("win2 geometry after move left");
-    assert_eq!(
-        win1_rect,
-        Rect::new(0, 0, 640, 720),
-        "win1 should be back at left"
-    );
-    assert_eq!(
-        win2_rect,
-        Rect::new(640, 0, 640, 720),
-        "win2 should be back at right"
-    );
+    env.client.wait_rects(&[
+        (win1, Rect::new(0, 0, 640, 720)),
+        (win2, Rect::new(640, 0, 640, 720)),
+    ]);
     env.client.wait_focus(win1);
 
     assert!(env.wm.alive(), "WM died during move left/right test");
@@ -2038,25 +2115,23 @@ action = { type = "move", direction = "down" }
     assert_eq!(rects[1], Rect::new(640, 0, 640, 360)); // win2 - right top
     assert_eq!(rects[2], Rect::new(640, 360, 640, 360)); // win3 - right bottom
 
-    // Focus win3 (bottom right) and move up - should swap with win2
+    // Focus win3 (bottom right) and move up - should swap with win2.
     env.client.wait_focus(win3);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-
-    // win3 should now be at top right, win2 at bottom right
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720)); // win1 unchanged
-    assert_eq!(rects[1], Rect::new(640, 360, 640, 360)); // win2 now at bottom right
-    assert_eq!(rects[2], Rect::new(640, 0, 640, 360)); // win3 now at top right
+    env.client.wait_rects(&[
+        (win1, Rect::new(0, 0, 640, 720)),     // win1 unchanged
+        (win2, Rect::new(640, 360, 640, 360)), // win2 now at bottom right
+        (win3, Rect::new(640, 0, 640, 360)),   // win3 now at top right
+    ]);
     env.client.wait_focus(win3);
 
     // Move win3 back down
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    std::thread::sleep(common::POLL_INTERVAL * 10);
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720));
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 360)); // win2 back at top right
-    assert_eq!(rects[2], Rect::new(640, 360, 640, 360)); // win3 back at bottom right
+    env.client.wait_rects(&[
+        (win1, Rect::new(0, 0, 640, 720)),
+        (win2, Rect::new(640, 0, 640, 360)), // win2 back at top right
+        (win3, Rect::new(640, 360, 640, 360)), // win3 back at bottom right
+    ]);
     env.client.wait_focus(win3);
 
     assert!(env.wm.alive(), "WM died during move up/down test");
@@ -2124,6 +2199,14 @@ fn move_window_four_window_grid_all_directions() {
 command = "xterm"
 
 [[keybinding]]
+keys = "{mod}+Left"
+action = { type = "focus", direction = "left" }
+
+[[keybinding]]
+keys = "{mod}+Right"
+action = { type = "focus", direction = "right" }
+
+[[keybinding]]
 keys = "{mod}+Shift+Left"
 action = { type = "move", direction = "left" }
 
@@ -2145,45 +2228,98 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Create 4 windows
-    let win1 = env.client.create_window("grid-1", false);
-    env.client.map_window(win1);
-    let win2 = env.client.create_window("grid-2", false);
-    env.client.map_window(win2);
-    let win3 = env.client.create_window("grid-3", false);
-    env.client.map_window(win3);
-    let win4 = env.client.create_window("grid-4", false);
-    env.client.map_window(win4);
+    // Build a real 2x2 grid. The insertion orientation alternates H/V, so a
+    // dialog is inserted (and auto-floated) between the third and fourth
+    // tiled windows to flip the next orientation to vertical. It is destroyed
+    // before the fourth tiled window is created.
+    let a = env.client.create_window("grid-1", false);
+    env.client.map_window(a);
+    env.client.wait_tiled(a);
+    env.client.wait_focus(a);
 
-    // Wait for layout to settle
-    let rects = env.client.wait_tiles(&[win1, win2, win3, win4]);
-    assert_eq!(rects.len(), 4);
+    let b = env.client.create_window("grid-2", false);
+    env.client.map_window(b);
+    env.client.wait_tiled(b);
+    env.client.wait_focus(b);
 
-    // Test all four directions - should not crash and windows should maintain valid geometry
-    let move_keys = [
-        (sym::SUPER_L, sym::SHIFT_L, sym::LEFT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::RIGHT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::UP),
-        (sym::SUPER_L, sym::SHIFT_L, sym::DOWN),
+    press(&env.client, &[sym::SUPER_L, LEFT]);
+    env.client.wait_focus(a);
+
+    let c = env.client.create_window("grid-3", false);
+    env.client.map_window(c);
+    env.client.wait_tiled(c);
+    env.client.wait_focus(c);
+
+    press(&env.client, &[sym::SUPER_L, RIGHT]);
+    env.client.wait_focus(b);
+
+    // Sacrificial dialog: consumes the horizontal insertion and floats away.
+    let dialog = env.client.create_window("grid-dialog", false);
+    env.client
+        .set_window_property(dialog, "WM_TRANSIENT_FOR", b);
+    env.client.map_window(dialog);
+    env.client.wait_tiled(dialog); // viewable and stable (floating)
+    env.client.wait_focus(dialog);
+    env.client.destroy(dialog);
+    wait_window_gone(&env.client, dialog, &env.wm);
+    env.client.wait_focus(b);
+
+    let d = env.client.create_window("grid-4", false);
+    env.client.map_window(d);
+    env.client.wait_tiled(d);
+    env.client.wait_focus(d);
+
+    // 2x2 grid:
+    //   a | b
+    //   c | d
+    let initial = [
+        (a, Rect::new(0, 0, 640, 360)),
+        (b, Rect::new(640, 0, 640, 360)),
+        (c, Rect::new(0, 360, 640, 360)),
+        (d, Rect::new(640, 360, 640, 360)),
     ];
+    env.client.wait_rects(&initial);
 
-    for (mod1, mod2, key) in move_keys {
-        press(&env.client, &[mod1, mod2, key]);
-        std::thread::sleep(common::POLL_INTERVAL * 15);
+    // Left: d swaps with c (the only window in that direction).
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
+    env.client.wait_rects(&[
+        (a, Rect::new(0, 0, 640, 360)),
+        (b, Rect::new(640, 0, 640, 360)),
+        (c, Rect::new(640, 360, 640, 360)),
+        (d, Rect::new(0, 360, 640, 360)),
+    ]);
+    env.client.wait_focus(d);
 
-        // Verify WM still alive and windows have valid geometry
-        for w in [win1, win2, win3, win4] {
-            let g = env.client.geometry(w).expect("geometry");
-            assert!(
-                g.width > 0 && g.height > 0,
-                "window {w} has invalid geometry after move"
-            );
-        }
-    }
+    // Up: d (now bottom-left) swaps with a (top-left).
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
+    env.client.wait_rects(&[
+        (a, Rect::new(0, 360, 640, 360)),
+        (b, Rect::new(640, 0, 640, 360)),
+        (c, Rect::new(640, 360, 640, 360)),
+        (d, Rect::new(0, 0, 640, 360)),
+    ]);
+    env.client.wait_focus(d);
 
-    // Layout should still tile the screen
-    let rects = env.client.wait_tiles(&[win1, win2, win3, win4]);
-    assert_eq!(rects.len(), 4);
+    // Right: d (top-left) swaps with b (top-right).
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
+    env.client.wait_rects(&[
+        (a, Rect::new(0, 360, 640, 360)),
+        (b, Rect::new(0, 0, 640, 360)),
+        (c, Rect::new(640, 360, 640, 360)),
+        (d, Rect::new(640, 0, 640, 360)),
+    ]);
+    env.client.wait_focus(d);
+
+    // Down: d (top-right) swaps with c (bottom-right). The grid remains a
+    // perfect 2x2 with the labels rotated one slot.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&[
+        (a, Rect::new(0, 360, 640, 360)),
+        (b, Rect::new(0, 0, 640, 360)),
+        (c, Rect::new(640, 0, 640, 360)),
+        (d, Rect::new(640, 360, 640, 360)),
+    ]);
+    env.client.wait_focus(d);
 
     assert!(env.wm.alive(), "WM died during 4-window grid move test");
 }
@@ -2217,43 +2353,77 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Create 3 windows - natural default layout
-    let win1 = env.client.create_window("nested-1", false);
-    env.client.map_window(win1);
-    let win2 = env.client.create_window("nested-2", false);
-    env.client.map_window(win2);
-    let win3 = env.client.create_window("nested-3", false);
-    env.client.map_window(win3);
+    // Three windows, tiled as a nested split:
+    //   a | b
+    //   a | c
+    let a = env.client.create_window("nested-1", false);
+    env.client.map_window(a);
+    env.client.wait_tiled(a);
+    env.client.wait_focus(a);
 
-    // Wait for layout to settle
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects.len(), 3);
+    let b = env.client.create_window("nested-2", false);
+    env.client.map_window(b);
+    env.client.wait_tiled(b);
+    env.client.wait_focus(b);
 
-    // Test all four directions - should not crash and windows should maintain valid geometry
-    let move_keys = [
-        (sym::SUPER_L, sym::SHIFT_L, sym::LEFT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::RIGHT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::UP),
-        (sym::SUPER_L, sym::SHIFT_L, sym::DOWN),
+    let c = env.client.create_window("nested-3", false);
+    env.client.map_window(c);
+    env.client.wait_tiled(c);
+    env.client.wait_focus(c);
+
+    let initial = [
+        (a, Rect::new(0, 0, 640, 720)),
+        (b, Rect::new(640, 0, 640, 360)),
+        (c, Rect::new(640, 360, 640, 360)),
     ];
+    env.client.wait_rects(&initial);
 
-    for (mod1, mod2, key) in move_keys {
-        press(&env.client, &[mod1, mod2, key]);
-        std::thread::sleep(common::POLL_INTERVAL * 15);
+    // Move the focused bottom-right window up: it swaps with b, so c is at
+    // the top-right and b at the bottom-right. Everything else is unchanged.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
+    env.client.wait_rects(&[
+        (a, Rect::new(0, 0, 640, 720)),
+        (b, Rect::new(640, 360, 640, 360)),
+        (c, Rect::new(640, 0, 640, 360)),
+    ]);
+    env.client.wait_focus(c);
 
-        // Verify WM still alive and windows have valid geometry
-        for w in [win1, win2, win3] {
-            let g = env.client.geometry(w).expect("geometry");
-            assert!(
-                g.width > 0 && g.height > 0,
-                "window {w} has invalid geometry after move"
-            );
-        }
-    }
+    // Moving back down restores the exact original layout.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&initial);
+    env.client.wait_focus(c);
 
-    // Layout should still be valid
-    let rects = env.client.wait_tiles(&[win1, win2, win3]);
-    assert_eq!(rects.len(), 3);
+    // Left from the bottom-right window: the only target is the full-height
+    // window a, so c takes the left half and a the bottom-right slot.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
+    env.client.wait_rects(&[
+        (a, Rect::new(640, 360, 640, 360)),
+        (b, Rect::new(640, 0, 640, 360)),
+        (c, Rect::new(0, 0, 640, 720)),
+    ]);
+    env.client.wait_focus(c);
+
+    // Right from the left half: the two right-hand windows are equidistant.
+    // The tie is broken by arena/tree order, which after the previous swap
+    // visits the top-right window b first, so c takes the top-right slot and
+    // b the full-height left slot.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
+    env.client.wait_rects(&[
+        (a, Rect::new(640, 360, 640, 360)),
+        (b, Rect::new(0, 0, 640, 720)),
+        (c, Rect::new(640, 0, 640, 360)),
+    ]);
+    env.client.wait_focus(c);
+
+    // Down from the top-right window: a is directly below, so c exchanges
+    // with it and ends in the bottom-right slot.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&[
+        (a, Rect::new(640, 0, 640, 360)),
+        (b, Rect::new(0, 0, 640, 720)),
+        (c, Rect::new(640, 360, 640, 360)),
+    ]);
+    env.client.wait_focus(c);
 
     assert!(env.wm.alive(), "WM died during nested layout move test");
 }
@@ -2287,50 +2457,89 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Create 5 windows - layout will be more complex
-    let win1 = env.client.create_window("c5-1", false);
-    env.client.map_window(win1);
-    let win2 = env.client.create_window("c5-2", false);
-    env.client.map_window(win2);
-    let win3 = env.client.create_window("c5-3", false);
-    env.client.map_window(win3);
-    let win4 = env.client.create_window("c5-4", false);
-    env.client.map_window(win4);
-    let win5 = env.client.create_window("c5-5", false);
-    env.client.map_window(win5);
+    // Five windows, natural layout:
+    //   w1 | w2
+    //   w1 | ---
+    //   w1 | w3 | w4
+    //        w3 | w5
+    let w1 = env.client.create_window("c5-1", false);
+    env.client.map_window(w1);
+    env.client.wait_tiled(w1);
+    env.client.wait_focus(w1);
+    let w2 = env.client.create_window("c5-2", false);
+    env.client.map_window(w2);
+    env.client.wait_tiled(w2);
+    env.client.wait_focus(w2);
+    let w3 = env.client.create_window("c5-3", false);
+    env.client.map_window(w3);
+    env.client.wait_tiled(w3);
+    env.client.wait_focus(w3);
+    let w4 = env.client.create_window("c5-4", false);
+    env.client.map_window(w4);
+    env.client.wait_tiled(w4);
+    env.client.wait_focus(w4);
+    let w5 = env.client.create_window("c5-5", false);
+    env.client.map_window(w5);
+    env.client.wait_tiled(w5);
+    env.client.wait_focus(w5);
 
-    // Wait for layout to settle
-    let rects = env.client.wait_tiles(&[win1, win2, win3, win4, win5]);
-    assert_eq!(rects.len(), 5);
-
-    // Test all four directions - should not crash
-    let move_keys = [
-        (sym::SUPER_L, sym::SHIFT_L, sym::LEFT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::RIGHT),
-        (sym::SUPER_L, sym::SHIFT_L, sym::UP),
-        (sym::SUPER_L, sym::SHIFT_L, sym::DOWN),
+    let initial = [
+        (w1, Rect::new(0, 0, 640, 720)),
+        (w2, Rect::new(640, 0, 640, 360)),
+        (w3, Rect::new(640, 360, 320, 360)),
+        (w4, Rect::new(960, 360, 320, 180)),
+        (w5, Rect::new(960, 540, 320, 180)),
     ];
+    env.client.wait_rects(&initial);
 
-    for (mod1, mod2, key) in move_keys {
-        press(&env.client, &[mod1, mod2, key]);
-        std::thread::sleep(common::POLL_INTERVAL * 15);
+    // Up: w5 swaps with w4 directly above it.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 640, 720)),
+        (w2, Rect::new(640, 0, 640, 360)),
+        (w3, Rect::new(640, 360, 320, 360)),
+        (w4, Rect::new(960, 540, 320, 180)),
+        (w5, Rect::new(960, 360, 320, 180)),
+    ]);
+    env.client.wait_focus(w5);
 
-        // Verify WM still alive and windows have valid geometry
-        for w in [win1, win2, win3, win4, win5] {
-            let g = env.client.geometry(w).expect("geometry");
-            assert!(
-                g.width > 0 && g.height > 0,
-                "window {w} has invalid geometry after move"
-            );
-        }
-    }
+    // Down: back to the initial layout.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&initial);
+    env.client.wait_focus(w5);
 
-    // Layout should still tile the screen
-    let rects = env.client.wait_tiles(&[win1, win2, win3, win4, win5]);
-    assert_eq!(rects.len(), 5);
+    // Left: w5 swaps with the tall w3 slot.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 640, 720)),
+        (w2, Rect::new(640, 0, 640, 360)),
+        (w3, Rect::new(960, 540, 320, 180)),
+        (w4, Rect::new(960, 360, 320, 180)),
+        (w5, Rect::new(640, 360, 320, 360)),
+    ]);
+    env.client.wait_focus(w5);
 
-    assert!(
-        env.wm.alive(),
-        "WM died during 5-window complex layout move test"
-    );
+    // Right: w5 swaps with w4 (the tree order breaks the tie with w3).
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 640, 720)),
+        (w2, Rect::new(640, 0, 640, 360)),
+        (w3, Rect::new(960, 540, 320, 180)),
+        (w4, Rect::new(640, 360, 320, 360)),
+        (w5, Rect::new(960, 360, 320, 180)),
+    ]);
+    env.client.wait_focus(w5);
+
+    // Down: w5 swaps with w3 below it.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 640, 720)),
+        (w2, Rect::new(640, 0, 640, 360)),
+        (w3, Rect::new(960, 360, 320, 180)),
+        (w4, Rect::new(640, 360, 320, 360)),
+        (w5, Rect::new(960, 540, 320, 180)),
+    ]);
+    env.client.wait_focus(w5);
+
+    assert!(env.wm.alive(), "WM died during 5-window move test");
 }

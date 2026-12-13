@@ -80,6 +80,9 @@ fn layout_config(modifier: &str) -> PathBuf {
             r#"[terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{modifier}+Right"
 action = {{ type = "resize", direction = "right" }}
@@ -104,11 +107,17 @@ fn combo(client: &Client, keysym: u32) -> (u8, u8) {
 }
 
 /// The number of leaf nodes in the persisted tree (across all workspaces).
+/// Supports both v2 format (nodes directly under workspace) and v3 format (nodes under tree.nodes).
 fn leaf_count(state: &serde_json::Value) -> Option<usize> {
     state["workspaces"]
         .as_object()?
         .values()
-        .filter_map(|ws| ws["nodes"].as_array())
+        .filter_map(|ws| {
+            // v3 format: nodes under tree.nodes
+            ws["tree"]["nodes"]
+                .as_array()
+                .or_else(|| ws["nodes"].as_array()) // v2 format: nodes directly
+        })
         .flat_map(|nodes| nodes.iter())
         .filter(|node| node["type"] == "leaf")
         .count()
@@ -116,11 +125,17 @@ fn leaf_count(state: &serde_json::Value) -> Option<usize> {
 }
 
 /// The largest split ratio in the persisted tree (across all workspaces).
+/// Supports both v2 format (nodes directly under workspace) and v3 format (nodes under tree.nodes).
 fn largest_percent(state: &serde_json::Value) -> Option<f64> {
     state["workspaces"]
         .as_object()?
         .values()
-        .filter_map(|ws| ws["nodes"].as_array())
+        .filter_map(|ws| {
+            // v3 format: nodes under tree.nodes
+            ws["tree"]["nodes"]
+                .as_array()
+                .or_else(|| ws["nodes"].as_array()) // v2 format: nodes directly
+        })
         .flat_map(|nodes| nodes.iter())
         .filter_map(|node| node["percent"].as_f64())
         .max_by(f64::total_cmp)

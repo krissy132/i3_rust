@@ -283,6 +283,128 @@ fn move_without_target_errors() {
     ));
 }
 
+#[test]
+fn move_window_vertical_swap() {
+    // Two windows stacked vertically (top/bottom)
+    let mut t = tree();
+    t.insert_window(w(1), Orientation::Vertical).unwrap();
+    t.insert_window(w(2), Orientation::Vertical).unwrap();
+
+    let before1 = t.rect_of(w(1)).unwrap();
+    let before2 = t.rect_of(w(2)).unwrap();
+
+    t.move_window(w(1), Direction::Down).unwrap();
+
+    // Window 1 is now where 2 was and vice versa.
+    assert_eq!(t.rect_of(w(1)).unwrap(), before2);
+    assert_eq!(t.rect_of(w(2)).unwrap(), before1);
+    assert_eq!(t.focused_window(), Some(w(1)));
+    check_tree(&t).unwrap();
+}
+
+#[test]
+fn move_window_up_swap() {
+    // Two windows stacked vertically (top/bottom)
+    let mut t = tree();
+    t.insert_window(w(1), Orientation::Vertical).unwrap();
+    t.insert_window(w(2), Orientation::Vertical).unwrap();
+
+    let before1 = t.rect_of(w(1)).unwrap();
+    let before2 = t.rect_of(w(2)).unwrap();
+
+    t.focus_window(w(2)).unwrap();
+    t.move_window(w(2), Direction::Up).unwrap();
+
+    // Window 2 is now where 1 was and vice versa.
+    assert_eq!(t.rect_of(w(2)).unwrap(), before1);
+    assert_eq!(t.rect_of(w(1)).unwrap(), before2);
+    assert_eq!(t.focused_window(), Some(w(2)));
+    check_tree(&t).unwrap();
+}
+
+#[test]
+fn move_window_nested_mixed_layout() {
+    // Create a nested layout: horizontal split, then vertical split on right side
+    // Layout:
+    //   1 | 2
+    //       ---
+    //       3
+    let mut t = tree();
+    t.insert_window(w(1), Orientation::Horizontal).unwrap(); // 1 fills screen
+    t.insert_window(w(2), Orientation::Horizontal).unwrap(); // 1 | 2
+    t.insert_window(w(3), Orientation::Vertical).unwrap(); // 1 | 2/3 (vertical stack on right)
+
+    // Initial layout:
+    // 1: left half (0, 0, 960, 1080)
+    // 2: top right (960, 0, 960, 540)
+    // 3: bottom right (960, 540, 960, 540)
+
+    // Focus window 2 (top right) and move it Down -> should swap with 3
+    t.focus_window(w(2)).unwrap();
+    t.move_window(w(2), Direction::Down).unwrap();
+
+    // After move: 2 and 3 swapped vertically
+    assert_eq!(t.rect_of(w(2)).unwrap(), Rect::new(960, 540, 960, 540));
+    assert_eq!(t.rect_of(w(3)).unwrap(), Rect::new(960, 0, 960, 540));
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(0, 0, 960, 1080)); // unchanged
+    assert_eq!(t.focused_window(), Some(w(2)));
+    check_tree(&t).unwrap();
+}
+
+#[test]
+fn move_window_four_window_grid() {
+    // Create a 2x2 grid layout:
+    // 1 | 2
+    // ---+---
+    // 3 | 4
+    let mut t = tree();
+    t.insert_window(w(1), Orientation::Horizontal).unwrap(); // 1
+    t.insert_window(w(2), Orientation::Horizontal).unwrap(); // 1 | 2
+    t.focus_window(w(1)).unwrap();
+    t.insert_window(w(3), Orientation::Vertical).unwrap(); // 1/3 | 2
+    t.focus_window(w(2)).unwrap();
+    t.insert_window(w(4), Orientation::Vertical).unwrap(); // 1/3 | 2/4
+
+    // Layout:
+    // 1: top-left (0, 0, 960, 540)
+    // 3: bottom-left (0, 540, 960, 540)
+    // 2: top-right (960, 0, 960, 540)
+    // 4: bottom-right (960, 540, 960, 540)
+
+    // Move window 1 Right -> should swap with 2
+    t.focus_window(w(1)).unwrap();
+    t.move_window(w(1), Direction::Right).unwrap();
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(960, 0, 960, 540));
+    assert_eq!(t.rect_of(w(2)).unwrap(), Rect::new(0, 0, 960, 540));
+    assert_eq!(t.focused_window(), Some(w(1)));
+    check_tree(&t).unwrap();
+
+    // Move window 1 Down -> should swap with 3 (now at top-left)
+    t.focus_window(w(1)).unwrap(); // w(1) is now at top-right
+    // Actually w(1) is at top-right, so Down should go to 4 (bottom-right)
+    t.move_window(w(1), Direction::Down).unwrap();
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(960, 540, 960, 540));
+    assert_eq!(t.rect_of(w(4)).unwrap(), Rect::new(960, 0, 960, 540));
+    assert_eq!(t.focused_window(), Some(w(1)));
+    check_tree(&t).unwrap();
+
+    // Move window 1 Left -> should swap with 3 (bottom-left)
+    t.focus_window(w(1)).unwrap(); // w(1) is at bottom-right
+    t.move_window(w(1), Direction::Left).unwrap();
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(0, 540, 960, 540));
+    assert_eq!(t.rect_of(w(3)).unwrap(), Rect::new(960, 540, 960, 540));
+    assert_eq!(t.focused_window(), Some(w(1)));
+    check_tree(&t).unwrap();
+
+    // Move window 1 Up -> should swap with 2 (top-left)
+    t.focus_window(w(1)).unwrap(); // w(1) is at bottom-left
+    t.move_window(w(1), Direction::Up).unwrap();
+    assert_eq!(t.rect_of(w(1)).unwrap(), Rect::new(0, 0, 960, 540));
+    assert_eq!(t.rect_of(w(2)).unwrap(), Rect::new(0, 540, 960, 540));
+    assert_eq!(t.focused_window(), Some(w(1)));
+    check_tree(&t).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Resizing
 // ---------------------------------------------------------------------------

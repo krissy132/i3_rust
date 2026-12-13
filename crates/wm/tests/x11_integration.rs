@@ -358,6 +358,9 @@ fn move_window_to_workspace_unmaps_from_current() {
 [terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{mod}+Return"
 action = {{ type = "spawn", command = "xterm" }}

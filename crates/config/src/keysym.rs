@@ -379,7 +379,7 @@ pub fn unresolvable_keys(config: &Config) -> Vec<UnresolvableKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Action, Keybinding, Terminal};
+    use crate::model::{Action, BarConfig, Keybinding, Terminal};
 
     fn config_with_keys(keys: &[&str]) -> Config {
         Config {
@@ -391,6 +391,7 @@ mod tests {
                     action: Action::Kill,
                 })
                 .collect(),
+            bar: Some(BarConfig::default()),
         }
     }
 

@@ -680,13 +680,19 @@ impl Tree {
                 continue;
             }
             let (cx, cy) = rect.center();
-            let (primary, secondary) = match direction {
-                Direction::Right => (cx - fx, (cy - fy).abs()),
-                Direction::Left => (fx - cx, (cy - fy).abs()),
-                Direction::Down => (cy - fy, (cx - fx).abs()),
-                Direction::Up => (fy - cy, (cx - fx).abs()),
+            let dx = cx - fx;
+            let dy = cy - fy;
+
+            // Check if the target is primarily in the given direction.
+            // Use the same logic as session::is_in_direction: the primary
+            // axis distance must be larger than the perpendicular distance.
+            let (primary, secondary, in_direction) = match direction {
+                Direction::Right => (dx, dy.abs(), dx > 0 && dx > dy.abs()),
+                Direction::Left => (-dx, dy.abs(), dx < 0 && (-dx) > dy.abs()),
+                Direction::Down => (dy, dx.abs(), dy > 0 && dy > dx.abs()),
+                Direction::Up => (-dy, dx.abs(), dy < 0 && (-dy) > dx.abs()),
             };
-            if primary <= 0 {
+            if !in_direction {
                 continue;
             }
             // Lexicographic score: primary distance dominates, perpendicular

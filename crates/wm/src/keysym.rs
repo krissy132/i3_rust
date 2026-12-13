@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn resolve_bindings_uses_the_config_keys_and_the_live_mapping() {
-        use i3neu_config::{Action, Config, Keybinding};
+        use i3neu_config::{Action, Config, Keybinding, model::BarConfig};
 
         let config = Config {
             terminal: Default::default(),
@@ -677,6 +677,7 @@ mod tests {
                     action: Action::Kill,
                 },
             ],
+            bar: Some(BarConfig::default()),
         };
         let resolved = resolve_bindings(&config, &facts());
         assert_eq!(resolved.len(), 2);

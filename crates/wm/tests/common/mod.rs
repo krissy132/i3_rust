@@ -81,7 +81,11 @@ pub fn wm_bin() -> &'static str {
 /// `~/.config/i3neu/config.toml`.
 pub fn hermetic_config() -> PathBuf {
     let path = unique("config.toml");
-    std::fs::write(&path, "[terminal]\ncommand = \"xterm\"\n").expect("write hermetic test config");
+    std::fs::write(
+        &path,
+        "[terminal]\ncommand = \"xterm\"\n\n[bar]\nenabled = false\n",
+    )
+    .expect("write hermetic test config");
     path
 }
 
@@ -852,6 +856,63 @@ impl Client {
             .expect("setting the atom property errored");
     }
 
+    /// Set a 32-bit CARDINAL property (e.g. `_NET_WM_STRUT`) on a window.
+    pub fn set_cardinal_property(&self, win: Window, name: &str, values: &[u32]) {
+        let atom = self
+            .intern_atom(name)
+            .unwrap_or_else(|| panic!("could not intern {name}"));
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        self.conn
+            .change_property(
+                PropMode::REPLACE,
+                win,
+                atom,
+                AtomEnum::CARDINAL,
+                32,
+                values.len() as u32,
+                &bytes,
+            )
+            .expect("change_property failed")
+            .check()
+            .expect("setting the cardinal property errored");
+        self.conn.flush().expect("flush failed");
+    }
+
+    /// Delete a property; used to prove that a deleted strut is released.
+    pub fn delete_property(&self, win: Window, name: &str) {
+        let atom = self
+            .intern_atom(name)
+            .unwrap_or_else(|| panic!("could not intern {name}"));
+        self.conn
+            .delete_property(win, atom)
+            .expect("delete_property failed")
+            .check()
+            .expect("deleting the property errored");
+        self.conn.flush().expect("flush failed");
+    }
+
+    /// Set a WINDOW-typed property (e.g. `WM_TRANSIENT_FOR`).
+    pub fn set_window_property(&self, win: Window, name: &str, value: Window) {
+        let atom = self
+            .intern_atom(name)
+            .unwrap_or_else(|| panic!("could not intern {name}"));
+        let bytes = value.to_ne_bytes();
+        self.conn
+            .change_property(
+                PropMode::REPLACE,
+                win,
+                atom,
+                AtomEnum::WINDOW,
+                32,
+                1,
+                &bytes,
+            )
+            .expect("change_property failed")
+            .check()
+            .expect("setting the window property errored");
+        self.conn.flush().expect("flush failed");
+    }
+
     /// Set the window title (WM_NAME, Latin-1 — titles in tests are ASCII).
     pub fn set_title(&self, win: Window, title: &str) {
         let bytes: Vec<u8> = title.as_bytes().to_vec();
@@ -878,6 +939,16 @@ impl Client {
             .expect("map_window failed")
             .check()
             .expect("map_window errored");
+        self.conn.flush().expect("flush failed");
+    }
+
+    /// Unmap the window (e.g. to hide a dock/panel).
+    pub fn unmap_window(&self, win: Window) {
+        self.conn
+            .unmap_window(win)
+            .expect("unmap_window failed")
+            .check()
+            .expect("unmap_window errored");
         self.conn.flush().expect("flush failed");
     }
 
@@ -1263,8 +1334,10 @@ pub fn tap_keys(client: &Client, keycodes: &[u8]) {
 }
 
 /// Simulate a mouse click (button press + release) on a specific window.
-/// Uses XTEST to move the pointer to the window's center and click button 1 (left).
-pub fn click_on_window(client: &Client, win: Window) {
+/// Uses XTEST to move the pointer to the window's center and click button 1
+/// (left). Returns the root coordinates that were clicked, so a test can
+/// verify the event the application receives is the original one.
+pub fn click_on_window(client: &Client, win: Window) -> (i16, i16) {
     // Get window geometry to find center
     let geom = client
         .conn()
@@ -1321,6 +1394,7 @@ pub fn click_on_window(client: &Client, win: Window) {
     .expect("XTEST fake_input button release errored");
 
     client.conn().flush().expect("flush after click");
+    (center_x, center_y)
 }
 
 fn fake_input(client: &Client, event_type: u8, keycode: u8) {
@@ -1450,6 +1524,31 @@ impl Client {
         false
     }
 
+    /// Wait until the geometry of every `(window, rect)` pair is exactly the
+    /// expected one. Panics with the last observed geometry on timeout.
+    pub fn wait_rects(&self, expected: &[(Window, Rect)]) {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let actual: Vec<Option<Rect>> = expected
+                .iter()
+                .map(|(window, _)| self.geometry(*window))
+                .collect();
+            if actual
+                .iter()
+                .zip(expected)
+                .all(|(actual, (_, expected))| actual == &Some(*expected))
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "windows never reached the expected geometry: expected {expected:?}, observed {actual:?}"
+                );
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     /// Wait until the server reports `expected` as the input focus.
     pub fn wait_focus(&self, expected: Window) {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -1480,6 +1579,7 @@ impl Client {
 
     /// Wait for a ButtonPress event on the given window.
     /// Returns true if received within timeout.
+    /// Only a ButtonPress counts as success - ButtonRelease is not sufficient.
     pub fn wait_for_button_press(&self, win: Window, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -1489,18 +1589,62 @@ impl Client {
                     Event::ButtonPress(press) if press.event == win => {
                         return true;
                     }
-                    Event::ButtonRelease(release) if release.event == win => {
-                        // Button release is also good enough - means press was delivered
-                        return true;
-                    }
                     _ => {
-                        // Ignore other events
+                        // Ignore other events (including ButtonRelease)
                     }
                 }
             }
             std::thread::sleep(POLL_INTERVAL);
         }
         false
+    }
+
+    /// Collect all ButtonPress/ButtonRelease events on this connection until
+    /// the queue stays quiet for two polls after the first complete click.
+    ///
+    /// Returns events for *every* window (the caller filters by `event`), so a
+    /// test can prove that a focused window received no press, that the click
+    /// target received exactly one press and one release, and that no event was
+    /// duplicated or lost. A release alone is never treated as a click.
+    pub fn wait_for_button_events(
+        &self,
+        timeout: Duration,
+    ) -> (
+        Vec<x11rb::protocol::xproto::ButtonPressEvent>,
+        Vec<x11rb::protocol::xproto::ButtonReleaseEvent>,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut presses = Vec::new();
+        let mut releases = Vec::new();
+        let mut quiet_polls = 0u8;
+        while Instant::now() < deadline {
+            let mut received = false;
+            while let Ok(Some(event)) = self.conn.poll_for_event() {
+                match event {
+                    Event::ButtonPress(press) => {
+                        presses.push(press);
+                        received = true;
+                    }
+                    Event::ButtonRelease(release) => {
+                        releases.push(release);
+                        received = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !presses.is_empty() && !releases.is_empty() {
+                if received {
+                    quiet_polls = 0;
+                } else {
+                    quiet_polls += 1;
+                    if quiet_polls >= 2 {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        (presses, releases)
     }
 }
 

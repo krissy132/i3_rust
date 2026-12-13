@@ -74,6 +74,9 @@ fn ws_switch_empty_and_back_preserves_layout() {
 [terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{mod}+1"
 action = {{ type = "workspace", number = 1 }}
@@ -148,6 +151,9 @@ fn ws_two_workspaces_independent_layouts() {
         format!(r#"
 [terminal]
 command = "xterm"
+
+[bar]
+enabled = false
 
 [[keybinding]]
 keys = "{mod}+1"
@@ -251,6 +257,9 @@ fn focus_window_ipc_cross_workspace() {
 [terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{mod}+1"
 action = {{ type = "workspace", number = 1 }}
@@ -350,6 +359,9 @@ fn get_windows_no_filter_includes_hidden() {
 [terminal]
 command = "xterm"
 
+[bar]
+enabled = false
+
 [[keybinding]]
 keys = "{mod}+1"
 action = {{ type = "workspace", number = 1 }}
@@ -426,6 +438,9 @@ fn get_windows_filter_workspace_2() {
         format!(r#"
 [terminal]
 command = "xterm"
+
+[bar]
+enabled = false
 
 [[keybinding]]
 keys = "{mod}+1"
@@ -538,6 +553,9 @@ fn workspace_switch_works_deadline_based() {
         format!(r#"
 [terminal]
 command = "xterm"
+
+[bar]
+enabled = false
 
 [[keybinding]]
 keys = "{mod}+1"
