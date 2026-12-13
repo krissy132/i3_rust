@@ -1161,6 +1161,11 @@ pub mod sym {
     pub const RETURN: u32 = 0xff0d;
     pub const SPACE: u32 = 0x20;
     pub const SHIFT_L: u32 = 0xffe1;
+    // Arrow keys (keysymdef.h)
+    pub const LEFT: u32 = 0xff51;
+    pub const RIGHT: u32 = 0xff53;
+    pub const UP: u32 = 0xff52;
+    pub const DOWN: u32 = 0xff54;
     // Latin-1 characters (keysymdef.h maps them 1:1)
     pub const Q: u32 = 0x71;
 }
