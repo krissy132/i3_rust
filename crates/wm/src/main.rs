@@ -7,8 +7,12 @@ mod cli;
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use clap::Parser;
+use serde_json;
 
 use cli::{Cli, Command, ConfigCommand};
 use i3neu_protocol::{Reply, Request};
@@ -16,11 +20,77 @@ use i3neu_wm::client;
 use i3neu_wm::state::resolve_config_path;
 
 #[cfg(unix)]
+use i3neu_bar::{Bar, BarConfig};
+#[cfg(unix)]
 use i3neu_wm::persist::resolve_state_path;
 #[cfg(unix)]
 use i3neu_wm::state::{ReloadSignal, WmState, resolve_socket_path};
 #[cfg(unix)]
 use i3neu_wm::x11::ConfigPaths;
+use x11rb::rust_connection::RustConnection;
+
+/// Convert the main config's BarConfig to the bar crate's BarConfig.
+#[cfg(unix)]
+fn convert_bar_config(main_config: &i3neu_config::model::BarConfig) -> BarConfig {
+    // Use serde_json as intermediate to convert between similar structs
+    let json = serde_json::to_value(main_config).unwrap_or_default();
+    serde_json::from_value(json).unwrap_or_default()
+}
+
+/// Run the status bar in a separate thread.
+/// Returns a handle to stop the bar and the thread join handle.
+#[cfg(unix)]
+fn run_bar(
+    display: Option<&str>,
+    bar_config: BarConfig,
+    shutdown: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    if !bar_config.enabled {
+        tracing::info!("status bar disabled in config");
+        return Ok(thread::spawn(|| {})); // dummy thread
+    }
+
+    let display_str = display.map(|s| s.to_string());
+    let handle = thread::Builder::new()
+        .name("i3neu-bar".to_owned())
+        .spawn(move || {
+            // Connect to X server for the bar
+            let conn = match RustConnection::connect(display_str.as_deref()) {
+                Ok((conn, _screen)) => conn,
+                Err(err) => {
+                    tracing::error!(%err, "failed to connect to X server for bar");
+                    return;
+                }
+            };
+
+            tracing::info!("starting status bar");
+            match Bar::new(conn, 0, bar_config) {
+                Ok(bar) => {
+                    // Run the bar event loop
+                    if let Err(err) = bar.run() {
+                        tracing::error!(%err, "bar event loop error");
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(%err, "failed to create bar");
+                }
+            } // Close match
+            // Signal shutdown complete
+            shutdown.store(true, Ordering::Relaxed);
+        })
+        .map_err(|err| format!("failed to spawn bar thread: {err}"))?;
+
+    Ok(handle)
+}
+
+#[cfg(not(unix))]
+fn run_bar(
+    _display: Option<&str>,
+    _bar_config: BarConfig,
+    _shutdown: Arc<AtomicBool>,
+) -> Result<(thread::JoinHandle<()>), String> {
+    Ok(thread::spawn(|| {}))
+}
 
 /// Send a request to the running WM, mapping client errors to plain strings.
 fn send(request: Request) -> Result<Reply, String> {
@@ -156,6 +226,13 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     }
     backend.adopt_existing_windows();
 
+    // Start the status bar if enabled in config
+    let main_bar_config = config.bar.clone().unwrap_or_default();
+    let bar_config = convert_bar_config(&main_bar_config);
+    let bar_shutdown = Arc::new(AtomicBool::new(false));
+    let bar_handle = run_bar(args.display.as_deref(), bar_config, bar_shutdown.clone())
+        .map_err(|err| format!("failed to start bar: {err}"))?;
+
     // The IPC server runs on a background thread and owns the state; the
     // X11 event loop owns the main thread. If the server thread fails to
     // bind, it logs the error and stops — the WM keeps running.
@@ -179,9 +256,16 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // Dropping the JoinHandle detaches the thread; the process exits when
     // the X11 loop returns.
 
-    backend
+    // Run the X11 event loop (this blocks until the WM exits)
+    let result = backend
         .run()
-        .map_err(|err| format!("X11 event loop: {err}"))
+        .map_err(|err| format!("X11 event loop: {err}"));
+
+    // Signal bar to stop and wait for it to finish
+    bar_shutdown.store(true, Ordering::Relaxed);
+    let _ = bar_handle.join();
+
+    result
 }
 
 #[cfg(not(unix))]
