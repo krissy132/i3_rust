@@ -77,13 +77,14 @@ fails the tests instead of skipping them.
 # start the window manager (no subcommand also starts it)
 cargo run -p i3neu-wm
 
-# talk to the running WM
-i3neu status
-i3neu reload
+# talk to the running WM (same binary, client subcommands)
+i3neu-wm status
+i3neu-wm reload
 ```
 
-`i3neu run` accepts `--config <path>`, `--socket <path>`, `--state <path>` and
-`--display <display>`. The IPC socket defaults to
+The binary from `crates/wm` is called `i3neu-wm`. `i3neu-wm run` accepts
+`--config <path>`, `--socket <path>`, `--state <path>` and `--display
+<display>`. The IPC socket defaults to
 `$XDG_RUNTIME_DIR/i3neu/ipc.sock`; `$I3NEU_IPC_SOCKET` overrides it.
 
 ## Configuration
@@ -107,10 +108,10 @@ Check it before applying:
 
 ```sh
 # the default config (~/.config/i3neu/config.toml)
-i3neu config check
+i3neu-wm config check
 
 # or any other file, without touching the real config
-i3neu config check --config /path/to/candidate.toml
+i3neu-wm config check --config /path/to/candidate.toml
 ```
 
 The check reports ordinary errors **and** key names that no keyboard can
@@ -184,7 +185,7 @@ and the WM never stops.
 ## Crash recovery
 
 The session state lives at `~/.local/state/i3neu/state.json` (XDG state
-directory). `i3neu run --state <path>` or `$I3NEU_STATE_PATH` overrides it.
+directory). `i3neu-wm run --state <path>` or `$I3NEU_STATE_PATH` overrides it.
 The file is written atomically with user-only permissions and is scoped to one
 X server by a random root-window token; a state file from another server is
 ignored. If it is missing or corrupted, the WM starts with an empty session
