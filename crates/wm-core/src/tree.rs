@@ -11,7 +11,6 @@
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::rect::{
@@ -20,13 +19,7 @@ use crate::rect::{
 };
 use crate::snapshot::{SnapshotError, SnapshotNode, TreeSnapshot};
 
-/// Opaque handle for a managed window (an X11 window id in practice).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct WindowId(pub u32);
-
-/// Arena index of a node.
-pub type NodeId = u32;
+pub use crate::model::{NodeId, WindowId};
 
 /// A node in the container tree.
 #[derive(Debug, Clone)]
