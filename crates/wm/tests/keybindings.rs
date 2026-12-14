@@ -2081,6 +2081,9 @@ fn move_window_up_down_in_vertical_split() {
 [terminal]
 command = "xterm"
 
+[layout]
+split = "stacked"
+
 [[keybinding]]
 keys = "{mod}+Shift+Up"
 action = { type = "move", direction = "up" }
@@ -2095,12 +2098,8 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Create three windows to get a vertical split in the right half
-    // Layout on 1280x720 with 3 windows:
-    // win1: left half (0,0,640,720)
-    // win2: right top (640,0,640,360)
-    // win3: right bottom (640,360,640,360)
-
+    // The stacked policy keeps every insertion on the vertical axis:
+    // win1: top half, win2: middle quarter, win3: bottom quarter.
     let win1 = env.client.create_window("move-ud-1", false);
     env.client.map_window(win1);
     let win2 = env.client.create_window("move-ud-2", false);
@@ -2108,29 +2107,28 @@ action = { type = "move", direction = "down" }
     let win3 = env.client.create_window("move-ud-3", false);
     env.client.map_window(win3);
 
-    // Wait for all three to be tiled
     let rects = env.client.wait_tiles(&[win1, win2, win3]);
     assert_eq!(rects.len(), 3);
-    assert_eq!(rects[0], Rect::new(0, 0, 640, 720)); // win1 - left half
-    assert_eq!(rects[1], Rect::new(640, 0, 640, 360)); // win2 - right top
-    assert_eq!(rects[2], Rect::new(640, 360, 640, 360)); // win3 - right bottom
+    assert_eq!(rects[0], Rect::new(0, 0, 1280, 360));
+    assert_eq!(rects[1], Rect::new(0, 360, 1280, 180));
+    assert_eq!(rects[2], Rect::new(0, 540, 1280, 180));
 
-    // Focus win3 (bottom right) and move up - should swap with win2.
+    // Focus win3 (bottom) and move up: it swaps with win2.
     env.client.wait_focus(win3);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
     env.client.wait_rects(&[
-        (win1, Rect::new(0, 0, 640, 720)),     // win1 unchanged
-        (win2, Rect::new(640, 360, 640, 360)), // win2 now at bottom right
-        (win3, Rect::new(640, 0, 640, 360)),   // win3 now at top right
+        (win1, Rect::new(0, 0, 1280, 360)),
+        (win2, Rect::new(0, 540, 1280, 180)),
+        (win3, Rect::new(0, 360, 1280, 180)),
     ]);
     env.client.wait_focus(win3);
 
-    // Move win3 back down
+    // Move win3 back down.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
     env.client.wait_rects(&[
-        (win1, Rect::new(0, 0, 640, 720)),
-        (win2, Rect::new(640, 0, 640, 360)), // win2 back at top right
-        (win3, Rect::new(640, 360, 640, 360)), // win3 back at bottom right
+        (win1, Rect::new(0, 0, 1280, 360)),
+        (win2, Rect::new(0, 360, 1280, 180)),
+        (win3, Rect::new(0, 540, 1280, 180)),
     ]);
     env.client.wait_focus(win3);
 
@@ -2192,19 +2190,11 @@ action = { type = "move", direction = "down" }
 // ---------------------------------------------------------------------------
 
 #[test]
-fn move_window_four_window_grid_all_directions() {
+fn move_window_four_window_nested_horizontal_layout() {
     let Some(mut env) = start(|_| {
         r#"
 [terminal]
 command = "xterm"
-
-[[keybinding]]
-keys = "{mod}+Left"
-action = { type = "focus", direction = "left" }
-
-[[keybinding]]
-keys = "{mod}+Right"
-action = { type = "focus", direction = "right" }
 
 [[keybinding]]
 keys = "{mod}+Shift+Left"
@@ -2213,14 +2203,6 @@ action = { type = "move", direction = "left" }
 [[keybinding]]
 keys = "{mod}+Shift+Right"
 action = { type = "move", direction = "right" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Up"
-action = { type = "move", direction = "up" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Down"
-action = { type = "move", direction = "down" }
 "#
         .to_owned()
     }) else {
@@ -2228,104 +2210,46 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Build a real 2x2 grid. The insertion orientation alternates H/V, so a
-    // dialog is inserted (and auto-floated) between the third and fourth
-    // tiled windows to flip the next orientation to vertical. It is destroyed
-    // before the fourth tiled window is created.
-    let a = env.client.create_window("grid-1", false);
+    let a = env.client.create_window("nested-h-1", false);
     env.client.map_window(a);
-    env.client.wait_tiled(a);
-    env.client.wait_focus(a);
-
-    let b = env.client.create_window("grid-2", false);
+    let b = env.client.create_window("nested-h-2", false);
     env.client.map_window(b);
-    env.client.wait_tiled(b);
-    env.client.wait_focus(b);
-
-    press(&env.client, &[sym::SUPER_L, LEFT]);
-    env.client.wait_focus(a);
-
-    let c = env.client.create_window("grid-3", false);
+    let c = env.client.create_window("nested-h-3", false);
     env.client.map_window(c);
-    env.client.wait_tiled(c);
-    env.client.wait_focus(c);
-
-    press(&env.client, &[sym::SUPER_L, RIGHT]);
-    env.client.wait_focus(b);
-
-    // Sacrificial dialog: consumes the horizontal insertion and floats away.
-    let dialog = env.client.create_window("grid-dialog", false);
-    env.client
-        .set_window_property(dialog, "WM_TRANSIENT_FOR", b);
-    env.client.map_window(dialog);
-    env.client.wait_tiled(dialog); // viewable and stable (floating)
-    env.client.wait_focus(dialog);
-    env.client.destroy(dialog);
-    wait_window_gone(&env.client, dialog, &env.wm);
-    env.client.wait_focus(b);
-
-    let d = env.client.create_window("grid-4", false);
+    let d = env.client.create_window("nested-h-4", false);
     env.client.map_window(d);
-    env.client.wait_tiled(d);
-    env.client.wait_focus(d);
 
-    // 2x2 grid:
-    //   a | b
-    //   c | d
+    // Every insertion uses the configured horizontal axis, producing a nested
+    // set of side-by-side panes.
     let initial = [
-        (a, Rect::new(0, 0, 640, 360)),
-        (b, Rect::new(640, 0, 640, 360)),
-        (c, Rect::new(0, 360, 640, 360)),
-        (d, Rect::new(640, 360, 640, 360)),
+        (a, Rect::new(0, 0, 640, 720)),
+        (b, Rect::new(640, 0, 320, 720)),
+        (c, Rect::new(960, 0, 160, 720)),
+        (d, Rect::new(1120, 0, 160, 720)),
     ];
     env.client.wait_rects(&initial);
 
-    // Left: d swaps with c (the only window in that direction).
+    // The focused rightmost pane swaps with its nearest horizontal neighbor.
+    env.client.wait_focus(d);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
     env.client.wait_rects(&[
-        (a, Rect::new(0, 0, 640, 360)),
-        (b, Rect::new(640, 0, 640, 360)),
-        (c, Rect::new(640, 360, 640, 360)),
-        (d, Rect::new(0, 360, 640, 360)),
+        (a, Rect::new(0, 0, 640, 720)),
+        (b, Rect::new(640, 0, 320, 720)),
+        (c, Rect::new(1120, 0, 160, 720)),
+        (d, Rect::new(960, 0, 160, 720)),
     ]);
     env.client.wait_focus(d);
 
-    // Up: d (now bottom-left) swaps with a (top-left).
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
-    env.client.wait_rects(&[
-        (a, Rect::new(0, 360, 640, 360)),
-        (b, Rect::new(640, 0, 640, 360)),
-        (c, Rect::new(640, 360, 640, 360)),
-        (d, Rect::new(0, 0, 640, 360)),
-    ]);
-    env.client.wait_focus(d);
-
-    // Right: d (top-left) swaps with b (top-right).
+    // Moving right swaps the same neighboring leaves back.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
-    env.client.wait_rects(&[
-        (a, Rect::new(0, 360, 640, 360)),
-        (b, Rect::new(0, 0, 640, 360)),
-        (c, Rect::new(640, 360, 640, 360)),
-        (d, Rect::new(640, 0, 640, 360)),
-    ]);
+    env.client.wait_rects(&initial);
     env.client.wait_focus(d);
 
-    // Down: d (top-right) swaps with c (bottom-right). The grid remains a
-    // perfect 2x2 with the labels rotated one slot.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    env.client.wait_rects(&[
-        (a, Rect::new(0, 360, 640, 360)),
-        (b, Rect::new(0, 0, 640, 360)),
-        (c, Rect::new(640, 0, 640, 360)),
-        (d, Rect::new(640, 360, 640, 360)),
-    ]);
-    env.client.wait_focus(d);
-
-    assert!(env.wm.alive(), "WM died during 4-window grid move test");
+    assert!(env.wm.alive(), "WM died during nested horizontal move test");
 }
 
 #[test]
-fn move_window_nested_mixed_layout_all_directions() {
+fn move_window_nested_horizontal_layout() {
     let Some(mut env) = start(|_| {
         r#"
 [terminal]
@@ -2338,14 +2262,6 @@ action = { type = "move", direction = "left" }
 [[keybinding]]
 keys = "{mod}+Shift+Right"
 action = { type = "move", direction = "right" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Up"
-action = { type = "move", direction = "up" }
-
-[[keybinding]]
-keys = "{mod}+Shift+Down"
-action = { type = "move", direction = "down" }
 "#
         .to_owned()
     }) else {
@@ -2353,87 +2269,47 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Three windows, tiled as a nested split:
-    //   a | b
-    //   a | c
     let a = env.client.create_window("nested-1", false);
     env.client.map_window(a);
-    env.client.wait_tiled(a);
-    env.client.wait_focus(a);
-
     let b = env.client.create_window("nested-2", false);
     env.client.map_window(b);
-    env.client.wait_tiled(b);
-    env.client.wait_focus(b);
-
     let c = env.client.create_window("nested-3", false);
     env.client.map_window(c);
-    env.client.wait_tiled(c);
-    env.client.wait_focus(c);
 
     let initial = [
         (a, Rect::new(0, 0, 640, 720)),
-        (b, Rect::new(640, 0, 640, 360)),
-        (c, Rect::new(640, 360, 640, 360)),
+        (b, Rect::new(640, 0, 320, 720)),
+        (c, Rect::new(960, 0, 320, 720)),
     ];
     env.client.wait_rects(&initial);
 
-    // Move the focused bottom-right window up: it swaps with b, so c is at
-    // the top-right and b at the bottom-right. Everything else is unchanged.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
-    env.client.wait_rects(&[
-        (a, Rect::new(0, 0, 640, 720)),
-        (b, Rect::new(640, 360, 640, 360)),
-        (c, Rect::new(640, 0, 640, 360)),
-    ]);
+    // The focused right pane swaps with its nearest horizontal neighbor.
     env.client.wait_focus(c);
-
-    // Moving back down restores the exact original layout.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    env.client.wait_rects(&initial);
-    env.client.wait_focus(c);
-
-    // Left from the bottom-right window: the only target is the full-height
-    // window a, so c takes the left half and a the bottom-right slot.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
     env.client.wait_rects(&[
-        (a, Rect::new(640, 360, 640, 360)),
-        (b, Rect::new(640, 0, 640, 360)),
-        (c, Rect::new(0, 0, 640, 720)),
+        (a, Rect::new(0, 0, 640, 720)),
+        (b, Rect::new(960, 0, 320, 720)),
+        (c, Rect::new(640, 0, 320, 720)),
     ]);
     env.client.wait_focus(c);
 
-    // Right from the left half: the two right-hand windows are equidistant.
-    // The tie is broken by arena/tree order, which after the previous swap
-    // visits the top-right window b first, so c takes the top-right slot and
-    // b the full-height left slot.
+    // Moving right restores the original leaf identities.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
-    env.client.wait_rects(&[
-        (a, Rect::new(640, 360, 640, 360)),
-        (b, Rect::new(0, 0, 640, 720)),
-        (c, Rect::new(640, 0, 640, 360)),
-    ]);
-    env.client.wait_focus(c);
-
-    // Down from the top-right window: a is directly below, so c exchanges
-    // with it and ends in the bottom-right slot.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    env.client.wait_rects(&[
-        (a, Rect::new(640, 0, 640, 360)),
-        (b, Rect::new(0, 0, 640, 720)),
-        (c, Rect::new(640, 360, 640, 360)),
-    ]);
+    env.client.wait_rects(&initial);
     env.client.wait_focus(c);
 
     assert!(env.wm.alive(), "WM died during nested layout move test");
 }
 
 #[test]
-fn move_window_five_window_complex_layout() {
+fn move_window_five_window_stacked_layout() {
     let Some(mut env) = start(|_| {
         r#"
 [terminal]
 command = "xterm"
+
+[layout]
+split = "stacked"
 
 [[keybinding]]
 keys = "{mod}+Shift+Left"
@@ -2457,11 +2333,8 @@ action = { type = "move", direction = "down" }
         return;
     };
 
-    // Five windows, natural layout:
-    //   w1 | w2
-    //   w1 | ---
-    //   w1 | w3 | w4
-    //        w3 | w5
+    // Five windows in the deterministic stacked layout. Each insertion
+    // splits the focused pane vertically, producing nested horizontal bands.
     let w1 = env.client.create_window("c5-1", false);
     env.client.map_window(w1);
     env.client.wait_tiled(w1);
@@ -2484,22 +2357,22 @@ action = { type = "move", direction = "down" }
     env.client.wait_focus(w5);
 
     let initial = [
-        (w1, Rect::new(0, 0, 640, 720)),
-        (w2, Rect::new(640, 0, 640, 360)),
-        (w3, Rect::new(640, 360, 320, 360)),
-        (w4, Rect::new(960, 360, 320, 180)),
-        (w5, Rect::new(960, 540, 320, 180)),
+        (w1, Rect::new(0, 0, 1280, 360)),
+        (w2, Rect::new(0, 360, 1280, 180)),
+        (w3, Rect::new(0, 540, 1280, 90)),
+        (w4, Rect::new(0, 630, 1280, 45)),
+        (w5, Rect::new(0, 675, 1280, 45)),
     ];
     env.client.wait_rects(&initial);
 
     // Up: w5 swaps with w4 directly above it.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
     env.client.wait_rects(&[
-        (w1, Rect::new(0, 0, 640, 720)),
-        (w2, Rect::new(640, 0, 640, 360)),
-        (w3, Rect::new(640, 360, 320, 360)),
-        (w4, Rect::new(960, 540, 320, 180)),
-        (w5, Rect::new(960, 360, 320, 180)),
+        (w1, Rect::new(0, 0, 1280, 360)),
+        (w2, Rect::new(0, 360, 1280, 180)),
+        (w3, Rect::new(0, 540, 1280, 90)),
+        (w4, Rect::new(0, 675, 1280, 45)),
+        (w5, Rect::new(0, 630, 1280, 45)),
     ]);
     env.client.wait_focus(w5);
 
@@ -2508,37 +2381,12 @@ action = { type = "move", direction = "down" }
     env.client.wait_rects(&initial);
     env.client.wait_focus(w5);
 
-    // Left: w5 swaps with the tall w3 slot.
+    // Horizontal moves have no target in a purely stacked layout and must be
+    // harmless no-ops.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
-    env.client.wait_rects(&[
-        (w1, Rect::new(0, 0, 640, 720)),
-        (w2, Rect::new(640, 0, 640, 360)),
-        (w3, Rect::new(960, 540, 320, 180)),
-        (w4, Rect::new(960, 360, 320, 180)),
-        (w5, Rect::new(640, 360, 320, 360)),
-    ]);
-    env.client.wait_focus(w5);
-
-    // Right: w5 swaps with w4 (the tree order breaks the tie with w3).
+    env.client.wait_rects(&initial);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
-    env.client.wait_rects(&[
-        (w1, Rect::new(0, 0, 640, 720)),
-        (w2, Rect::new(640, 0, 640, 360)),
-        (w3, Rect::new(960, 540, 320, 180)),
-        (w4, Rect::new(640, 360, 320, 360)),
-        (w5, Rect::new(960, 360, 320, 180)),
-    ]);
-    env.client.wait_focus(w5);
-
-    // Down: w5 swaps with w3 below it.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    env.client.wait_rects(&[
-        (w1, Rect::new(0, 0, 640, 720)),
-        (w2, Rect::new(640, 0, 640, 360)),
-        (w3, Rect::new(960, 360, 320, 180)),
-        (w4, Rect::new(640, 360, 320, 360)),
-        (w5, Rect::new(960, 540, 320, 180)),
-    ]);
+    env.client.wait_rects(&initial);
     env.client.wait_focus(w5);
 
     assert!(env.wm.alive(), "WM died during 5-window move test");

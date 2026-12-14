@@ -123,5 +123,6 @@ fn demands_attention_state_is_reported_and_can_be_cleared() {
 #[cfg(not(unix))]
 #[test]
 fn demands_attention_state_is_reported_and_can_be_cleared() {
+    // no-assert-ok: X11 is unsupported on this platform, so this only reports the skip.
     eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
 }

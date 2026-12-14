@@ -384,6 +384,7 @@ mod tests {
     fn config_with_keys(keys: &[&str]) -> Config {
         Config {
             terminal: Terminal::default(),
+            layout: Default::default(),
             keybindings: keys
                 .iter()
                 .map(|keys| Keybinding {

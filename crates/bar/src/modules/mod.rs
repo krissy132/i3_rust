@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
+use std::time::Duration;
 use toml::Value;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
@@ -38,6 +39,16 @@ pub trait Module: Send + Sync {
 
     /// Update the module and return its output.
     fn update(&mut self, ctx: &ModuleContext) -> Result<ModuleOutput>;
+
+    /// Optional module-specific refresh cadence.
+    ///
+    /// Modules that return `None` follow the bar's global update interval.
+    /// A module-specific interval is useful for state that must be observed
+    /// more frequently than a clock or workspace label, without making every
+    /// other module poll at the same rate.
+    fn refresh_interval(&self) -> Option<Duration> {
+        None
+    }
 
     /// Get module-specific configuration.
     fn config(&self) -> &HashMap<String, Value> {

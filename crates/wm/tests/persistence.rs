@@ -97,6 +97,25 @@ action = {{ type = "focus", direction = "left" }}
     path
 }
 
+/// A config that uses the non-default stacked split policy.
+fn stacked_layout_config() -> PathBuf {
+    let path = unique("persist-stacked-config.toml");
+    fs::write(
+        &path,
+        r#"[terminal]
+command = "xterm"
+
+[layout]
+split = "stacked"
+
+[bar]
+enabled = false
+"#,
+    )
+    .expect("write stacked persistence test config");
+    path
+}
+
 /// The modifier key code and the key code of a keysym, or a loud panic if this
 /// keyboard lacks them (then the scenario cannot be exercised at all).
 fn combo(client: &Client, keysym: u32) -> (u8, u8) {
@@ -191,15 +210,18 @@ fn kill9_restores_structure_ratios_and_focus() {
         initial,
         vec![
             Rect::new(0, 0, 640, 720),
-            Rect::new(640, 0, 640, 360),
-            Rect::new(640, 360, 640, 360),
+            Rect::new(640, 0, 320, 720),
+            Rect::new(960, 0, 320, 720),
         ]
     );
     wait_for_windows(&state, 3);
 
-    // Change the structure with real key presses: focus the left window, then
-    // grow its half from 50% to 55%.
+    // Change the structure with real key presses: move focus across the
+    // nested side-by-side panes to the left window, then grow its half from
+    // 50% to 55%.
     let (modifier_key, left) = combo(&client, XK_LEFT);
+    tap_keys(&client, &[modifier_key, left]);
+    client.wait_focus(wins[1]);
     tap_keys(&client, &[modifier_key, left]);
     client.wait_focus(wins[0]);
 
@@ -207,8 +229,8 @@ fn kill9_restores_structure_ratios_and_focus() {
     tap_keys(&client, &[modifier_key, right]);
     let resized = vec![
         Rect::new(0, 0, 704, 720),
-        Rect::new(704, 0, 576, 360),
-        Rect::new(704, 360, 576, 360),
+        Rect::new(704, 0, 288, 720),
+        Rect::new(992, 0, 288, 720),
     ];
     assert!(
         client.wait_geometry(wins[0], resized[0]),
@@ -240,6 +262,52 @@ fn kill9_restores_structure_ratios_and_focus() {
         "restored layout differs from the layout before the crash"
     );
     client.wait_focus(wins[0]);
+}
+
+#[test]
+fn restore_reapplies_the_active_split_policy_for_future_insertions() {
+    let Some(xvfb) = Xvfb::start() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let client = Client::connect(&xvfb);
+    let side_by_side_config = layout_config(super_modifier(&client));
+    let stacked_config = stacked_layout_config();
+    let state_dir = StateDir::new("restore-policy");
+    let state = state_dir.file();
+
+    // Persist a side-by-side policy first. The restart uses a different config
+    // with the stacked policy, so the restored workspace's persisted
+    // orientation deliberately disagrees with the active config.
+    let mut wm = Wm::start_with_state(&xvfb, Some(&side_by_side_config), &state);
+    let first = client.create_window("restore-policy-first", false);
+    client.map_window(first);
+    assert_eq!(client.wait_tiles(&[first]), vec![FULL]);
+    wait_for_windows(&state, 1);
+
+    wm.kill_forcibly();
+    assert!(!wm.alive());
+
+    let mut restarted = Wm::start_with_state(&xvfb, Some(&stacked_config), &state);
+    assert!(restarted.alive());
+    assert_eq!(
+        client.wait_tiles(&[first]),
+        vec![FULL],
+        "restoring must not retile the existing window"
+    );
+
+    let second = client.create_window("restore-policy-second", false);
+    client.map_window(second);
+    let rects = client.wait_tiles(&[first, second]);
+    assert_eq!(
+        rects,
+        vec![
+            Rect::new(0, 0, SCREEN_W, SCREEN_H / 2),
+            Rect::new(0, 360, SCREEN_W, SCREEN_H / 2),
+        ],
+        "the active stacked policy must be applied after restore"
+    );
+    assert!(restarted.alive());
 }
 
 #[test]

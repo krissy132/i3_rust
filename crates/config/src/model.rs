@@ -13,6 +13,9 @@ pub struct Config {
     /// Default terminal emulator settings.
     #[serde(default)]
     pub terminal: Terminal,
+    /// Layout and movement policy.
+    #[serde(default)]
+    pub layout: LayoutConfig,
     /// Keybindings, applied in file order.
     ///
     /// TOML array-of-tables header is `[[keybinding]]` (singular, as in the
@@ -35,6 +38,51 @@ impl Default for Terminal {
     fn default() -> Self {
         Self {
             command: "xterm".to_string(),
+        }
+    }
+}
+
+/// Layout and movement policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayoutConfig {
+    /// How newly tiled windows are split.
+    pub split: SplitMode,
+    /// How directional focus, move and resize actions are interpreted.
+    pub movement_axes: MovementAxes,
+}
+
+/// Policy for the orientation of newly tiled windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMode {
+    /// Split horizontally, placing windows next to each other.
+    #[default]
+    SideBySide,
+    /// Split vertically, placing windows above each other.
+    Stacked,
+}
+
+/// Policy for mapping directional actions onto layout directions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MovementAxes {
+    /// Keep the configured direction unchanged.
+    #[default]
+    Normal,
+    /// Mirror the horizontal and vertical axes.
+    Swapped,
+}
+
+impl MovementAxes {
+    /// Map a configured direction through this movement policy.
+    pub fn map_direction(self, direction: Direction) -> Direction {
+        match (self, direction) {
+            (Self::Normal, direction) => direction,
+            (Self::Swapped, Direction::Up) => Direction::Left,
+            (Self::Swapped, Direction::Down) => Direction::Right,
+            (Self::Swapped, Direction::Left) => Direction::Up,
+            (Self::Swapped, Direction::Right) => Direction::Down,
         }
     }
 }
@@ -293,6 +341,7 @@ action = { type = "kill" }
             terminal: Terminal {
                 command: "kitty".to_string(),
             },
+            layout: LayoutConfig::default(),
             keybindings: vec![Keybinding {
                 keys: "Mod4+Shift+space".to_string(),
                 action: Action::ToggleFloat,
@@ -302,6 +351,77 @@ action = { type = "kill" }
         let text = config.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&text).expect("reparse");
         assert_eq!(config, parsed);
+    }
+
+    #[test]
+    fn layout_defaults_to_side_by_side_and_normal_movement() {
+        let config = Config::from_toml_str("").expect("empty config is valid");
+        assert_eq!(config.layout.split, SplitMode::SideBySide);
+        assert_eq!(config.layout.movement_axes, MovementAxes::Normal);
+    }
+
+    #[test]
+    fn layout_options_are_deserialized() {
+        let config = Config::from_toml_str(
+            r#"
+[layout]
+split = "stacked"
+movement_axes = "swapped"
+"#,
+        )
+        .expect("valid layout config");
+        assert_eq!(config.layout.split, SplitMode::Stacked);
+        assert_eq!(config.layout.movement_axes, MovementAxes::Swapped);
+    }
+
+    #[test]
+    fn a_partial_layout_section_keeps_the_other_default() {
+        let config = Config::from_toml_str(
+            r#"
+[layout]
+split = "stacked"
+"#,
+        )
+        .expect("valid partial layout config");
+        assert_eq!(config.layout.split, SplitMode::Stacked);
+        assert_eq!(config.layout.movement_axes, MovementAxes::Normal);
+    }
+
+    #[test]
+    fn an_unknown_layout_field_is_rejected() {
+        let error = Config::from_toml_str(
+            r#"
+[layout]
+splitt = "stacked"
+"#,
+        )
+        .expect_err("an unknown layout field must be rejected");
+        assert!(error.to_string().contains("splitt"), "{error}");
+    }
+
+    #[test]
+    fn unknown_layout_option_is_rejected() {
+        let error = Config::from_toml_str(
+            r#"
+[layout]
+split = "diagonal"
+"#,
+        )
+        .expect_err("unknown split mode must be rejected");
+        assert!(error.to_string().contains("diagonal"), "{error}");
+    }
+
+    #[test]
+    fn swapped_movement_mirrors_the_two_axes() {
+        let swapped = MovementAxes::Swapped;
+        assert_eq!(swapped.map_direction(Direction::Up), Direction::Left);
+        assert_eq!(swapped.map_direction(Direction::Down), Direction::Right);
+        assert_eq!(swapped.map_direction(Direction::Left), Direction::Up);
+        assert_eq!(swapped.map_direction(Direction::Right), Direction::Down);
+
+        let normal = MovementAxes::Normal;
+        assert_eq!(normal.map_direction(Direction::Up), Direction::Up);
+        assert_eq!(normal.map_direction(Direction::Left), Direction::Left);
     }
 
     #[test]

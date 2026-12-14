@@ -49,8 +49,8 @@ use i3neu_wm_core::Rect;
 pub const SKIP_MSG: &str = "X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)";
 
 /// The virtual screen every test runs against. 1280x720 matches the scenario
-/// the acceptance criteria describe (three windows: left half, right half
-/// split into top/bottom).
+/// the acceptance criteria describe (three windows in the default side-by-side
+/// layout: one left half followed by two nested quarter-width panes).
 pub const SCREEN_W: u32 = 1280;
 pub const SCREEN_H: u32 = 720;
 

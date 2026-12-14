@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Child, Command, Stdio};
 #[cfg(not(target_os = "windows"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_os = "windows"))]
 use std::sync::{Arc, mpsc};
 #[cfg(not(target_os = "windows"))]
@@ -36,6 +36,9 @@ use x11rb::rust_connection::RustConnection;
 const WIDTH: u16 = 320;
 #[cfg(not(target_os = "windows"))]
 const HEIGHT: u16 = 28;
+
+#[cfg(not(target_os = "windows"))]
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(not(target_os = "windows"))]
 #[test]
@@ -344,6 +347,135 @@ fn workspace_occupancy_uses_only_the_ewmh_client_list() {
     assert_eq!(output.text, "[1](2)");
 }
 
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn current_desktop_property_change_refreshes_the_bar_immediately() {
+    let display = TestDisplay::start();
+    let (conn, screen_num) = connect_with_retry(&display.name);
+    let root = conn.setup().roots[screen_num].root;
+
+    set_cardinal(&conn, root, "_NET_CURRENT_DESKTOP", &[0]);
+    set_cardinal(&conn, root, "_NET_NUMBER_OF_DESKTOPS", &[2]);
+
+    let mut workspace_config = HashMap::new();
+    workspace_config.insert(
+        "format_active".to_string(),
+        toml::Value::String("[{num}]".to_string()),
+    );
+    workspace_config.insert(
+        "format_inactive".to_string(),
+        toml::Value::String("({num})".to_string()),
+    );
+    let config = BarConfig {
+        position: "bottom".to_string(),
+        height: u32::from(HEIGHT),
+        background: "#101010".to_string(),
+        foreground: "#ffffff".to_string(),
+        font_family: "DejaVuSans".to_string(),
+        // The property event, not polling, must cause this refresh.
+        update_interval_ms: 60_000,
+        modules: vec![ModuleConfig {
+            name: "workspaces".to_string(),
+            enabled: true,
+            config: workspace_config,
+        }],
+        ..BarConfig::default()
+    };
+
+    let (bar_conn, bar_screen_num) = connect_with_retry(&display.name);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let bar = Bar::new(bar_conn, bar_screen_num, config, Some(thread_shutdown))
+            .expect("must create the bar");
+        done_tx.send(bar.run()).ok();
+    });
+
+    let bar_window = wait_for(|| find_dock_window(&conn, root)).expect("the bar must be mapped");
+    // Wait for the initial text render so a later image change can only come
+    // from the property-event refresh.
+    wait_for_rendered_bar(&conn, bar_window);
+    let initial = capture_window(&conn, bar_window);
+
+    set_cardinal(&conn, root, "_NET_CURRENT_DESKTOP", &[1]);
+    let elapsed = wait_for_changed_frame(&conn, bar_window, &initial);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the workspace refresh took too long"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the bar must stop after the shutdown signal")
+        .expect("the bar event loop must not fail");
+    thread.join().expect("the bar thread must not panic");
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn battery_charging_state_refreshes_within_the_dedicated_cadence() {
+    let display = TestDisplay::start();
+    let (conn, screen_num) = connect_with_retry(&display.name);
+    let root = conn.setup().roots[screen_num].root;
+    let fixture = BatteryFixture::new();
+
+    let mut battery_config = HashMap::new();
+    battery_config.insert(
+        "bat_path".to_string(),
+        toml::Value::String(fixture.path.to_string_lossy().into_owned()),
+    );
+    battery_config.insert("show_icon".to_string(), toml::Value::Boolean(false));
+    battery_config.insert("show_percentage".to_string(), toml::Value::Boolean(true));
+    battery_config.insert("low_threshold".to_string(), toml::Value::Integer(20));
+    battery_config.insert("critical_threshold".to_string(), toml::Value::Integer(10));
+    let config = BarConfig {
+        position: "bottom".to_string(),
+        height: u32::from(HEIGHT),
+        background: "#101010".to_string(),
+        foreground: "#ffffff".to_string(),
+        font_family: "DejaVuSans".to_string(),
+        // Only the battery module's dedicated cadence may trigger this update.
+        update_interval_ms: 60_000,
+        modules: vec![ModuleConfig {
+            name: "battery".to_string(),
+            enabled: true,
+            config: battery_config,
+        }],
+        ..BarConfig::default()
+    };
+
+    let (bar_conn, bar_screen_num) = connect_with_retry(&display.name);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let bar = Bar::new(bar_conn, bar_screen_num, config, Some(thread_shutdown))
+            .expect("must create the bar");
+        done_tx.send(bar.run()).ok();
+    });
+
+    let bar_window = wait_for(|| find_dock_window(&conn, root)).expect("the bar must be mapped");
+    // Wait for the initial text render before changing the fixture.
+    wait_for_rendered_bar(&conn, bar_window);
+    let charging = capture_window(&conn, bar_window);
+
+    fixture.write_status("Discharging");
+    let elapsed = wait_for_changed_frame(&conn, bar_window, &charging);
+    assert!(
+        elapsed <= Duration::from_millis(250),
+        "the battery refresh exceeded its 250 ms detection bound"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the bar must stop after the shutdown signal")
+        .expect("the bar event loop must not fail");
+    thread.join().expect("the bar thread must not panic");
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn renderer_uploads_masked_text_pixels_to_the_window() {
@@ -354,6 +486,20 @@ fn renderer_uploads_masked_text_pixels_to_the_window() {
 #[cfg(target_os = "windows")]
 #[test]
 fn workspace_occupancy_uses_only_the_ewmh_client_list() {
+    // no-assert-ok: X11 is unsupported on this platform
+    eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn current_desktop_property_change_refreshes_the_bar_immediately() {
+    // no-assert-ok: X11 is unsupported on this platform
+    eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn battery_charging_state_refreshes_within_the_dedicated_cadence() {
     // no-assert-ok: X11 is unsupported on this platform
     eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
 }
@@ -493,6 +639,105 @@ fn set_atom_list(conn: &RustConnection, window: Window, property_name: &str, ato
     .check()
     .expect("must set an atom-list property");
     conn.flush().expect("must flush atom-list property changes");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn capture_window(conn: &RustConnection, window: Window) -> Vec<u8> {
+    conn.get_image(ImageFormat::Z_PIXMAP, window, 0, 0, WIDTH, HEIGHT, u32::MAX)
+        .expect("must capture the bar window")
+        .reply()
+        .expect("must receive the bar window image")
+        .data
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_rendered_bar(conn: &RustConnection, window: Window) {
+    let mut previous = None;
+    let mut stable_checks = 0_u8;
+    wait_for(|| {
+        let image = capture_window(conn, window);
+        if previous.as_ref() == Some(&image) {
+            stable_checks = stable_checks.saturating_add(1);
+        } else {
+            previous = Some(image.clone());
+            stable_checks = 0;
+        }
+
+        let (pixels, _) = image.as_chunks::<4>();
+        let first_pixel = *pixels.first()?;
+        let rendered = pixels.iter().any(|pixel| *pixel != first_pixel);
+        // Require several identical observations so a later image change
+        // cannot be confused with the initial render still settling.
+        (rendered && stable_checks >= 2).then_some(())
+    })
+    .expect("the bar must render its module text");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_changed_frame(conn: &RustConnection, window: Window, initial: &[u8]) -> Duration {
+    let started = Instant::now();
+    let mut first_changed = None;
+    let mut previous = None;
+    let mut stable_checks = 0_u8;
+
+    wait_for(|| {
+        let image = capture_window(conn, window);
+        if image == initial {
+            previous = None;
+            stable_checks = 0;
+            return None;
+        }
+
+        if first_changed.is_none() {
+            first_changed = Some(started.elapsed());
+        }
+        if previous.as_ref() == Some(&image) {
+            stable_checks = stable_checks.saturating_add(1);
+        } else {
+            previous = Some(image.clone());
+            stable_checks = 0;
+        }
+
+        // Wait for the changed frame to settle, but report the time of the
+        // first changed frame so settling time does not distort the bound.
+        (stable_checks >= 2).then_some(first_changed.unwrap_or_default())
+    })
+    .expect("the bar must render a changed, settled frame")
+}
+
+#[cfg(not(target_os = "windows"))]
+struct BatteryFixture {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl BatteryFixture {
+    fn new() -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "i3neu-bar-battery-test-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create battery fixture directory");
+        std::fs::write(path.join("capacity"), "5\n").expect("write battery capacity");
+        std::fs::write(path.join("status"), "Charging\n").expect("write charging status");
+        Self { path }
+    }
+
+    fn write_status(&self, status: &str) {
+        // Replace the fixture file atomically so the module can never observe
+        // a truncated or empty status between writes.
+        let temporary = self.path.join("status.tmp");
+        std::fs::write(&temporary, format!("{status}\n")).expect("write battery status");
+        std::fs::rename(&temporary, self.path.join("status")).expect("replace battery status");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for BatteryFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

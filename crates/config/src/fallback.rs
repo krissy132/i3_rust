@@ -56,6 +56,7 @@ pub fn default_config() -> Config {
     };
     Config {
         terminal: terminal.clone(),
+        layout: Default::default(),
         keybindings: {
             let mut bindings = vec![
                 Keybinding {
@@ -349,6 +350,7 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{MovementAxes, SplitMode};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -426,6 +428,7 @@ mod tests {
             terminal: Terminal {
                 command: "one".to_string(),
             },
+            layout: Default::default(),
             keybindings: vec![],
             bar: Some(BarConfig::default()),
         };
@@ -435,6 +438,7 @@ mod tests {
             terminal: Terminal {
                 command: "two".to_string(),
             },
+            layout: Default::default(),
             keybindings: vec![],
             bar: Some(BarConfig::default()),
         };
@@ -496,6 +500,13 @@ mod tests {
         for i in 1..=9 {
             assert!(keys.contains(&format!("Mod4+Shift+{i}").as_str()));
         }
+    }
+
+    #[test]
+    fn default_config_uses_the_deterministic_layout_defaults() {
+        let config = default_config();
+        assert_eq!(config.layout.split, SplitMode::SideBySide);
+        assert_eq!(config.layout.movement_axes, MovementAxes::Normal);
     }
 
     #[test]

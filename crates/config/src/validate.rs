@@ -338,6 +338,7 @@ mod tests {
     fn config_with(bindings: Vec<Keybinding>) -> Config {
         Config {
             terminal: Terminal::default(),
+            layout: Default::default(),
             keybindings: bindings,
             bar: Some(BarConfig::default()),
         }

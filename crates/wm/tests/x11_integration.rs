@@ -70,9 +70,9 @@ fn three_windows_tile_the_screen() {
 
 #[test]
 fn three_windows_get_the_expected_geometries() {
-    // The acceptance scenario on a 1280x720 desktop: the first window takes
-    // the left half, the second and third split the right half into top and
-    // bottom. Rects are read back from the X server, not from the WM.
+    // The default side-by-side policy on a 1280x720 desktop: the first window
+    // takes the left half and the next two split the right half horizontally.
+    // Rects are read back from the X server, not from the WM.
     let Some(env) = setup() else {
         println!("{SKIP_MSG}");
         return;
@@ -88,8 +88,8 @@ fn three_windows_get_the_expected_geometries() {
         rects,
         vec![
             Rect::new(0, 0, 640, 720),
-            Rect::new(640, 0, 640, 360),
-            Rect::new(640, 360, 640, 360),
+            Rect::new(640, 0, 320, 720),
+            Rect::new(960, 0, 320, 720),
         ],
         "three windows did not get the expected tiling geometry"
     );

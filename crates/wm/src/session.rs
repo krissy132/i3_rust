@@ -217,6 +217,14 @@ pub fn core_direction(direction: i3neu_config::Direction) -> Direction {
     }
 }
 
+/// Translate the configured split policy into a layout orientation.
+pub fn split_orientation(mode: i3neu_config::SplitMode) -> Orientation {
+    match mode {
+        i3neu_config::SplitMode::SideBySide => Orientation::Horizontal,
+        i3neu_config::SplitMode::Stacked => Orientation::Vertical,
+    }
+}
+
 /// The tiling session state for one workspace.
 /// Uses WindowRegistry as the single source of truth for all window state.
 #[derive(Debug, Clone)]
@@ -225,8 +233,10 @@ pub struct WorkspaceState {
     tree: Tree,
     /// Central window registry — **Single Source of Truth**.
     registry: WindowRegistry,
-    /// Orientation for the next `manage`: alternates so consecutive windows
-    /// tile into a balanced binary tree (H, V, H, V, …).
+    /// Fixed orientation policy for new tiled windows.
+    ///
+    /// The field keeps its persisted name for state-format compatibility, but
+    /// it no longer alternates: it always describes the configured split axis.
     next_orientation: Orientation,
     /// Reserved space for docks/panels (struts).
     struts: Struts,
@@ -244,10 +254,15 @@ impl Default for WorkspaceState {
 impl WorkspaceState {
     /// A new workspace state tiling the given screen area, with no windows yet.
     pub(crate) fn new(screen: Rect) -> Self {
+        Self::new_with_orientation(screen, Orientation::Horizontal)
+    }
+
+    /// A new workspace using the configured split orientation.
+    pub(crate) fn new_with_orientation(screen: Rect, orientation: Orientation) -> Self {
         Self {
             tree: Tree::with_screen(screen),
             registry: WindowRegistry::new(),
-            next_orientation: Orientation::Vertical,
+            next_orientation: orientation,
             struts: Struts::default(),
             original_screen: screen,
         }
@@ -278,6 +293,11 @@ impl WorkspaceState {
     /// Orientation that the next window insertion will use.
     pub fn next_orientation(&self) -> Orientation {
         self.next_orientation
+    }
+
+    /// Change the fixed split orientation for future insertions.
+    pub(crate) fn set_split_orientation(&mut self, orientation: Orientation) {
+        self.next_orientation = orientation;
     }
 
     /// The screen area currently being tiled (without struts).
@@ -324,10 +344,6 @@ impl WorkspaceState {
             return Ok(());
         }
         let orientation = self.next_orientation;
-        self.next_orientation = match orientation {
-            Orientation::Horizontal => Orientation::Vertical,
-            Orientation::Vertical => Orientation::Horizontal,
-        };
         self.tree.insert_window(WindowId(id), orientation)?;
         self.registry.insert(WindowEntry::new_tiled(id, 0, title)); // workspace set by Session
         self.registry.set_focused(id)?;
@@ -406,12 +422,8 @@ impl WorkspaceState {
                 entry.state.base = WindowBaseState::Floating;
             }
             WindowBaseState::Floating => {
-                // Re-insert into tree at the end (next orientation)
+                // Re-insert into the tree using the configured split axis.
                 let orientation = self.next_orientation;
-                self.next_orientation = match orientation {
-                    Orientation::Horizontal => Orientation::Vertical,
-                    Orientation::Vertical => Orientation::Horizontal,
-                };
                 self.tree.insert_window(WindowId(id), orientation)?;
                 entry.floating_geometry = None;
                 entry.state.base = WindowBaseState::Tiled;
@@ -440,10 +452,6 @@ impl WorkspaceState {
         } else if !floating && currently_floating {
             // Floating -> Tiled
             let orientation = self.next_orientation;
-            self.next_orientation = match orientation {
-                Orientation::Horizontal => Orientation::Vertical,
-                Orientation::Vertical => Orientation::Horizontal,
-            };
             self.tree.insert_window(WindowId(id), orientation)?;
             entry.floating_geometry = None;
             entry.state.base = WindowBaseState::Tiled;
@@ -799,6 +807,12 @@ pub struct Session {
     /// **Global Window -> Workspace mapping** (O(1) lookup).
     /// Invariant: keys == union of all workspace registries' keys.
     window_workspace: HashMap<u32, u32>,
+    /// Fixed split orientation used for newly tiled windows.
+    ///
+    /// This is live configuration policy. Existing trees keep their structure;
+    /// the policy applies to future insertions (including a floating window
+    /// that is tiled again).
+    split_orientation: Orientation,
     /// Live urgency flags for managed windows.
     ///
     /// Urgency is derived from the EWMH `_NET_WM_STATE_DEMANDS_ATTENTION`
@@ -823,6 +837,7 @@ impl Session {
             current_workspace: 1,
             workspace_monitors: HashMap::new(),
             window_workspace: HashMap::new(),
+            split_orientation: Orientation::Horizontal,
             urgent_windows: HashSet::new(),
         }
     }
@@ -841,15 +856,17 @@ impl Session {
             current_workspace,
             workspace_monitors: HashMap::new(),
             window_workspace,
+            split_orientation: Orientation::Horizontal,
             urgent_windows: HashSet::new(),
         }
     }
 
     /// Get a mutable reference to the current workspace.
     fn current_mut(&mut self) -> &mut WorkspaceState {
+        let orientation = self.split_orientation;
         self.workspaces
             .entry(self.current_workspace)
-            .or_insert_with(|| WorkspaceState::new(Rect::default()))
+            .or_insert_with(|| WorkspaceState::new_with_orientation(Rect::default(), orientation))
     }
 
     /// Get a reference to the current workspace.
@@ -866,9 +883,10 @@ impl Session {
             .get(&1)
             .map(|ws| ws.screen())
             .unwrap_or_default();
+        let orientation = self.split_orientation;
         self.workspaces
             .entry(number)
-            .or_insert_with(|| WorkspaceState::new(screen))
+            .or_insert_with(|| WorkspaceState::new_with_orientation(screen, orientation))
     }
 
     /// Get a reference to a workspace.
@@ -903,6 +921,23 @@ impl Session {
         self.workspace(number).map(|ws| ws.screen())
     }
 
+    /// Apply the configured split orientation to every existing workspace and
+    /// to workspaces created later.
+    ///
+    /// Existing trees are not rearranged. The new policy only affects future
+    /// tiled insertions, so a config reload never moves windows unexpectedly.
+    pub fn set_split_orientation(&mut self, orientation: Orientation) {
+        self.split_orientation = orientation;
+        for workspace in self.workspaces.values_mut() {
+            workspace.set_split_orientation(orientation);
+        }
+    }
+
+    /// The configured split orientation used for future insertions.
+    pub fn split_orientation(&self) -> Orientation {
+        self.split_orientation
+    }
+
     /// Change the tiled screen area for all workspaces not assigned to a monitor.
     pub fn set_screen(&mut self, screen: Rect) {
         for (num, ws) in self.workspaces.iter_mut() {
@@ -917,7 +952,10 @@ impl Session {
         if let Some(ws) = self.workspaces.get_mut(&number) {
             ws.set_screen(screen);
         } else {
-            self.workspaces.insert(number, WorkspaceState::new(screen));
+            self.workspaces.insert(
+                number,
+                WorkspaceState::new_with_orientation(screen, self.split_orientation),
+            );
         }
     }
 
@@ -1139,30 +1177,42 @@ impl Session {
             return Ok(());
         }
 
-        // 1. Remove entry from source registry
-        let mut entry = self
-            .workspace_mut(source)
-            .registry
-            .remove(window)
-            .ok_or(CoreError::WindowNotFound(WindowId(window)))?;
-
-        // 2. Remove from source tree if base state is Tiled
-        if entry.state.base_state() == WindowBaseState::Tiled {
-            self.workspace_mut(source).tree.close(WindowId(window))?;
+        // The source registry/tree and the target registry/tree must either
+        // move together or not move at all. In particular, target insertion
+        // can fail when its screen has no room for another tiled window.
+        // Keep a complete session snapshot so every partial mutation is
+        // rolled back on error.
+        let previous = self.clone();
+        match self.move_window_to_workspace_inner(window, source, target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                *self = previous;
+                Err(err)
+            }
         }
+    }
 
-        // 3. Update workspace in entry
+    /// Perform a workspace transfer after the source has been validated.
+    fn move_window_to_workspace_inner(
+        &mut self,
+        window: u32,
+        source: u32,
+        target: u32,
+    ) -> Result<(), CoreError> {
+        // 1. Remove the entry from the source registry/tree. `unmanage` also
+        // reconciles the source focus with a surviving tiled or floating
+        // window, so moving the focused window away never leaves the source
+        // workspace without a focus target.
+        let mut entry = self.workspace_mut(source).unmanage(window)?;
+
+        // 2. Update workspace in entry
         entry.workspace = target;
 
-        // 4. Insert into target workspace
+        // 3. Insert into target workspace
         let target_ws = self.workspace_mut(target);
         match entry.state.base {
             WindowBaseState::Tiled => {
                 let orientation = target_ws.next_orientation;
-                target_ws.next_orientation = match orientation {
-                    Orientation::Horizontal => Orientation::Vertical,
-                    Orientation::Vertical => Orientation::Horizontal,
-                };
                 target_ws
                     .tree
                     .insert_window(WindowId(window), orientation)?;
@@ -1174,7 +1224,7 @@ impl Session {
         target_ws.registry.insert(entry);
         target_ws.registry.set_focused(window)?;
 
-        // 5. Update global mapping
+        // 4. Update global mapping
         self.window_workspace.insert(window, target);
         Ok(())
     }
@@ -1279,6 +1329,7 @@ impl Session {
             current_workspace,
             workspace_monitors: HashMap::new(),
             window_workspace,
+            split_orientation: Orientation::Horizontal,
             urgent_windows: HashSet::new(),
         })
     }
@@ -1287,7 +1338,7 @@ impl Session {
     pub fn next_orientation(&self, number: u32) -> Orientation {
         self.workspace(number)
             .map(|ws| ws.next_orientation())
-            .unwrap_or(Orientation::Vertical)
+            .unwrap_or(self.split_orientation)
     }
 
     /// Get the next_orientation for the current workspace.
@@ -1330,6 +1381,18 @@ mod tests {
         assert_eq!(
             core_direction(i3neu_config::Direction::Down),
             Direction::Down
+        );
+    }
+
+    #[test]
+    fn split_mode_maps_to_the_expected_geometry_orientation() {
+        assert_eq!(
+            split_orientation(i3neu_config::SplitMode::SideBySide),
+            Orientation::Horizontal
+        );
+        assert_eq!(
+            split_orientation(i3neu_config::SplitMode::Stacked),
+            Orientation::Vertical
         );
     }
 
@@ -1437,16 +1500,94 @@ mod tests {
     }
 
     #[test]
-    fn orientations_alternate_across_inserts() {
+    fn side_by_side_split_is_used_for_every_insert() {
         let mut s = session();
         s.manage(1, "a").unwrap();
-        s.manage(2, "b").unwrap(); // horizontal split (1 | 2)
-        s.manage(3, "c").unwrap(); // vertical split (below b)
+        s.manage(2, "b").unwrap();
+        s.manage(3, "c").unwrap();
         let layout = s.layout();
         assert_eq!(layout[0], (1, Rect::new(0, 0, 500, 800)));
-        assert_eq!(layout[1], (2, Rect::new(500, 0, 500, 400)));
-        assert_eq!(layout[2], (3, Rect::new(500, 400, 500, 400)));
+        assert_eq!(layout[1], (2, Rect::new(500, 0, 250, 800)));
+        assert_eq!(layout[2], (3, Rect::new(750, 0, 250, 800)));
+        assert_eq!(s.split_orientation(), Orientation::Horizontal);
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn stacked_split_is_used_for_every_insert() {
+        let mut s = session();
+        s.set_split_orientation(Orientation::Vertical);
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        s.manage(3, "c").unwrap();
+        let layout = s.layout();
+        assert_eq!(layout[0], (1, Rect::new(0, 0, 1000, 400)));
+        assert_eq!(layout[1], (2, Rect::new(0, 400, 1000, 200)));
+        assert_eq!(layout[2], (3, Rect::new(0, 600, 1000, 200)));
+        assert_eq!(s.split_orientation(), Orientation::Vertical);
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn stacked_split_is_used_when_floating_windows_become_tiled_again() {
+        let mut s = session();
+        s.set_split_orientation(Orientation::Vertical);
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+
+        s.toggle_floating(1).unwrap();
+        assert!(s.is_floating(1));
+        s.toggle_floating(1).unwrap();
+        assert!(!s.is_floating(1));
+
+        let layout = s.layout();
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout[0].1.x, layout[1].1.x);
+        assert_eq!(layout[0].1.width, layout[1].1.width);
+        assert_eq!(layout[0].1.width, 1000);
+        assert_eq!(layout[0].1.height + layout[1].1.height, 800);
+
+        // The explicit floating-state API must use the same insertion policy.
+        s.set_floating(2, true).unwrap();
+        s.set_floating(2, false).unwrap();
+        let layout = s.layout();
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout[0].1.x, layout[1].1.x);
+        assert_eq!(layout[0].1.width, layout[1].1.width);
+        assert_eq!(layout[0].1.width, 1000);
+        assert_eq!(layout[0].1.height + layout[1].1.height, 800);
+    }
+
+    #[test]
+    fn stacked_split_is_used_for_cross_workspace_transfers() {
+        let mut s = session();
+        s.set_split_orientation(Orientation::Vertical);
+        s.manage(1, "source").unwrap();
+        s.switch_workspace(2);
+        s.manage(2, "target").unwrap();
+
+        s.move_window_to_workspace(1, 2).unwrap();
+
+        let layout = s.layout();
+        assert_eq!(layout.len(), 2);
+        assert_eq!(layout[0].1.x, layout[1].1.x);
+        assert_eq!(layout[0].1.width, layout[1].1.width);
+        assert_eq!(layout[0].1.width, 1000);
+        assert_eq!(layout[0].1.height + layout[1].1.height, 800);
+    }
+
+    #[test]
+    fn changing_the_split_policy_does_not_retile_existing_windows() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        let before = s.layout();
+
+        s.set_split_orientation(Orientation::Vertical);
+        assert_eq!(s.layout(), before);
+
+        s.manage(3, "c").unwrap();
+        assert_eq!(s.layout()[2], (3, Rect::new(500, 400, 500, 400)));
     }
 
     #[test]
@@ -1719,6 +1860,54 @@ mod tests {
     }
 
     #[test]
+    fn failed_cross_workspace_transfer_is_atomic() {
+        let mut s = session();
+        s.manage(1, "source").unwrap();
+
+        s.switch_workspace(2);
+        s.manage(2, "target-a").unwrap();
+        s.manage(3, "target-b").unwrap();
+        // The target already has two panes and only two pixels of width, so
+        // another side-by-side insertion cannot fit.
+        s.set_workspace_screen(2, Rect::new(0, 0, 2, 1));
+        s.switch_workspace(1);
+
+        let source_layout = s.layout();
+        let target_layout = s.workspace(2).expect("target workspace").layout();
+        let error = s.move_window_to_workspace(1, 2).unwrap_err();
+        assert!(matches!(error, CoreError::ScreenFull));
+
+        // A failed transfer leaves the source registry, source tree, target
+        // workspace, and global mapping exactly as they were.
+        assert_eq!(s.managed_ids_on_workspace(1), vec![1]);
+        assert_eq!(s.managed_ids_on_workspace(2), vec![2, 3]);
+        assert_eq!(s.window_workspace(1), Some(1));
+        assert_eq!(s.layout(), source_layout);
+        assert_eq!(
+            s.workspace(2).expect("target workspace").layout(),
+            target_layout
+        );
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn moving_the_focused_window_leaves_the_source_focused_on_a_survivor() {
+        let mut s = session();
+        s.manage(1, "source-a").unwrap();
+        s.manage(2, "source-b").unwrap();
+        assert_eq!(s.focused(), Some(2));
+
+        s.move_window_to_workspace(2, 2).unwrap();
+
+        assert_eq!(s.focused(), Some(1));
+        assert_eq!(s.workspace(1).expect("source workspace").focused(), Some(1));
+        assert_eq!(s.workspace(2).expect("target workspace").focused(), Some(2));
+        assert_eq!(s.window_workspace(1), Some(1));
+        assert_eq!(s.window_workspace(2), Some(2));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
     fn fullscreen_over_tiled() {
         let mut s = session();
         s.manage(1, "a").unwrap();
@@ -1935,16 +2124,18 @@ mod tests {
     }
 
     #[test]
-    fn next_orientation_tracked_per_workspace() {
+    fn split_orientation_is_applied_to_every_workspace() {
         let mut s = session();
-        s.manage(1, "a").unwrap(); // ws1: next = Horizontal
+        s.manage(1, "a").unwrap();
         s.switch_workspace(2);
-        s.manage(2, "b").unwrap(); // ws2: next = Horizontal
-        s.switch_workspace(1);
-        s.manage(3, "c").unwrap(); // ws1: next = Vertical
+        s.manage(2, "b").unwrap();
 
-        assert_eq!(s.next_orientation(1), Orientation::Vertical);
+        assert_eq!(s.next_orientation(1), Orientation::Horizontal);
         assert_eq!(s.next_orientation(2), Orientation::Horizontal);
+
+        s.set_split_orientation(Orientation::Vertical);
+        assert_eq!(s.next_orientation(1), Orientation::Vertical);
+        assert_eq!(s.next_orientation(2), Orientation::Vertical);
         assert_eq!(s.current_next_orientation(), Orientation::Vertical);
     }
 

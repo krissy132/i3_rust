@@ -205,8 +205,8 @@ impl Tree {
         if self.find_node(window).is_some() {
             return Err(CoreError::DuplicateWindow(window));
         }
-        let leaf = self.alloc(Node::Leaf { window });
         let Some(root) = self.root else {
+            let leaf = self.alloc(Node::Leaf { window });
             self.root = Some(leaf);
             self.focused = Some(window);
             return Ok(());
@@ -218,6 +218,7 @@ impl Tree {
             Some(f) => f,
             None => {
                 // No focused window: split the root.
+                let leaf = self.alloc(Node::Leaf { window });
                 self.root = Some(self.alloc(Node::Split {
                     orientation,
                     percent: 0.5,
@@ -231,7 +232,9 @@ impl Tree {
         let focus_node = self.find_node(focused).ok_or(CoreError::NoFocus)?;
 
         // Find a node with room to host the new window: the focused leaf if it
-        // is large enough, otherwise the first ancestor that can.
+        // is large enough, otherwise the first ancestor that can. Resolve all
+        // fallible paths before allocating the new leaf so a failed insertion
+        // cannot leave an unreachable node behind.
         let host = self
             .find_host(focus_node, orientation)
             .ok_or(CoreError::NoFocus)?;
@@ -240,6 +243,7 @@ impl Tree {
             // Split the focused leaf in place.
             if root == focus_node {
                 // Focus is the root leaf: the split becomes the new root.
+                let leaf = self.alloc(Node::Leaf { window });
                 self.root = Some(self.alloc(Node::Split {
                     orientation,
                     percent: 0.5,
@@ -248,19 +252,30 @@ impl Tree {
                 }));
             } else {
                 let parent = self.parent_of(focus_node).ok_or(CoreError::NoFocus)?;
+                let leaf = self.alloc(Node::Leaf { window });
                 let new_split = self.alloc(Node::Split {
                     orientation,
                     percent: 0.5,
                     first: focus_node,
                     second: leaf,
                 });
-                self.replace_slot(parent, focus_node, new_split)?;
+                if let Err(err) = self.replace_slot(parent, focus_node, new_split) {
+                    // `replace_slot` leaves the old slot untouched on error,
+                    // so releasing both new nodes restores the exact tree.
+                    self.dealloc(new_split);
+                    self.dealloc(leaf);
+                    return Err(err);
+                }
             }
         } else {
             // The focused leaf is too small: restructure the host ancestor so
             // its existing content is wrapped and the new window takes the
             // other slot.
-            self.restructure_host(host, orientation, leaf)?;
+            let leaf = self.alloc(Node::Leaf { window });
+            if let Err(err) = self.restructure_host(host, orientation, leaf) {
+                self.dealloc(leaf);
+                return Err(err);
+            }
         }
         self.focused = Some(window);
         Ok(())
@@ -421,17 +436,19 @@ impl Tree {
             // content; the screen area is exhausted.
             return Err(CoreError::ScreenFull);
         }
+        // Resolve the final percentage before allocating the wrapper. Once the
+        // wrapper exists, this operation cannot fail and leave it orphaned.
+        let new_percent = if split_first_extent(extent, 0.5) >= needed {
+            0.5
+        } else {
+            min_percent_for_first(extent, needed).ok_or(CoreError::ScreenFull)?
+        };
         let wrap = self.alloc(Node::Split {
             orientation: o_a,
             percent: wrap_percent,
             first,
             second,
         });
-        let new_percent = if split_first_extent(extent, 0.5) >= needed {
-            0.5
-        } else {
-            min_percent_for_first(extent, needed).ok_or(CoreError::ScreenFull)?
-        };
         self.nodes[host as usize] = Some(Node::Split {
             orientation,
             percent: new_percent,

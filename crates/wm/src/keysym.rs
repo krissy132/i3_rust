@@ -667,6 +667,7 @@ mod tests {
 
         let config = Config {
             terminal: Default::default(),
+            layout: Default::default(),
             keybindings: vec![
                 Keybinding {
                     keys: "Mod4+q".to_owned(),

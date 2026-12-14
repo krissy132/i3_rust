@@ -22,6 +22,9 @@ pub use fallback::{
 pub use keys::KeyCombination;
 pub use keysym::lookup as lookup_keysym;
 pub use keysym::{UnresolvableKey, unresolvable_keys};
-pub use model::{Action, Config, Direction, Keybinding, Modifier, Terminal};
+pub use model::{
+    Action, Config, Direction, Keybinding, LayoutConfig, Modifier, MovementAxes, SplitMode,
+    Terminal,
+};
 pub use parse::{load, load_str};
 pub use validate::{MAX_BAR_HEIGHT, MAX_WORKSPACE, validate, validate_with_key_names};

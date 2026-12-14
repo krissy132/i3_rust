@@ -44,7 +44,7 @@ use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, PersistedStateV3, Persister, STATE_VERSION};
-use crate::session::{Session, Struts, core_direction};
+use crate::session::{Session, Struts, core_direction, split_orientation};
 use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
 /// `WM_DELETE_WINDOW` protocol atom name (close request from a client).
@@ -545,7 +545,17 @@ impl X11Backend {
             .reload_signal
             .as_ref()
             .map_or(0, |signal| signal.generation());
+        self.apply_layout_policy();
         self.refresh_key_grabs();
+    }
+
+    /// Apply the configured split policy to the live session.
+    ///
+    /// Existing trees keep their structure; only future tiled insertions use
+    /// the new orientation.
+    fn apply_layout_policy(&mut self) {
+        let orientation = split_orientation(self.config.layout.split);
+        self.sess().set_split_orientation(orientation);
     }
 
     /// Lock the shared session, recovering from a poisoned lock.
@@ -829,6 +839,10 @@ impl X11Backend {
             Some(session) => session,
             None => Session::new(screen),
         };
+        // Adoption may replace the session with a restored one, so reapply the
+        // active config's split policy before any newly discovered window is
+        // inserted.
+        session.set_split_orientation(split_orientation(self.config.layout.split));
         let workspace_numbers = session.workspace_numbers();
         tracing::debug!(?workspace_numbers, "restored session workspace numbers");
         for ws_num in &workspace_numbers {
@@ -1768,17 +1782,16 @@ impl X11Backend {
         let Some(signal) = self.reload_signal.as_ref() else {
             return;
         };
-        let generation = signal.generation();
-        if generation == self.seen_generation {
+        let Some((generation, config)) = signal.snapshot_if_changed(self.seen_generation) else {
             return;
-        }
+        };
         self.seen_generation = generation;
-        let config = signal.config();
         tracing::info!(
             generation,
             "applying a reloaded config and re-grabbing its keys"
         );
         self.config = config;
+        self.apply_layout_policy();
         self.refresh_key_grabs();
     }
 
@@ -2623,9 +2636,18 @@ impl X11Backend {
     fn run_action(&mut self, action: &Action) {
         match action {
             Action::Spawn { command } | Action::Exec { command } => self.spawn_command(command),
-            Action::Focus { direction } => self.focus_direction(core_direction(*direction)),
-            Action::Move { direction } => self.move_window(core_direction(*direction)),
-            Action::Resize { direction } => self.resize_window(core_direction(*direction)),
+            Action::Focus { direction } => {
+                let direction = self.config.layout.movement_axes.map_direction(*direction);
+                self.focus_direction(core_direction(direction));
+            }
+            Action::Move { direction } => {
+                let direction = self.config.layout.movement_axes.map_direction(*direction);
+                self.move_window(core_direction(direction));
+            }
+            Action::Resize { direction } => {
+                let direction = self.config.layout.movement_axes.map_direction(*direction);
+                self.resize_window(core_direction(direction));
+            }
             Action::Kill => self.kill_focused_window(),
             Action::Reload => self.reload_config(),
             Action::Workspace { number } => self.switch_workspace(*number),

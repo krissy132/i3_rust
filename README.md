@@ -98,6 +98,10 @@ The config file lives at `~/.config/i3neu/config.toml` (XDG):
 [terminal]
 command = "alacritty"
 
+[layout]
+split = "side_by_side"   # default; or "stacked"
+movement_axes = "normal" # default; or "swapped"
+
 [[keybinding]]
 keys = "Mod4+Return"
 action = { type = "spawn", command = "alacritty" }
@@ -122,6 +126,27 @@ produce (a typo such as `Mod4+Retrun`), because the CLI and the grab path share
 one key-name → keysym table. A name that passes the check can always be grabbed
 — the WM reads the key codes from the X server's keyboard mapping at runtime, so
 nothing is hard-coded for one layout.
+
+### Layout and movement
+
+The optional `[layout]` section controls how newly tiled windows are split and
+how directional actions are interpreted:
+
+```toml
+[layout]
+split = "side_by_side"   # default; "stacked" is the alternative
+movement_axes = "normal" # default; "swapped" mirrors the two axes
+```
+
+`side_by_side` places new tiled windows next to each other; `stacked` places
+them above each other. The policy affects future tiled insertions, including a
+floating window that becomes tiled again and a tiled window transferred to
+another workspace. Reloading the config never rearranges or re-tiles existing
+windows.
+
+`movement_axes = "swapped"` maps Up → Left, Down → Right, Left → Up and Right
+→ Down. The mapped direction is used consistently by `focus`, `move` and
+`resize` actions.
 
 ### Status bar
 
@@ -157,7 +182,11 @@ config = { show_percentage = true, show_icon = true, low_threshold = 20, critica
 ```
 
 The bar reserves screen space with EWMH struts, so tiled windows never end up
-under it, and the reservation follows multi-monitor layouts.
+under it, and the reservation follows multi-monitor layouts. A workspace-number
+change is picked up immediately from the root window's `_NET_CURRENT_DESKTOP`
+property event. Battery level and charging state use a dedicated 200 ms
+refresh cadence, keeping detection within the 250 ms bound independently of the
+bar's global `update_interval_ms`.
 
 ### Keybindings
 

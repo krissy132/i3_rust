@@ -7,9 +7,8 @@
 //! IPC client (see [`reload_from_disk`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use i3neu_config::Config;
 
@@ -28,30 +27,47 @@ use crate::session::Session;
 /// - the event loop compares the generation it last applied with the published
 ///   one and rebuilds the grabs when it differs.
 ///
-/// A counter instead of a mutex-protected "flag" keeps the hot event path
-/// lock-free, and a reload that arrives in the middle of an event burst simply
-/// applies at the next opportunity — no busy-wait, no polling of the config
-/// file.
+/// The generation and config are stored together so the event loop can read
+/// them as one atomic snapshot. Publishing the generation before the config
+/// would allow the loop to mark a new generation as seen while still reading
+/// the previous config, leaving the reload permanently unapplied.
 #[derive(Debug)]
 pub struct ReloadSignal {
+    state: Mutex<ReloadState>,
+}
+
+#[derive(Debug)]
+struct ReloadState {
     /// Number of successful reloads published so far.
-    generation: AtomicU64,
+    generation: u64,
     /// The config that is currently in force.
-    config: Mutex<Config>,
+    config: Config,
 }
 
 impl ReloadSignal {
     /// A signal that starts out publishing `config` as the active one.
     pub fn new(config: Config) -> Self {
         Self {
-            generation: AtomicU64::new(0),
-            config: Mutex::new(config),
+            state: Mutex::new(ReloadState {
+                generation: 0,
+                config,
+            }),
         }
+    }
+
+    /// Access the state, recovering from a poisoned lock.
+    ///
+    /// A panic elsewhere must never wedge the WM. The state contains only
+    /// plain data, so it remains safe to use after poison recovery.
+    fn state(&self) -> MutexGuard<'_, ReloadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The generation of the config that is currently in force.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.state().generation
     }
 
     /// Publish `config` as the new active config; returns the new generation.
@@ -59,21 +75,35 @@ impl ReloadSignal {
     /// Callers must have parsed *and validated* the config first: a published
     /// config is what the event loop grabs keys for.
     pub fn publish(&self, config: Config) -> u64 {
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        match self.config.lock() {
-            Ok(mut guard) => *guard = config,
-            // A poisoned lock means some other thread panicked while holding
-            // it; the config data is a plain `Config`, so it stays usable.
-            Err(poisoned) => *poisoned.into_inner() = config,
-        }
-        generation
+        let mut state = self.state();
+        state.config = config;
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
     }
 
     /// A copy of the config that is currently in force.
     pub fn config(&self) -> Config {
-        match self.config.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+        self.state().config.clone()
+    }
+
+    /// Return the generation and config as one consistent snapshot.
+    pub fn snapshot(&self) -> (u64, Config) {
+        let state = self.state();
+        (state.generation, state.config.clone())
+    }
+
+    /// Return a new generation and its config only when it differs from
+    /// `seen_generation`.
+    ///
+    /// The event loop calls this for every wake-up, so the unchanged path must
+    /// not clone the complete config. The generation and config are read under
+    /// one lock and therefore always belong to the same publication.
+    pub fn snapshot_if_changed(&self, seen_generation: u64) -> Option<(u64, Config)> {
+        let state = self.state();
+        if state.generation == seen_generation {
+            None
+        } else {
+            Some((state.generation, state.config.clone()))
         }
     }
 }
@@ -382,6 +412,22 @@ mod tests {
         assert_eq!(state.active_config().terminal.command, "v2");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_reload_snapshot_pairs_the_generation_with_its_config() {
+        let signal = ReloadSignal::new(i3neu_config::default_config());
+        let mut config = i3neu_config::default_config();
+        config.terminal.command = "published".to_string();
+
+        let generation = signal.publish(config);
+        let (snapshot_generation, snapshot_config) = signal
+            .snapshot_if_changed(generation - 1)
+            .expect("a new generation must be visible");
+
+        assert_eq!(snapshot_generation, generation);
+        assert_eq!(snapshot_config.terminal.command, "published");
+        assert!(signal.snapshot_if_changed(generation).is_none());
     }
 
     #[test]

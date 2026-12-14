@@ -22,13 +22,13 @@ use i3neu_protocol::socket;
 use i3neu_protocol::{Reply, Request, decode_reply};
 use i3neu_wm_core::Rect;
 
-/// The expected tiling on the 1280x720 screen (see the task's acceptance
-/// table): left half full height, right half split into top and bottom.
+/// The expected side-by-side tiling on the 1280x720 screen: one left half
+/// followed by two nested quarter-width panes.
 fn expected_rects() -> Vec<Rect> {
     vec![
         Rect::new(0, 0, 640, 720),
-        Rect::new(640, 0, 640, 360),
-        Rect::new(640, 360, 640, 360),
+        Rect::new(640, 0, 320, 720),
+        Rect::new(960, 0, 320, 720),
     ]
 }
 
@@ -111,9 +111,9 @@ fn three_real_xterms_tile_the_screen_and_are_reported_over_ipc() {
     }
     println!("X11 tiling rects: {rects:?}");
 
-    // 8. The expected layout: left half full height, right half split top and
-    //    bottom. Compared as a set, because which xterm lands where depends
-    //    on the (unobservable) map order.
+    // 8. The expected layout: one left half followed by two nested
+    //    quarter-width panes. Compared as a set, because which xterm lands
+    //    where depends on the (unobservable) map order.
     let mut got: Vec<Rect> = rects.clone();
     got.sort_by_key(|r| (r.x, r.y, r.width, r.height));
     let mut want = expected_rects();

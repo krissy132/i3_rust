@@ -1,8 +1,8 @@
 //! Integration and property tests for the config crate.
 
 use i3neu_config::{
-    Action, Config, Direction, Keybinding, Terminal, load_str, model::BarConfig, save_atomic,
-    validate,
+    Action, Config, Direction, Keybinding, LayoutConfig, MovementAxes, SplitMode, Terminal,
+    load_str, model::BarConfig, save_atomic, validate,
 };
 use proptest::prelude::*;
 
@@ -10,6 +10,10 @@ fn sample_config() -> Config {
     Config {
         terminal: Terminal {
             command: "alacritty".to_string(),
+        },
+        layout: LayoutConfig {
+            split: SplitMode::Stacked,
+            movement_axes: MovementAxes::Swapped,
         },
         keybindings: vec![
             Keybinding {
@@ -70,11 +74,17 @@ proptest! {
 fn any_config() -> impl Strategy<Value = Config> {
     (
         "[a-z]{1,8}", // terminal command
+        prop_oneof![Just(SplitMode::SideBySide), Just(SplitMode::Stacked)],
+        prop_oneof![Just(MovementAxes::Normal), Just(MovementAxes::Swapped)],
         prop::collection::vec(any_keybinding(), 0..5),
     )
-        .prop_map(|(cmd, bindings)| {
+        .prop_map(|(cmd, split, movement_axes, bindings)| {
             let mut config = Config {
                 terminal: Terminal { command: cmd },
+                layout: LayoutConfig {
+                    split,
+                    movement_axes,
+                },
                 keybindings: bindings,
                 bar: Some(BarConfig::default()),
             };
@@ -126,6 +136,10 @@ fn full_example_parses_and_validates() {
 [terminal]
 command = "alacritty"
 
+[layout]
+split = "stacked"
+movement_axes = "swapped"
+
 [[keybinding]]
 keys = "Mod4+Return"
 action = { type = "spawn", command = "alacritty" }
@@ -160,6 +174,8 @@ action = { type = "reload" }
 "#;
     let config = load_str(text).expect("example config must be valid");
     assert_eq!(config.keybindings.len(), 8);
+    assert_eq!(config.layout.split, SplitMode::Stacked);
+    assert_eq!(config.layout.movement_axes, MovementAxes::Swapped);
     assert!(validate(&config).is_ok());
 }
 

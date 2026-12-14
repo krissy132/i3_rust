@@ -131,6 +131,30 @@ fn duplicate_window_is_rejected() {
     check_tree(&t).unwrap();
 }
 
+#[test]
+fn failed_insert_leaves_the_tree_unchanged() {
+    // Two horizontal panes leave only one pixel of height. A vertical split
+    // cannot fit a third pane, so insertion must fail without allocating an
+    // unreachable leaf or changing focus, structure, or geometry.
+    let mut t = Tree::with_screen(Rect::new(0, 0, 2, 1));
+    t.insert_window(w(1), Orientation::Horizontal).unwrap();
+    t.insert_window(w(2), Orientation::Horizontal).unwrap();
+
+    let nodes_before = t.node_count();
+    let windows_before = t.windows();
+    let rects_before = t.rects();
+    let focus_before = t.focused_window();
+
+    let err = t.insert_window(w(3), Orientation::Vertical).unwrap_err();
+    assert!(matches!(err, CoreError::ScreenFull));
+
+    assert_eq!(t.node_count(), nodes_before);
+    assert_eq!(t.windows(), windows_before);
+    assert_eq!(t.rects(), rects_before);
+    assert_eq!(t.focused_window(), focus_before);
+    check_tree(&t).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Focus
 // ---------------------------------------------------------------------------

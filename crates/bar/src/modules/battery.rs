@@ -1,12 +1,19 @@
 //! Battery module for the status bar.
 
-use anyhow::{Context, Result};
-use std::collections::HashMap;
+use anyhow::Result;
 use std::fs;
 use std::path::Path;
-use toml::Value;
+use std::time::Duration;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
+
+/// Battery state is checked at most every 200 milliseconds.
+///
+/// This is deliberately independent of the bar's global interval: the clock
+/// and workspace labels do not need quarter-second polling, while a charge or
+/// charging-state transition does. The 50 ms margin below the 250 ms
+/// detection bound leaves room for the bar loop's scheduling jitter.
+pub const BATTERY_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Battery module displaying charge level and status.
 pub struct BatteryModule {
@@ -15,8 +22,6 @@ pub struct BatteryModule {
     low_threshold: u8,
     critical_threshold: u8,
     bat_path: Option<String>,
-    last_update: std::time::Instant,
-    cached_output: Option<ModuleOutput>,
 }
 
 impl BatteryModule {
@@ -53,8 +58,6 @@ impl BatteryModule {
             low_threshold,
             critical_threshold,
             bat_path,
-            last_update: std::time::Instant::now(),
-            cached_output: None,
         }
     }
 
@@ -200,14 +203,11 @@ impl Module for BatteryModule {
         "battery"
     }
 
-    fn update(&mut self, _ctx: &ModuleContext) -> Result<ModuleOutput> {
-        // Cache for 10 seconds to avoid excessive sysfs reads
-        if let Some(cached) = &self.cached_output {
-            if self.last_update.elapsed().as_secs() < 10 {
-                return Ok(cached.clone());
-            }
-        }
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(BATTERY_REFRESH_INTERVAL)
+    }
 
+    fn update(&mut self, _ctx: &ModuleContext) -> Result<ModuleOutput> {
         let output = if let Some(info) = self.get_battery_info() {
             let mut parts = Vec::new();
 
@@ -260,8 +260,73 @@ impl Module for BatteryModule {
             }
         };
 
-        self.cached_output = Some(output.clone());
-        self.last_update = std::time::Instant::now();
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use toml::Value;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture() -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("i3neu-battery-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("create battery fixture directory");
+        fs::write(path.join("capacity"), "42\n").expect("write battery capacity");
+        path
+    }
+
+    fn module(path: &Path) -> BatteryModule {
+        let mut config = HashMap::new();
+        config.insert(
+            "bat_path".to_string(),
+            Value::String(path.to_string_lossy().into_owned()),
+        );
+        BatteryModule::new(&crate::config::ModuleConfig {
+            name: "battery".to_string(),
+            enabled: true,
+            config,
+        })
+    }
+
+    #[test]
+    fn charging_state_is_re_read_without_a_long_cache() {
+        let path = fixture();
+        fs::write(path.join("status"), "Charging\n").expect("write charging status");
+
+        let module = module(&path);
+        let charging = module
+            .get_battery_info()
+            .expect("battery fixture must be readable");
+        assert_eq!(charging.percentage, 42);
+        assert_eq!(charging.status, "Charging");
+        assert!(charging.charging);
+
+        fs::write(path.join("status"), "Discharging\n").expect("write discharging status");
+        let discharging = module
+            .get_battery_info()
+            .expect("battery fixture must remain readable");
+        assert_eq!(discharging.status, "Discharging");
+        assert!(!discharging.charging);
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn battery_uses_a_dedicated_cadence_within_the_detection_bound() {
+        let path = fixture();
+        fs::write(path.join("status"), "Full\n").expect("write battery status");
+        let module = module(&path);
+        assert_eq!(module.refresh_interval(), Some(BATTERY_REFRESH_INTERVAL));
+        assert_eq!(BATTERY_REFRESH_INTERVAL, Duration::from_millis(200));
+        assert!(BATTERY_REFRESH_INTERVAL <= Duration::from_millis(250));
+        let _ = fs::remove_dir_all(path);
     }
 }
