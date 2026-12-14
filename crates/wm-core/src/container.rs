@@ -917,17 +917,34 @@ impl ContainerTree {
             if !middle.is_container() || middle.children.len() != 1 {
                 continue;
             }
-            let parent = self.parent_of(index as NodeId)?;
-            let parent_axis = self.node(parent)?.layout.orientation()?;
-            let middle_axis = middle.layout.orientation()?;
+            let node = index as NodeId;
+            // Every missing prerequisite only disqualifies this candidate.
+            // In particular, a root has no parent but must not hide a valid
+            // redundant chain elsewhere in the tree.
+            let Some(parent) = self.parent_of(node) else {
+                continue;
+            };
+            let Some(parent_axis) = self
+                .node(parent)
+                .and_then(|model| model.layout.orientation())
+            else {
+                continue;
+            };
+            let Some(middle_axis) = middle.layout.orientation() else {
+                continue;
+            };
             let inner = middle.children[0];
-            let inner_model = self.node(inner)?;
+            let Some(inner_model) = self.node(inner) else {
+                continue;
+            };
             if !inner_model.is_container() {
                 continue;
             }
-            let inner_axis = inner_model.layout.orientation()?;
+            let Some(inner_axis) = inner_model.layout.orientation() else {
+                continue;
+            };
             if middle_axis != inner_axis && parent_axis == inner_axis {
-                return Some((index as NodeId, inner, parent));
+                return Some((node, inner, parent));
             }
         }
         None

@@ -197,3 +197,87 @@ fn dangling_child_and_duplicate_client_are_rejected() {
         Err(ContainerSnapshotError::DuplicateWindow(WindowId(7)))
     ));
 }
+
+#[test]
+fn nested_roundtrip_preserves_geometry_mru_layouts_shares_and_container_focus() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(WindowId(10), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(WindowId(20), Orientation::Horizontal)
+        .unwrap();
+    tree.focus_node(first).unwrap();
+    let nested = tree.split(first, Orientation::Vertical).unwrap();
+    let third = tree
+        .open_window(WindowId(30), Orientation::Vertical)
+        .unwrap();
+    tree.set_layout(root, Layout::Stacked).unwrap();
+    tree.set_layout(nested, Layout::Tabbed).unwrap();
+
+    // Add a third root child, then focus the nested container. Both MRU
+    // orders now differ from their corresponding geometric orders.
+    tree.focus_node(root).unwrap();
+    let fourth = tree
+        .open_window(WindowId(40), Orientation::Horizontal)
+        .unwrap();
+    tree.focus_node(nested).unwrap();
+    assert_eq!(
+        tree.node(root).unwrap().children,
+        vec![nested, second, fourth]
+    );
+    assert_eq!(
+        tree.node(root).unwrap().focus_order,
+        vec![nested, fourth, second]
+    );
+    assert_eq!(tree.node(nested).unwrap().children, vec![first, third]);
+    assert_eq!(tree.node(nested).unwrap().focus_order, vec![third, first]);
+    let snapshot = tree.container_snapshot();
+
+    let restored = ContainerTree::from_container_snapshot(&snapshot, SCREEN).unwrap();
+
+    // Canonical snapshots compare geometric order, every MRU vector, layout
+    // kind, focused node and all parent-relative percentages at once.
+    assert_eq!(restored.container_snapshot(), snapshot);
+    assert_eq!(
+        restored.windows(),
+        vec![WindowId(10), WindowId(30), WindowId(20), WindowId(40)]
+    );
+    assert_eq!(restored.focused_window(), Some(WindowId(30)));
+    assert_eq!(restored.screen(), SCREEN);
+    restored.check_invariants().unwrap();
+}
+
+#[test]
+fn invalid_snapshots_are_rejected_during_restore_without_panicking() {
+    let wrong_version = ContainerTreeSnapshot {
+        version: CONTAINER_SNAPSHOT_VERSION + 1,
+        ..ContainerTreeSnapshot::empty()
+    };
+    let focus_without_root = ContainerTreeSnapshot {
+        focused: Some(7),
+        ..ContainerTreeSnapshot::empty()
+    };
+    let cycle = ContainerTreeSnapshot {
+        version: CONTAINER_SNAPSHOT_VERSION,
+        nodes: vec![ContainerSnapshotNode::Container {
+            layout: Layout::SplitHorizontal,
+            children: vec![0],
+            focus_order: vec![0],
+            percent: 1.0,
+        }],
+        root: Some(0),
+        focused: Some(0),
+    };
+
+    for snapshot in [wrong_version, focus_without_root, cycle] {
+        let result =
+            std::panic::catch_unwind(|| ContainerTree::from_container_snapshot(&snapshot, SCREEN));
+        assert!(result.is_ok(), "restoring an invalid snapshot panicked");
+        assert!(
+            result.unwrap().is_err(),
+            "an invalid snapshot was accepted during restore"
+        );
+    }
+}

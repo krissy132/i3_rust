@@ -128,7 +128,7 @@ fn render_node(
 
     if model.is_leaf() {
         let content = if root {
-            inset(area, metrics.outer_gap)
+            inset(area, metrics.outer_gap)?
         } else {
             area
         };
@@ -137,14 +137,14 @@ fn render_node(
         };
         frame
             .window_rects
-            .insert(window, inset(content, metrics.frame_width));
+            .insert(window, inset(content, metrics.frame_width)?);
         return Ok(());
     }
 
     let children = model.children.clone();
     let layout = model.layout;
     let content = if root {
-        inset(area, metrics.outer_gap)
+        inset(area, metrics.outer_gap)?
     } else {
         area
     };
@@ -427,13 +427,17 @@ pub(crate) fn directional_score(source: Rect, target: Rect, direction: Direction
     in_direction.then_some(primary * 1000 + secondary)
 }
 
-fn inset(rect: Rect, amount: u32) -> Rect {
-    Rect::new(
+fn inset(rect: Rect, amount: u32) -> Result<Rect, LayoutError> {
+    let consumed = amount.checked_mul(2).ok_or(LayoutError::AreaTooSmall)?;
+    if rect.width <= consumed || rect.height <= consumed {
+        return Err(LayoutError::AreaTooSmall);
+    }
+    Ok(Rect::new(
         rect.x.saturating_add(amount as i32),
         rect.y.saturating_add(amount as i32),
-        rect.width.saturating_sub(amount.saturating_mul(2)),
-        rect.height.saturating_sub(amount.saturating_mul(2)),
-    )
+        rect.width - consumed,
+        rect.height - consumed,
+    ))
 }
 
 #[cfg(test)]

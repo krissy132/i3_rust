@@ -1,6 +1,9 @@
 //! Behavioral tests for the n-ary container tree and pure layout frame.
 
-use i3neu_wm_core::{ContainerTree, Direction, Layout, LayoutMetrics, Orientation, Rect, WindowId};
+use i3neu_wm_core::{
+    ContainerError, ContainerTree, Direction, Layout, LayoutError, LayoutMetrics,
+    MIN_CHILD_PERCENT, NodeId, Orientation, Rect, WindowId,
+};
 
 const SCREEN: Rect = Rect::new(0, 0, 1000, 800);
 
@@ -355,4 +358,409 @@ fn overlay_layout_raises_the_focused_client() {
     assert_eq!(frame.stacking_order, vec![window(2), window(1)]);
     assert!(frame.is_topmost(window(1)));
     assert_eq!(frame.window_rect(window(1)), frame.window_rect(window(2)));
+}
+
+#[test]
+fn root_candidate_does_not_hide_a_nested_redundant_chain() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Vertical).unwrap();
+    let root_inner = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    // The root is a single-child split without a parent. It must be skipped,
+    // not terminate the search before this nested chain is examined.
+    tree.focus_node(first).unwrap();
+    let middle = tree.split(first, Orientation::Vertical).unwrap();
+    let inner = tree.split(first, Orientation::Horizontal).unwrap();
+    assert_eq!(tree.node(root).unwrap().children, vec![root_inner]);
+    assert_eq!(tree.node(middle).unwrap().children, vec![inner]);
+    let before = tree.node_count();
+
+    tree.flatten_redundant_splits().unwrap();
+
+    assert_eq!(tree.node_count(), before - 2);
+    assert!(tree.node(root).is_some());
+    assert_eq!(tree.node(root_inner).unwrap().children, vec![first, second]);
+    assert!(tree.node(middle).is_none());
+    assert!(tree.node(inner).is_none());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn all_redundant_split_chains_are_flattened() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    tree.focus_node(first).unwrap();
+    tree.split(first, Orientation::Vertical).unwrap();
+    tree.split(first, Orientation::Horizontal).unwrap();
+    tree.focus_node(second).unwrap();
+    tree.split(second, Orientation::Vertical).unwrap();
+    tree.split(second, Orientation::Horizontal).unwrap();
+    let before = tree.node_count();
+
+    tree.flatten_redundant_splits().unwrap();
+
+    assert_eq!(tree.node_count(), before - 4);
+    assert_eq!(tree.node(root).unwrap().children, vec![first, second]);
+    assert_eq!(tree.windows(), vec![window(1), window(2)]);
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn flattening_a_tree_without_redundant_chains_changes_nothing() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    tree.open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    tree.open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+    let before = tree.container_snapshot();
+
+    tree.flatten_redundant_splits().unwrap();
+
+    assert_eq!(tree.container_snapshot(), before);
+    assert_eq!(tree.node(root).unwrap().children.len(), 3);
+    tree.check_invariants().unwrap();
+}
+
+fn percentages(tree: &ContainerTree, parent: NodeId) -> Vec<f64> {
+    tree.node(parent)
+        .unwrap()
+        .children
+        .iter()
+        .map(|child| tree.node(*child).unwrap().percent)
+        .collect()
+}
+
+fn assert_valid_percentages(tree: &ContainerTree, parent: NodeId) {
+    let shares = percentages(tree, parent);
+    assert!(
+        shares.iter().all(|share| {
+            share.is_finite() && *share >= MIN_CHILD_PERCENT - 1e-9 && *share <= 1.0
+        })
+    );
+    assert!((shares.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn resize_grows_and_shrinks_a_window_and_preserves_shares() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    tree.resize_node(first, 0.15).unwrap();
+    assert!((tree.node(first).unwrap().percent - 0.65).abs() < 1e-9);
+    assert!((tree.node(second).unwrap().percent - 0.35).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+
+    tree.resize_node(first, -0.25).unwrap();
+    assert!((tree.node(first).unwrap().percent - 0.4).abs() < 1e-9);
+    assert!((tree.node(second).unwrap().percent - 0.6).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+}
+
+#[test]
+fn resize_distributes_the_opposite_delta_across_all_siblings() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let third = tree
+        .open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+
+    tree.resize_node(first, 0.15).unwrap();
+
+    assert!((tree.node(first).unwrap().percent - (1.0 / 3.0 + 0.15)).abs() < 1e-9);
+    let second_share = tree.node(second).unwrap().percent;
+    let third_share = tree.node(third).unwrap().percent;
+    assert!((second_share - third_share).abs() < 1e-9);
+    assert!((second_share - (2.0 / 3.0 - 0.15) / 2.0).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+}
+
+#[test]
+fn resize_honors_minimum_and_maximum_available_shares() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    tree.open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    tree.open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+
+    // Two siblings can just fit at the one-percent minimum.
+    tree.resize_node(first, 0.98 - 1.0 / 3.0).unwrap();
+    let shares = percentages(&tree, root);
+    assert!((shares[0] - 0.98).abs() < 1e-9);
+    assert!(
+        shares[1..]
+            .iter()
+            .all(|share| (*share - MIN_CHILD_PERCENT).abs() < 1e-9)
+    );
+    assert_valid_percentages(&tree, root);
+
+    // One more growth step would starve both siblings and must be atomic.
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.resize_node(first, 0.01),
+        Err(ContainerError::ShareTooSmall)
+    );
+    assert_eq!(tree.container_snapshot(), before);
+
+    // An arbitrarily large negative delta clamps the node to its minimum.
+    tree.resize_node(first, -100.0).unwrap();
+    assert!((tree.node(first).unwrap().percent - MIN_CHILD_PERCENT).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+}
+
+#[test]
+fn invalid_resize_operations_do_not_modify_the_tree() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    tree.open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let before = tree.container_snapshot();
+        assert!(tree.resize_node(first, delta).is_err());
+        assert_eq!(tree.container_snapshot(), before);
+    }
+
+    let before = tree.container_snapshot();
+    assert!(tree.resize_node(root, 0.1).is_err());
+    assert!(tree.resize_node(NodeId::MAX, 0.1).is_err());
+    assert_eq!(tree.container_snapshot(), before);
+
+    tree.set_layout(root, Layout::Tabbed).unwrap();
+    let before = tree.container_snapshot();
+    assert!(tree.resize_node(first, 0.1).is_err());
+    assert_eq!(tree.container_snapshot(), before);
+}
+
+#[test]
+fn single_window_layout_honors_gaps_and_frames() {
+    let mut tree = tree();
+    let root = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let metrics = LayoutMetrics {
+        outer_gap: 2,
+        frame_width: 3,
+        ..LayoutMetrics::NONE
+    };
+
+    let frame = tree
+        .render(root, Rect::new(10, 20, 100, 80), metrics)
+        .unwrap();
+
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(15, 25, 90, 70))
+    );
+}
+
+#[test]
+fn layout_accepts_an_area_that_leaves_exactly_one_pixel() {
+    let mut tree = tree();
+    let root = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let metrics = LayoutMetrics {
+        outer_gap: 1,
+        frame_width: 2,
+        ..LayoutMetrics::NONE
+    };
+
+    let frame = tree.render(root, Rect::new(10, 20, 7, 7), metrics).unwrap();
+
+    assert_eq!(frame.window_rect(window(1)), Some(Rect::new(13, 23, 1, 1)));
+}
+
+#[test]
+fn layout_rejects_every_area_consumed_by_gaps_or_frames() {
+    let mut tree = tree();
+    let root = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let with_outer_gap = |outer_gap| LayoutMetrics {
+        outer_gap,
+        ..LayoutMetrics::NONE
+    };
+    let with_frame = |frame_width| LayoutMetrics {
+        frame_width,
+        ..LayoutMetrics::NONE
+    };
+    let cases = [
+        ("zero width", Rect::new(0, 0, 0, 100), LayoutMetrics::NONE),
+        ("zero height", Rect::new(0, 0, 100, 0), LayoutMetrics::NONE),
+        ("area too small", Rect::new(0, 0, 2, 2), with_frame(1)),
+        (
+            "outer gap takes width",
+            Rect::new(0, 0, 4, 10),
+            with_outer_gap(2),
+        ),
+        (
+            "outer gap takes height",
+            Rect::new(0, 0, 10, 4),
+            with_outer_gap(2),
+        ),
+        (
+            "outer gap overflows",
+            Rect::new(0, 0, 100, 100),
+            with_outer_gap(u32::MAX),
+        ),
+        ("frame takes width", Rect::new(0, 0, 4, 10), with_frame(2)),
+        ("frame takes height", Rect::new(0, 0, 10, 4), with_frame(2)),
+        (
+            "frame overflows",
+            Rect::new(0, 0, 100, 100),
+            with_frame(u32::MAX),
+        ),
+    ];
+
+    for (name, area, metrics) in cases {
+        assert_eq!(
+            tree.render(root, area, metrics),
+            Err(LayoutError::AreaTooSmall),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn tabbed_layout_positions_tabs_windows_and_focus_correctly() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let third = tree
+        .open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+    tree.set_layout(root, Layout::Tabbed).unwrap();
+    tree.focus_node(first).unwrap();
+    let metrics = LayoutMetrics {
+        title_bar_size: 30,
+        ..LayoutMetrics::NONE
+    };
+    let area = Rect::new(0, 0, 900, 300);
+
+    let frame = tree.render(root, area, metrics).unwrap();
+    let client = Rect::new(0, 30, 900, 270);
+    for window in [window(1), window(2), window(3)] {
+        assert_eq!(frame.window_rect(window), Some(client));
+    }
+    assert_eq!(frame.decorations[&first].rect, Rect::new(0, 0, 300, 30));
+    assert_eq!(frame.decorations[&second].rect, Rect::new(300, 0, 300, 30));
+    assert_eq!(frame.decorations[&third].rect, Rect::new(600, 0, 300, 30));
+    assert!(frame.decorations[&first].focused);
+    assert!(!frame.decorations[&second].focused);
+    assert!(!frame.decorations[&third].focused);
+    assert_eq!(frame.stacking_order, vec![window(2), window(3), window(1)]);
+
+    tree.focus_node(second).unwrap();
+    let focused = tree.render(root, area, metrics).unwrap();
+    assert_eq!(focused.window_rects, frame.window_rects);
+    assert!(!focused.decorations[&first].focused);
+    assert!(focused.decorations[&second].focused);
+    assert_eq!(
+        focused.stacking_order,
+        vec![window(1), window(3), window(2)]
+    );
+}
+
+#[test]
+fn tabbed_layout_with_one_window_has_a_valid_decoration_and_client() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    tree.set_layout(root, Layout::Tabbed).unwrap();
+    let metrics = LayoutMetrics {
+        frame_width: 2,
+        title_bar_size: 10,
+        ..LayoutMetrics::NONE
+    };
+
+    let frame = tree.render(root, Rect::new(0, 0, 80, 60), metrics).unwrap();
+
+    assert_eq!(frame.decorations[&first].rect, Rect::new(0, 0, 80, 10));
+    assert!(frame.decorations[&first].focused);
+    assert_eq!(frame.window_rect(window(1)), Some(Rect::new(2, 12, 76, 46)));
+}
+
+#[test]
+fn tabbed_layout_handles_exact_and_insufficient_small_areas() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let third = tree
+        .open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+    tree.set_layout(root, Layout::Tabbed).unwrap();
+    let metrics = LayoutMetrics {
+        frame_width: 1,
+        title_bar_size: 1,
+        ..LayoutMetrics::NONE
+    };
+
+    let frame = tree.render(root, Rect::new(0, 0, 3, 4), metrics).unwrap();
+    for window in [window(1), window(2), window(3)] {
+        assert_eq!(frame.window_rect(window), Some(Rect::new(1, 2, 1, 1)));
+    }
+    for child in [first, second, third] {
+        assert_eq!(frame.decorations[&child].rect.width, 1);
+        assert_eq!(frame.decorations[&child].rect.height, 1);
+    }
+
+    // Three one-pixel tabs cannot fit into two pixels of width.
+    assert_eq!(
+        tree.render(root, Rect::new(0, 0, 2, 4), metrics),
+        Err(LayoutError::AreaTooSmall)
+    );
+    // The title bar and two frame rows would consume the whole height.
+    assert_eq!(
+        tree.render(root, Rect::new(0, 0, 3, 3), metrics),
+        Err(LayoutError::AreaTooSmall)
+    );
 }
