@@ -1,6 +1,6 @@
 [package]
 name = "i3neu-gui"
-description = "Simple egui-based config editor for the i3-rust window manager"
+description = "egui-based config editor for the i3-rust window manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +8,15 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+i3neu-config = { path = "../config" }
+i3neu-protocol = { path = "../protocol" }
+egui = { workspace = true }
+eframe = { workspace = true }
+serde_json = { workspace = true }
+image = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
