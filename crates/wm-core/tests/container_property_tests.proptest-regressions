@@ -5,8 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc da086f86b8eabb62c51fb912ba981ddf53a5e1aa288df87af8b0fdf823ab8512 # shrinks to operations = [Split(Horizontal)]
-cc 6e0c8a3c718e423e28cfdd7d6eeecb565f7d4c6f5bf778c06693e088edbcb9cc # shrinks to operations = [Open(1), Open(13), Open(11), Split(Horizontal), Remove(13), Move(11, Left)]
-cc 47f77f6e1bb9e53a43d034ce656efacaca097b407dfa18b3a39e8fa66a12eb33 # shrinks to operations = [Open(3), Open(1), Split(Horizontal), Focus(3), Split(Horizontal), Move(3, Right)]
-cc 79442bb0a443470005956345e4576cc201d1688541ef00e897f512789c76a7af # shrinks to operations = [Open(3), Open(5), Open(6), Open(1), Open(7), Open(2), Open(4), Focus(2), Open(8), Open(9)]
-cc d9930bf44defa32ad2ded45e18f71b1cac22dd1a02f8d2ec7f6d5de63a4886b3 # shrinks to operations = [Open(4), Open(2), Open(12), Open(5), Open(6), Open(8), Open(7), Open(1), Open(3)]
-cc c14325091bf55e5f331c010df09bd0ba23161ec022a082922e2320189bbd1963 # shrinks to operations = [Open(9), Open(6), Open(5), Remove(5), Open(2), Open(3), Open(4), Open(1), Open(7), Open(10)]

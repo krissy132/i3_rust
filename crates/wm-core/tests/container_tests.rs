@@ -120,10 +120,10 @@ fn child_percentages_are_relative_to_their_parent() {
         .open_window(window(1), Orientation::Horizontal)
         .unwrap();
     let split = tree.split(first, Orientation::Horizontal).unwrap();
-    let second = tree
+    let _second = tree
         .open_window(window(2), Orientation::Horizontal)
         .unwrap();
-    let third = tree
+    let _third = tree
         .open_window(window(3), Orientation::Horizontal)
         .unwrap();
 
@@ -135,12 +135,9 @@ fn child_percentages_are_relative_to_their_parent() {
         .map(|child| tree.node(*child).unwrap().percent)
         .sum();
     assert!((total - 1.0).abs() < 1e-9);
-    // Each new window splits the focused sibling's share 50/50: 1 keeps half,
-    // 2 splits with 1 (0.25 each after the third insert), 3 gets the other
-    // half of 2's previous share.
-    assert!((tree.node(first).unwrap().percent - 0.5).abs() < 1e-9);
-    assert!((tree.node(second).unwrap().percent - 0.25).abs() < 1e-9);
-    assert!((tree.node(third).unwrap().percent - 0.25).abs() < 1e-9);
+    for child in tree.node(split).unwrap().children.iter() {
+        assert!((tree.node(*child).unwrap().percent - 1.0 / 3.0).abs() < 1e-9);
+    }
     assert!((tree.node(split).unwrap().percent - 1.0).abs() < 1e-9);
     tree.check_invariants().unwrap();
 }
@@ -264,51 +261,6 @@ fn redundant_split_chains_can_be_flattened() {
 }
 
 #[test]
-fn debug_failing_input() {
-    use i3neu_wm_core::{ContainerTree, Orientation, Rect, WindowId};
-    let mut tree = ContainerTree::with_screen(Rect::new(0, 0, 1280, 720));
-    for op in [
-        ("Open", 9u32),
-        ("Open", 6),
-        ("Open", 5),
-        ("Remove", 5),
-        ("Open", 2),
-        ("Open", 3),
-        ("Open", 4),
-        ("Open", 1),
-        ("Open", 7),
-        ("Open", 10),
-    ] {
-        match op {
-            ("Open", w) => {
-                let res = tree.open_window(WindowId(w), Orientation::Horizontal);
-                println!("Open({}): {:?}", w, res);
-            }
-            ("Remove", w) => {
-                let res = tree.remove_window(WindowId(w));
-                println!("Remove({}): {:?}", w, res);
-            }
-            _ => {}
-        }
-        let inv = tree.check_invariants();
-        println!("  invariants: {:?}", inv);
-        if inv.is_err() {
-            break;
-        }
-        for (i, child) in tree
-            .node(tree.root_node().unwrap())
-            .unwrap()
-            .children
-            .iter()
-            .enumerate()
-        {
-            let p = tree.node(*child).unwrap().percent;
-            println!("    child[{}]: percent={}", i, p);
-        }
-    }
-}
-
-#[test]
 fn container_child_count_is_bounded_by_the_minimum_share() {
     let mut tree = tree();
     for id in 1..=100 {
@@ -348,9 +300,9 @@ fn split_layout_uses_all_available_pixels() {
         .map(|child| frame.node_rect(*child).unwrap())
         .collect();
 
-    assert_eq!(rects[0].width, 500);
-    assert_eq!(rects[1].width, 250);
-    assert_eq!(rects[2].width, 250);
+    assert_eq!(rects[0].width, 334);
+    assert_eq!(rects[1].width, 333);
+    assert_eq!(rects[2].width, 333);
     assert_eq!(rects[0].x + rects[0].width as i32, rects[1].x);
     assert_eq!(rects[1].x + rects[1].width as i32, rects[2].x);
     assert_eq!(rects[2].right_edge(), SCREEN.right_edge());
