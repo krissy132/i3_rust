@@ -13,7 +13,7 @@ use eframe::egui;
 use i3neu_config::Config;
 
 use crate::config_bridge::{
-    backup_path, default_config_path, reload_wm, save_config, ConfigBridgeError,
+    ConfigBridgeError, backup_path, default_config_path, reload_wm, save_config,
 };
 use crate::style::GuiStyle;
 
@@ -97,8 +97,7 @@ impl I3neuGuiApp {
     pub fn new() -> Self {
         let style = GuiStyle::default();
 
-        let config_path = default_config_path()
-            .unwrap_or_else(|| PathBuf::from("config.toml"));
+        let config_path = default_config_path().unwrap_or_else(|| PathBuf::from("config.toml"));
         let backup_path = backup_path(&config_path);
 
         // Load with fallback: user config → backup → built-in default.
@@ -140,10 +139,7 @@ impl I3neuGuiApp {
                             self.set_status(StatusKind::Success, "Saved and WM reloaded");
                         }
                         Err(ConfigBridgeError::WmNotRunning) => {
-                            self.set_status(
-                                StatusKind::Info,
-                                "Saved (no WM running to reload)",
-                            );
+                            self.set_status(StatusKind::Info, "Saved (no WM running to reload)");
                         }
                         Err(e) => {
                             self.set_status(
@@ -267,16 +263,13 @@ impl I3neuGuiApp {
         );
         ui.separator();
 
-        let num_bindings = self.config.keybindings.len();
-        for i in 0..num_bindings {
-            let binding = &self.config.keybindings[i];
-
+        for (i, binding) in self.config.keybindings.iter().enumerate() {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("{i}:"));
                     ui.monospace(&binding.keys);
                     ui.label("→");
-                    ui.label(format!("{}", action_label(&binding.action)));
+                    ui.label(action_label(&binding.action).to_string());
                 });
             });
         }
@@ -287,19 +280,17 @@ impl I3neuGuiApp {
             let mut new_keys = String::new();
             ui.text_edit_singleline(&mut new_keys);
             ui.label("→");
-            
+
             let mut new_command = String::new();
             ui.text_edit_singleline(&mut new_command);
-            
-            if ui.button("➕ Add").clicked() {
-                if !new_keys.is_empty() && !new_command.is_empty() {
-                    self.config.keybindings.push(i3neu_config::Keybinding {
-                        keys: new_keys,
-                        action: i3neu_config::Action::Spawn {
-                            command: new_command,
-                        },
-                    });
-                }
+
+            if ui.button("➕ Add").clicked() && !new_keys.is_empty() && !new_command.is_empty() {
+                self.config.keybindings.push(i3neu_config::Keybinding {
+                    keys: new_keys,
+                    action: i3neu_config::Action::Spawn {
+                        command: new_command,
+                    },
+                });
             }
         });
     }
@@ -327,11 +318,7 @@ impl I3neuGuiApp {
                 ui.label("Focused window border (hex):");
                 let mut fb = appearance.focus_border_color.clone().unwrap_or_default();
                 if ui.text_edit_singleline(&mut fb).changed() {
-                    appearance.focus_border_color = if fb.is_empty() {
-                        None
-                    } else {
-                        Some(fb)
-                    };
+                    appearance.focus_border_color = if fb.is_empty() { None } else { Some(fb) };
                 }
                 ui.end_row();
 
@@ -342,11 +329,7 @@ impl I3neuGuiApp {
                     .clone()
                     .unwrap_or_default();
                 if ui.text_edit_singleline(&mut ub).changed() {
-                    appearance.unfocused_border_color = if ub.is_empty() {
-                        None
-                    } else {
-                        Some(ub)
-                    };
+                    appearance.unfocused_border_color = if ub.is_empty() { None } else { Some(ub) };
                 }
                 ui.end_row();
 
@@ -354,11 +337,7 @@ impl I3neuGuiApp {
                 ui.label("Root background color (hex):");
                 let mut bc = appearance.background_color.clone().unwrap_or_default();
                 if ui.text_edit_singleline(&mut bc).changed() {
-                    appearance.background_color = if bc.is_empty() {
-                        None
-                    } else {
-                        Some(bc)
-                    };
+                    appearance.background_color = if bc.is_empty() { None } else { Some(bc) };
                 }
                 ui.end_row();
 
@@ -395,19 +374,24 @@ impl I3neuGuiApp {
                 i3neu_config::SplitMode::Stacked => "Stacked (vertical)",
             })
             .show_ui(ui, |ui| {
-                if ui.selectable_label(
-                    matches!(self.config.layout.split, i3neu_config::SplitMode::SideBySide),
-                    "Side by side (windows next to each other)",
-                )
-                .clicked()
+                if ui
+                    .selectable_label(
+                        matches!(
+                            self.config.layout.split,
+                            i3neu_config::SplitMode::SideBySide
+                        ),
+                        "Side by side (windows next to each other)",
+                    )
+                    .clicked()
                 {
                     self.config.layout.split = i3neu_config::SplitMode::SideBySide;
                 }
-                if ui.selectable_label(
-                    matches!(self.config.layout.split, i3neu_config::SplitMode::Stacked),
-                    "Stacked (windows above each other)",
-                )
-                .clicked()
+                if ui
+                    .selectable_label(
+                        matches!(self.config.layout.split, i3neu_config::SplitMode::Stacked),
+                        "Stacked (windows above each other)",
+                    )
+                    .clicked()
                 {
                     self.config.layout.split = i3neu_config::SplitMode::Stacked;
                 }
@@ -421,17 +405,13 @@ impl I3neuGuiApp {
 
 impl I3neuGuiApp {
     fn render_monitors_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            "Configure connected screens. The primary monitor gets workspace 1.",
-        );
+        ui.label("Configure connected screens. The primary monitor gets workspace 1.");
         ui.separator();
 
         let monitors = self.config.monitors.get_or_insert_with(Vec::new);
         let mut to_remove: Option<usize> = None;
 
-        for i in 0..monitors.len() {
-            let monitor = &mut monitors[i];
-
+        for (i, monitor) in monitors.iter_mut().enumerate() {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("Monitor {i}:"));
@@ -462,8 +442,7 @@ impl I3neuGuiApp {
 
                         ui.label("Scale:");
                         ui.add(
-                            egui::DragValue::new(monitor.scale.get_or_insert(1.0))
-                                .range(0.1..=4.0),
+                            egui::DragValue::new(monitor.scale.get_or_insert(1.0)).range(0.1..=4.0),
                         );
                         ui.end_row();
                     });
@@ -493,9 +472,7 @@ impl I3neuGuiApp {
 
 impl I3neuGuiApp {
     fn render_power_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            "Display power management (DPMS) and idle timeouts.",
-        );
+        ui.label("Display power management (DPMS) and idle timeouts.");
         ui.separator();
 
         let power = self.config.power.get_or_insert_with(Default::default);
@@ -521,9 +498,7 @@ impl I3neuGuiApp {
                 ui.end_row();
 
                 ui.label("Off after (seconds):");
-                ui.add(
-                    egui::DragValue::new(power.off_after.get_or_insert(900)).range(0..=86400),
-                );
+                ui.add(egui::DragValue::new(power.off_after.get_or_insert(900)).range(0..=86400));
                 ui.end_row();
             });
     }
@@ -535,9 +510,7 @@ impl I3neuGuiApp {
 
 impl I3neuGuiApp {
     fn render_bar_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            "Configure the top/bottom bar (position, height, colors, modules).",
-        );
+        ui.label("Configure the top/bottom bar (position, height, colors, modules).");
         ui.separator();
 
         let bar = self.config.bar.get_or_insert_with(Default::default);
@@ -557,7 +530,10 @@ impl I3neuGuiApp {
                         if ui.selectable_label(bar.position == "top", "Top").clicked() {
                             bar.position = "top".to_string();
                         }
-                        if ui.selectable_label(bar.position == "bottom", "Bottom").clicked() {
+                        if ui
+                            .selectable_label(bar.position == "bottom", "Bottom")
+                            .clicked()
+                        {
                             bar.position = "bottom".to_string();
                         }
                     });

@@ -101,9 +101,7 @@ fn convert_node(
     let converted = match node {
         crate::ContainerSnapshotNode::Leaf { window, .. } => SnapshotNode::Leaf { window: *window },
         crate::ContainerSnapshotNode::Container {
-            layout,
-            children,
-            ..
+            layout, children, ..
         } => {
             let orientation = match layout {
                 Layout::SplitHorizontal => Orientation::Horizontal,

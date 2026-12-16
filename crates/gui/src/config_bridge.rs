@@ -17,6 +17,7 @@ use thiserror::Error;
 
 /// Errors that can occur while bridging config and WM.
 #[derive(Debug, Error)]
+#[allow(dead_code)] // Variants will be used once IPC reload is wired up.
 pub enum ConfigBridgeError {
     #[error("failed to read config file: {0}")]
     Read(std::io::Error),
@@ -44,13 +45,12 @@ pub fn backup_path(config_path: &std::path::Path) -> PathBuf {
 }
 
 /// Load and validate a config from `path`.
+#[allow(dead_code)] // Will be used when the GUI loads an existing config on startup.
 pub fn load_config(path: &std::path::Path) -> ConfigBridgeResult<Config> {
-    let config = i3neu_config::parse::load(path).map_err(|e| {
-        ConfigBridgeError::Parse(format!("failed to parse config: {e}"))
-    })?;
-    i3neu_config::validate::validate(&config).map_err(|e| {
-        ConfigBridgeError::Parse(format!("validation failed: {e}"))
-    })?;
+    let config = i3neu_config::parse::load(path)
+        .map_err(|e| ConfigBridgeError::Parse(format!("failed to parse config: {e}")))?;
+    i3neu_config::validate::validate(&config)
+        .map_err(|e| ConfigBridgeError::Parse(format!("validation failed: {e}")))?;
     Ok(config)
 }
 
@@ -60,9 +60,8 @@ pub fn save_config(
     path: &std::path::Path,
     backup_path: Option<&std::path::Path>,
 ) -> ConfigBridgeResult<()> {
-    i3neu_config::fallback::save_atomic(config, path, backup_path).map_err(|e| {
-        ConfigBridgeError::Write(format!("failed to write config: {e}"))
-    })
+    i3neu_config::fallback::save_atomic(config, path, backup_path)
+        .map_err(|e| ConfigBridgeError::Write(format!("failed to write config: {e}")))
 }
 
 /// Send an IPC `ReloadConfig` request to the running WM.
@@ -74,18 +73,15 @@ pub fn reload_wm() -> ConfigBridgeResult<()> {
         return Err(ConfigBridgeError::WmNotRunning);
     };
 
-    let mut conn = connect(&socket_path).map_err(|e| {
-        ConfigBridgeError::Ipc(format!("cannot connect to WM socket: {e}"))
-    })?;
+    let mut conn = connect(&socket_path)
+        .map_err(|e| ConfigBridgeError::Ipc(format!("cannot connect to WM socket: {e}")))?;
 
-    let json = serde_json::to_string(&Request::ReloadConfig).map_err(|e| {
-        ConfigBridgeError::Ipc(format!("cannot encode request: {e}"))
-    })?;
+    let json = serde_json::to_string(&Request::ReloadConfig)
+        .map_err(|e| ConfigBridgeError::Ipc(format!("cannot encode request: {e}")))?;
     let line = json + "\n";
 
-    conn.write_line(&line).map_err(|e| {
-        ConfigBridgeError::Ipc(format!("cannot send request: {e}"))
-    })?;
+    conn.write_line(&line)
+        .map_err(|e| ConfigBridgeError::Ipc(format!("cannot send request: {e}")))?;
 
     // Read one reply line.
     let reply_line = conn
@@ -95,10 +91,8 @@ pub fn reload_wm() -> ConfigBridgeResult<()> {
             "WM closed connection without reply".to_string(),
         ))?;
 
-    let reply: Reply =
-        serde_json::from_str(reply_line.trim()).map_err(|e| {
-            ConfigBridgeError::Ipc(format!("cannot parse reply: {e}"))
-        })?;
+    let reply: Reply = serde_json::from_str(reply_line.trim())
+        .map_err(|e| ConfigBridgeError::Ipc(format!("cannot parse reply: {e}")))?;
 
     match reply {
         Reply::Ok => Ok(()),

@@ -679,6 +679,9 @@ mod tests {
                 },
             ],
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         };
         let resolved = resolve_bindings(&config, &facts());
         assert_eq!(resolved.len(), 2);

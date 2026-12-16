@@ -565,8 +565,14 @@ cursor_image = "/usr/share/icons/cursor.png"
         assert_eq!(app.focus_border_color.as_deref(), Some("#ff0000"));
         assert_eq!(app.unfocused_border_color.as_deref(), Some("#00ff00"));
         assert_eq!(app.background_color.as_deref(), Some("#0000ff"));
-        assert_eq!(app.background_image.as_deref(), Some("/usr/share/backgrounds/wallpaper.png"));
-        assert_eq!(app.cursor_image.as_deref(), Some("/usr/share/icons/cursor.png"));
+        assert_eq!(
+            app.background_image.as_deref(),
+            Some("/usr/share/backgrounds/wallpaper.png")
+        );
+        assert_eq!(
+            app.cursor_image.as_deref(),
+            Some("/usr/share/icons/cursor.png")
+        );
     }
 
     #[test]

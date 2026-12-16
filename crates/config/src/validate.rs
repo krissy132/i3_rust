@@ -334,32 +334,32 @@ fn validate_appearance_config(config: &Config) -> Result<(), ConfigError> {
         color.len() == 6 && color.chars().all(|c| c.is_ascii_hexdigit())
     }
 
-    if let Some(color) = &appearance.focus_border_color {
-        if !is_valid_hex(color) {
-            return Err(ConfigError::Appearance {
-                message: format!(
-                    "appearance focus_border_color must be a valid hex color (e.g. '#78a9ff'), got '{color}'"
-                ),
-            });
-        }
+    if let Some(color) = &appearance.focus_border_color
+        && !is_valid_hex(color)
+    {
+        return Err(ConfigError::Appearance {
+            message: format!(
+                "appearance focus_border_color must be a valid hex color (e.g. '#78a9ff'), got '{color}'"
+            ),
+        });
     }
-    if let Some(color) = &appearance.unfocused_border_color {
-        if !is_valid_hex(color) {
-            return Err(ConfigError::Appearance {
-                message: format!(
-                    "appearance unfocused_border_color must be a valid hex color (e.g. '#333333'), got '{color}'"
-                ),
-            });
-        }
+    if let Some(color) = &appearance.unfocused_border_color
+        && !is_valid_hex(color)
+    {
+        return Err(ConfigError::Appearance {
+            message: format!(
+                "appearance unfocused_border_color must be a valid hex color (e.g. '#333333'), got '{color}'"
+            ),
+        });
     }
-    if let Some(color) = &appearance.background_color {
-        if !is_valid_hex(color) {
-            return Err(ConfigError::Appearance {
-                message: format!(
-                    "appearance background_color must be a valid hex color (e.g. '#1e1e2e'), got '{color}'"
-                ),
-            });
-        }
+    if let Some(color) = &appearance.background_color
+        && !is_valid_hex(color)
+    {
+        return Err(ConfigError::Appearance {
+            message: format!(
+                "appearance background_color must be a valid hex color (e.g. '#1e1e2e'), got '{color}'"
+            ),
+        });
     }
 
     Ok(())
@@ -389,26 +389,26 @@ fn validate_power_config(config: &Config) -> Result<(), ConfigError> {
         None => return Ok(()),
     };
 
-    if let Some(standby) = power.standby_after {
-        if standby == 0 {
-            return Err(ConfigError::Power {
-                message: "power standby_after must be greater than 0".to_string(),
-            });
-        }
+    if let Some(standby) = power.standby_after
+        && standby == 0
+    {
+        return Err(ConfigError::Power {
+            message: "power standby_after must be greater than 0".to_string(),
+        });
     }
-    if let Some(suspend) = power.suspend_after {
-        if suspend == 0 {
-            return Err(ConfigError::Power {
-                message: "power suspend_after must be greater than 0".to_string(),
-            });
-        }
+    if let Some(suspend) = power.suspend_after
+        && suspend == 0
+    {
+        return Err(ConfigError::Power {
+            message: "power suspend_after must be greater than 0".to_string(),
+        });
     }
-    if let Some(off) = power.off_after {
-        if off == 0 {
-            return Err(ConfigError::Power {
-                message: "power off_after must be greater than 0".to_string(),
-            });
-        }
+    if let Some(off) = power.off_after
+        && off == 0
+    {
+        return Err(ConfigError::Power {
+            message: "power off_after must be greater than 0".to_string(),
+        });
     }
 
     Ok(())
