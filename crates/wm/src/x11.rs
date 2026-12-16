@@ -265,6 +265,9 @@ pub enum X11BackendError {
     /// be read or written. Persistence is disabled, but the WM keeps running.
     #[error("failed to establish the X session token: {0}")]
     SessionToken(String),
+    /// Appearance setting (color, cursor image, background) could not be applied.
+    #[error("appearance error: {0}")]
+    Appearance(String),
 }
 
 /// Where the config lives, so the X11 side can reload it for a `Reload`
@@ -378,6 +381,14 @@ pub struct X11Backend {
     /// without struts are kept (with `Struts::default()`) so the property
     /// change watch is installed exactly once while they stay mapped.
     strut_windows: HashMap<Window, Struts>,
+    /// Cached pixel value for the focused window border color.
+    focus_border_pixel: Option<u32>,
+    /// Cached pixel value for the unfocused window border color.
+    unfocus_border_pixel: Option<u32>,
+    /// Cached pixel value for the root background color.
+    background_pixel: Option<u32>,
+    /// Path to a PNG image to use as the mouse cursor, if configured.
+    cursor_image_path: Option<String>,
 }
 
 impl X11Backend {
@@ -456,6 +467,10 @@ impl X11Backend {
             monitors: Vec::new(),
             screen_rect,
             strut_windows: HashMap::new(),
+            focus_border_pixel: None,
+            unfocus_border_pixel: None,
+            background_pixel: None,
+            cursor_image_path: None,
         };
         backend.resolve_atoms();
 
@@ -487,22 +502,169 @@ impl X11Backend {
 
     /// Set a solid background color on the root window.
     ///
-    /// Uses the default colormap to allocate #1e1e2e (dark blue-grey).
+    /// Uses the color from `[appearance] background_color` if configured,
+    /// otherwise falls back to `#1e1e2e` (dark blue-grey).
     /// If allocation fails, falls back to black (pixel 0).
     fn set_root_background(&mut self) {
-        const BG_COLOR_NAME: &str = "#1e1e2e";
+        let bg_color = self
+            .config
+            .appearance
+            .as_ref()
+            .and_then(|a| a.background_color.as_deref())
+            .unwrap_or("#1e1e2e");
 
         let pixel = self
             .conn
-            .alloc_named_color(self.default_colormap, BG_COLOR_NAME.as_bytes())
+            .alloc_named_color(self.default_colormap, bg_color.as_bytes())
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.pixel)
             .unwrap_or(0); // Fallback to black (pixel 0)
 
+        self.background_pixel = Some(pixel);
+
         let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().background_pixel(pixel);
         let _ = self.conn.change_window_attributes(self.root, &aux);
         // Ignore errors — background is cosmetic, not critical.
+    }
+
+    /// Allocate a named color (e.g. `"#78a9ff"`) and return its pixel value.
+    ///
+    /// Returns `None` if the color cannot be allocated.
+    fn alloc_named_color_pixel(&self, color_name: &str) -> Option<u32> {
+        self.conn
+            .alloc_named_color(self.default_colormap, color_name.as_bytes())
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.pixel)
+    }
+
+    /// Load a PNG image and install it as the X11 cursor.
+    ///
+    /// The PNG is decoded with the `image` crate, uploaded as a pixmap, and an
+    /// alpha mask is derived from the alpha channel. The cursor hotspot is
+    /// (0, 0).
+    ///
+    /// Returns an error if the file cannot be read, decoded, or the cursor
+    /// cannot be created.
+    fn set_cursor_from_png(&mut self, path: &str) -> Result<(), X11BackendError> {
+        let img = image::open(path)
+            .map_err(|e| X11BackendError::Appearance(format!("cannot open cursor image: {e}")))?
+            .into_rgba8();
+        let (width, height) = img.dimensions();
+        if width == 0 || height == 0 {
+            return Err(X11BackendError::Appearance(
+                "cursor image is empty".to_string(),
+            ));
+        }
+        let width_u16 = width as u16;
+        let height_u16 = height as u16;
+
+        // Use fixed XIDs — cursor setup runs only once per config load, so
+        // collisions with other resources are extremely unlikely.
+        let cursor_id = x11rb::protocol::xproto::Cursor::from(1000u32);
+        let pixmap_id = x11rb::protocol::xproto::Pixmap::from(1001u32);
+        let gc_id = x11rb::protocol::xproto::Gcontext::from(1002u32);
+        let mask_id = x11rb::protocol::xproto::Pixmap::from(1003u32);
+
+        let create_err = |e: x11rb::errors::ConnectionError| {
+            X11BackendError::Appearance(format!("X11 request failed: {e}"))
+        };
+
+        // Create pixmaps: one for the color image (screen depth), one for the
+        // alpha mask (depth 1).
+        self.conn
+            .create_pixmap(self.depth, pixmap_id, self.root, width_u16, height_u16)
+            .map_err(create_err)?;
+        self.conn
+            .create_pixmap(1, mask_id, self.root, width_u16, height_u16)
+            .map_err(create_err)?;
+
+        // GC for drawing into the pixmaps.
+        self.conn
+            .create_gc(
+                gc_id,
+                pixmap_id,
+                &x11rb::protocol::xproto::CreateGCAux::new(),
+            )
+            .map_err(create_err)?;
+
+        // Upload RGBA image data as a ZPixmap.
+        let rgba = img.into_raw();
+        self.conn
+            .put_image(
+                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+                pixmap_id,
+                gc_id,
+                width_u16,
+                height_u16,
+                0,
+                0,
+                0,
+                self.depth,
+                &rgba,
+            )
+            .map_err(create_err)?;
+
+        // Build a 1-bit mask from the alpha channel (MSB-first bit order).
+        let row_bytes = (width as usize).div_ceil(8);
+        let mut mask_data = Vec::with_capacity(row_bytes * height as usize);
+        for y in 0..height {
+            for byte_i in 0..row_bytes {
+                let mut byte: u8 = 0;
+                for bit in 0..8 {
+                    let x = byte_i * 8 + bit;
+                    if x < width as usize {
+                        let idx = ((y as usize) * (width as usize) + x) * 4 + 3;
+                        if rgba[idx] > 128 {
+                            byte |= 1 << (7 - bit);
+                        }
+                    }
+                }
+                mask_data.push(byte);
+            }
+        }
+        self.conn
+            .put_image(
+                x11rb::protocol::xproto::ImageFormat::XY_BITMAP,
+                mask_id,
+                gc_id,
+                width_u16,
+                height_u16,
+                0,
+                0,
+                0,
+                1,
+                &mask_data,
+            )
+            .map_err(create_err)?;
+
+        // Create the cursor. Foreground/background are white/black; the mask
+        // controls which parts are transparent.
+        self.conn
+            .create_cursor(
+                cursor_id, pixmap_id, mask_id, 0xffff, 0xffff, 0xffff, // foreground: white
+                0x0000, 0x0000, 0x0000, // background: black
+                0, 0, // hotspot
+            )
+            .map_err(create_err)?;
+
+        // Install the cursor on the root window.
+        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(cursor_id);
+        self.conn
+            .change_window_attributes(self.root, &aux)
+            .map_err(create_err)?;
+
+        // The cursor holds its own copy of the pixmap data, so we can free the
+        // temporary pixmaps and GC.
+        let _ = self.conn.free_pixmap(pixmap_id);
+        let _ = self.conn.free_pixmap(mask_id);
+        let _ = self.conn.free_gc(gc_id);
+
+        // Flush so the cursor change takes effect.
+        let _ = self.conn.flush();
+
+        Ok(())
     }
 
     /// Handle to the shared session, for the IPC server to report on.
@@ -547,6 +709,62 @@ impl X11Backend {
             .map_or(0, |signal| signal.generation());
         self.apply_layout_policy();
         self.refresh_key_grabs();
+
+        // Apply appearance settings from the new config.
+        self.apply_appearance();
+    }
+
+    /// Apply appearance settings (border colors, background, cursor) from the
+    /// current config. Called on startup and on every config reload.
+    ///
+    /// Failures are logged, not fatal — a broken color or missing image just
+    /// means the previous appearance stays in effect.
+    fn apply_appearance(&mut self) {
+        // Copy out config values first, so we can make mutable calls on self
+        // without borrow conflicts.
+        let (focus_color, unfocus_color, cursor_path) = {
+            let appearance = match &self.config.appearance {
+                Some(a) => a,
+                None => return,
+            };
+            (
+                appearance
+                    .focus_border_color
+                    .as_deref()
+                    .map(|s| s.to_string()),
+                appearance
+                    .unfocused_border_color
+                    .as_deref()
+                    .map(|s| s.to_string()),
+                appearance.cursor_image.as_deref().map(|s| s.to_string()),
+            )
+        };
+
+        // Cache border color pixels for use in apply_layout().
+        self.focus_border_pixel = focus_color
+            .as_deref()
+            .and_then(|c| self.alloc_named_color_pixel(c));
+        self.unfocus_border_pixel = unfocus_color
+            .as_deref()
+            .and_then(|c| self.alloc_named_color_pixel(c));
+
+        // Re-apply root background color.
+        self.set_root_background();
+
+        // Load cursor image if configured and it differs from the current one.
+        if let Some(path) = cursor_path
+            && self.cursor_image_path.as_deref() != Some(&path)
+        {
+            match self.set_cursor_from_png(&path) {
+                Ok(()) => {
+                    self.cursor_image_path = Some(path.clone());
+                    tracing::info!(path, "loaded cursor image");
+                }
+                Err(err) => {
+                    tracing::warn!(path, %err, "failed to load cursor image");
+                }
+            }
+        }
     }
 
     /// Apply the configured split policy to the live session.
@@ -3481,8 +3699,11 @@ impl X11Backend {
             (focused, current_ws, layouts)
         };
         const FOCUSED_BORDER_WIDTH: u32 = 2;
-        const FOCUSED_BORDER_PIXEL: u32 = 0x00ff00; // Green border for focused
-        const UNFOCUSED_BORDER_PIXEL: u32 = 0x333333; // Dark grey for unfocused
+        // Border colors come from [appearance] in the config, cached in
+        // self.focus_border_pixel / self.unfocus_border_pixel by set_config().
+        // Fall back to green / dark grey if not configured.
+        let focus_border_pixel = self.focus_border_pixel.unwrap_or(0x00ff00);
+        let unfocus_border_pixel = self.unfocus_border_pixel.unwrap_or(0x333333);
 
         // Apply layout for each workspace
         for (ws_num, layout, layout_is_stale) in workspace_layouts {
@@ -3521,9 +3742,9 @@ impl X11Backend {
                         // No border for fullscreen
                         ChangeWindowAttributesAux::new()
                     } else if focused_here {
-                        ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
+                        ChangeWindowAttributesAux::new().border_pixel(focus_border_pixel)
                     } else {
-                        ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
+                        ChangeWindowAttributesAux::new().border_pixel(unfocus_border_pixel)
                     };
                     let _ = self.conn.change_window_attributes(window, &attr_aux);
                 } else if focused_here || is_fullscreen {
@@ -3532,9 +3753,9 @@ impl X11Backend {
                     let attr_aux = if is_fullscreen {
                         ChangeWindowAttributesAux::new()
                     } else if focused_here {
-                        ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
+                        ChangeWindowAttributesAux::new().border_pixel(focus_border_pixel)
                     } else {
-                        ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
+                        ChangeWindowAttributesAux::new().border_pixel(unfocus_border_pixel)
                     };
                     let _ = self.conn.change_window_attributes(window, &attr_aux);
                 }

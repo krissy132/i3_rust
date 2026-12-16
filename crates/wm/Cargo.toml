@@ -24,6 +24,8 @@ directories = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 libc = { workspace = true }
+# PNG decoding for cursor/background images from the config.
+image = { workspace = true }
 
 [features]
 # Test-only hooks (e.g. the injected-panic hook in the X11 event loop). Off by

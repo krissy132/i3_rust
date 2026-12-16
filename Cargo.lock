@@ -1351,6 +1351,7 @@ dependencies = [
  "i3neu-protocol",
  "i3neu-wm",
  "i3neu-wm-core",
+ "image",
  "libc",
  "proptest",
  "serde",

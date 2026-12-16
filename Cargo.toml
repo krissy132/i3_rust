@@ -35,7 +35,7 @@ libc = "0.2.191"
 # GUI stack (egui/eframe) — pinned per AGENTS.md dependency table.
 egui = "0.38.0"
 eframe = { version = "0.38.0", default-features = false, features = ["x11", "glow"] }
-# PNG image decoding for cursor/background preview.
+# PNG image decoding for cursor/background preview (used by gui and wm).
 image = "0.25.3"
 
 [profile.release]
