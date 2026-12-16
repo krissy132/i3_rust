@@ -550,6 +550,11 @@ impl ContainerTree {
             return Err(ContainerError::NoTarget(direction));
         }
 
+        // Snapshot the tree before mutating so we can roll back if the move
+        // produces an invalid tree (e.g. a child share driven below
+        // MIN_CHILD_PERCENT by redistribute_children during attach_child).
+        let previous = self.clone();
+
         let root = self.root.ok_or(ContainerError::InvalidTree)?;
         let frame = self.render(root, self.screen, LayoutMetrics::NONE)?;
         let (target, target_parent) = self.find_move_target(node, direction, &frame)?;
@@ -585,7 +590,13 @@ impl ContainerTree {
         }
 
         self.focus_node(node)?;
-        Ok(())
+        match self.check_invariants() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                *self = previous;
+                Err(error)
+            }
+        }
     }
 
     /// Move the client representing `window` in a geometric direction.
@@ -1017,21 +1028,45 @@ impl ContainerTree {
         let new_share = new_child_share.unwrap_or_else(|| 1.0 / children.len() as f64);
         let use_reference_split = new_child_share.is_some() && share_with.is_some();
 
+        // In the equal-share fallback (new child, no viable 50/50 reference),
+        // existing children are scaled down to make room. If any existing
+        // child would drop below MIN_CHILD_PERCENT, we instead give the new
+        // child MIN_CHILD_PERCENT and scale everyone else into the remaining
+        // space. This keeps the tree valid even when some children are tiny
+        // (e.g. after many resizes), and lets callers like `move_node` keep
+        // the tree consistent without their own rollback logic.
+        let equal_share_safe = inserted == 1 && !use_reference_split
+            && children.iter().all(|child| {
+                let weight = self.node(*child).map(|node| node.percent).unwrap_or(0.0);
+                weight == 0.0
+                    || weight / old_total * (1.0 - new_share) >= MIN_CHILD_PERCENT - PERCENT_EPSILON
+            });
+
+        let fallback_share = if equal_share_safe {
+            new_share
+        } else if inserted == 1 {
+            MIN_CHILD_PERCENT
+        } else {
+            new_share
+        };
+
         for child in &children {
             let weight = self.node(*child).map(|node| node.percent).unwrap_or(0.0);
             let is_new = weight == 0.0;
             let percent = if is_new {
-                new_share
+                fallback_share
             } else if use_reference_split && Some(*child) == share_with {
                 // The reference child keeps the other half of its share.
-                weight - new_share
+                weight - fallback_share
             } else if use_reference_split {
                 // Other children keep their weight; the reference child's
                 // share was already split 50/50.
                 weight
-            } else if inserted == 1 {
-                // Equal-share fallback: make room for the new child.
-                weight / old_total * (1.0 - new_share)
+            } else if inserted == 1 && !use_reference_split {
+                // Equal-share fallback: scale existing children into the
+                // remaining space. If `equal_share_safe` is false we already
+                // switched to `fallback_share = MIN_CHILD_PERCENT` above.
+                weight / old_total * (1.0 - fallback_share)
             } else {
                 weight
             };
