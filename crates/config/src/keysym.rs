@@ -393,6 +393,9 @@ mod tests {
                 })
                 .collect(),
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         }
     }
 

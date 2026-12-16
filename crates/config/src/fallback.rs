@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{ConfigError, ConfigSource, LoadReport};
-use crate::model::{Action, BarConfig, Config, Direction, Keybinding, Terminal};
+use crate::model::{
+    Action, AppearanceConfig, BarConfig, Config, Direction, Keybinding, PowerConfig, Terminal,
+};
 use crate::{parse, validate};
 
 /// Suffix appended to the config file name for the last-known-good backup
@@ -142,6 +144,9 @@ pub fn default_config() -> Config {
             bindings
         },
         bar: Some(BarConfig::default()),
+        appearance: Some(AppearanceConfig::default()),
+        monitors: None,
+        power: Some(PowerConfig::default()),
     }
 }
 
@@ -431,6 +436,9 @@ mod tests {
             layout: Default::default(),
             keybindings: vec![],
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         };
         save_atomic(&v1, &path, None).expect("save v1");
 
@@ -441,6 +449,9 @@ mod tests {
             layout: Default::default(),
             keybindings: vec![],
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         };
         save_atomic(&v2, &path, Some(&backup)).expect("save v2");
 
@@ -513,6 +524,42 @@ mod tests {
     fn default_config_terminal_is_not_empty() {
         let config = default_config();
         assert!(!config.terminal.command.is_empty());
+    }
+
+    #[test]
+    fn default_config_has_appearance_defaults() {
+        let config = default_config();
+        let appearance = config.appearance.expect("appearance should be present");
+        assert_eq!(appearance.focus_border_color.as_deref(), Some("#78a9ff"));
+        assert_eq!(
+            appearance.unfocused_border_color.as_deref(),
+            Some("#333333")
+        );
+        assert_eq!(appearance.background_color.as_deref(), Some("#1e1e2e"));
+        assert_eq!(appearance.background_image, None);
+        assert_eq!(appearance.cursor_image, None);
+    }
+
+    #[test]
+    fn default_config_has_power_defaults() {
+        let config = default_config();
+        let power = config.power.expect("power should be present");
+        assert_eq!(power.dpms, Some(true));
+        assert_eq!(power.standby_after, Some(300));
+        assert_eq!(power.suspend_after, Some(600));
+        assert_eq!(power.off_after, Some(900));
+    }
+
+    #[test]
+    fn default_config_monitors_is_none() {
+        let config = default_config();
+        assert!(config.monitors.is_none());
+    }
+
+    #[test]
+    fn default_config_is_valid_with_new_sections() {
+        let config = default_config();
+        assert!(validate::validate(&config).is_ok());
     }
 
     #[test]

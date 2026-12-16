@@ -38,6 +38,9 @@ fn sample_config() -> Config {
             },
         ],
         bar: Some(BarConfig::default()),
+        appearance: None,
+        monitors: None,
+        power: None,
     }
 }
 
@@ -87,6 +90,9 @@ fn any_config() -> impl Strategy<Value = Config> {
                 },
                 keybindings: bindings,
                 bar: Some(BarConfig::default()),
+                appearance: None,
+                monitors: None,
+                power: None,
             };
             // Deduplicate keys to keep the config valid for validation tests.
             let mut seen = std::collections::HashSet::new();

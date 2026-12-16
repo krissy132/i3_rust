@@ -8,7 +8,7 @@
 //! - action payloads are valid (non-empty commands, workspace range)
 //! - no two keybindings use the same effective combination
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::format::{Item, StrftimeItems};
 
@@ -86,6 +86,15 @@ pub fn validate_with_key_names(
 
     // Validate bar configuration
     validate_bar_config(config)?;
+
+    // Validate appearance configuration
+    validate_appearance_config(config)?;
+
+    // Validate monitor configuration
+    validate_monitor_config(config)?;
+
+    // Validate power configuration
+    validate_power_config(config)?;
 
     Ok(())
 }
@@ -314,6 +323,97 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_appearance_config(config: &Config) -> Result<(), ConfigError> {
+    let appearance = match &config.appearance {
+        Some(a) => a,
+        None => return Ok(()),
+    };
+
+    fn is_valid_hex(color: &str) -> bool {
+        let color = color.trim_start_matches('#');
+        color.len() == 6 && color.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    if let Some(color) = &appearance.focus_border_color {
+        if !is_valid_hex(color) {
+            return Err(ConfigError::Appearance {
+                message: format!(
+                    "appearance focus_border_color must be a valid hex color (e.g. '#78a9ff'), got '{color}'"
+                ),
+            });
+        }
+    }
+    if let Some(color) = &appearance.unfocused_border_color {
+        if !is_valid_hex(color) {
+            return Err(ConfigError::Appearance {
+                message: format!(
+                    "appearance unfocused_border_color must be a valid hex color (e.g. '#333333'), got '{color}'"
+                ),
+            });
+        }
+    }
+    if let Some(color) = &appearance.background_color {
+        if !is_valid_hex(color) {
+            return Err(ConfigError::Appearance {
+                message: format!(
+                    "appearance background_color must be a valid hex color (e.g. '#1e1e2e'), got '{color}'"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_monitor_config(config: &Config) -> Result<(), ConfigError> {
+    let monitors = match &config.monitors {
+        Some(m) => m,
+        None => return Ok(()),
+    };
+
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    for monitor in monitors {
+        if !seen_names.insert(monitor.name.as_str()) {
+            return Err(ConfigError::Monitor {
+                message: format!("duplicate monitor name '{}'", monitor.name),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_power_config(config: &Config) -> Result<(), ConfigError> {
+    let power = match &config.power {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+
+    if let Some(standby) = power.standby_after {
+        if standby == 0 {
+            return Err(ConfigError::Power {
+                message: "power standby_after must be greater than 0".to_string(),
+            });
+        }
+    }
+    if let Some(suspend) = power.suspend_after {
+        if suspend == 0 {
+            return Err(ConfigError::Power {
+                message: "power suspend_after must be greater than 0".to_string(),
+            });
+        }
+    }
+    if let Some(off) = power.off_after {
+        if off == 0 {
+            return Err(ConfigError::Power {
+                message: "power off_after must be greater than 0".to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 fn action_type(action: &Action) -> &'static str {
     match action {
         Action::Spawn { .. } => "spawn",
@@ -341,6 +441,9 @@ mod tests {
             layout: Default::default(),
             keybindings: bindings,
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         }
     }
 
@@ -579,5 +682,105 @@ mod tests {
         });
         let err = validate(&config).unwrap_err();
         assert!(err.to_string().contains("bar height"));
+    }
+
+    #[test]
+    fn appearance_invalid_hex_color_is_rejected() {
+        let mut config = config_with(vec![]);
+        config.appearance = Some(crate::model::AppearanceConfig {
+            focus_border_color: Some("not-a-color".to_string()),
+            ..Default::default()
+        });
+        let err = validate(&config).unwrap_err();
+        assert!(matches!(err, ConfigError::Appearance { .. }));
+        assert!(err.to_string().contains("focus_border_color"));
+    }
+
+    #[test]
+    fn appearance_valid_hex_colors_pass() {
+        let mut config = config_with(vec![]);
+        config.appearance = Some(crate::model::AppearanceConfig {
+            focus_border_color: Some("#ff0000".to_string()),
+            unfocused_border_color: Some("#00ff00".to_string()),
+            background_color: Some("#0000ff".to_string()),
+            ..Default::default()
+        });
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn appearance_without_section_passes() {
+        let config = config_with(vec![]);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn monitor_duplicate_name_is_rejected() {
+        let mut config = config_with(vec![]);
+        config.monitors = Some(vec![
+            crate::model::Monitor {
+                name: "DP-1".to_string(),
+                primary: Some(true),
+                x: Some(0),
+                y: Some(0),
+                scale: Some(1.0),
+            },
+            crate::model::Monitor {
+                name: "DP-1".to_string(),
+                primary: Some(false),
+                x: Some(1920),
+                y: Some(0),
+                scale: Some(1.0),
+            },
+        ]);
+        let err = validate(&config).unwrap_err();
+        assert!(matches!(err, ConfigError::Monitor { .. }));
+        assert!(err.to_string().contains("duplicate monitor name"));
+    }
+
+    #[test]
+    fn monitor_unique_names_pass() {
+        let mut config = config_with(vec![]);
+        config.monitors = Some(vec![
+            crate::model::Monitor {
+                name: "DP-1".to_string(),
+                primary: Some(true),
+                x: Some(0),
+                y: Some(0),
+                scale: Some(1.0),
+            },
+            crate::model::Monitor {
+                name: "HDMI-1".to_string(),
+                primary: Some(false),
+                x: Some(1920),
+                y: Some(0),
+                scale: Some(1.0),
+            },
+        ]);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn power_zero_timeout_is_rejected() {
+        let mut config = config_with(vec![]);
+        config.power = Some(crate::model::PowerConfig {
+            standby_after: Some(0),
+            ..Default::default()
+        });
+        let err = validate(&config).unwrap_err();
+        assert!(matches!(err, ConfigError::Power { .. }));
+        assert!(err.to_string().contains("standby_after"));
+    }
+
+    #[test]
+    fn power_positive_timeouts_pass() {
+        let mut config = config_with(vec![]);
+        config.power = Some(crate::model::PowerConfig {
+            dpms: Some(true),
+            standby_after: Some(300),
+            suspend_after: Some(600),
+            off_after: Some(900),
+        });
+        assert!(validate(&config).is_ok());
     }
 }

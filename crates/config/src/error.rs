@@ -66,6 +66,18 @@ pub enum ConfigError {
     /// Bar configuration is invalid.
     #[error("bar configuration error: {message}")]
     Bar { message: String },
+
+    /// Appearance configuration is invalid.
+    #[error("appearance configuration error: {message}")]
+    Appearance { message: String },
+
+    /// Monitor configuration is invalid.
+    #[error("monitor configuration error: {message}")]
+    Monitor { message: String },
+
+    /// Power configuration is invalid.
+    #[error("power configuration error: {message}")]
+    Power { message: String },
 }
 
 impl ConfigError {

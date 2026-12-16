@@ -25,6 +25,16 @@ pub struct Config {
     /// Status bar configuration.
     #[serde(default)]
     pub bar: Option<BarConfig>,
+    /// Appearance: focus/unfocused border colors, background, cursor.
+    #[serde(default)]
+    pub appearance: Option<AppearanceConfig>,
+    /// Monitor / display configuration. TOML uses `[[monitor]]` (array of
+    /// tables) at the top level, hence the `rename = "monitor"`.
+    #[serde(default, rename = "monitor")]
+    pub monitors: Option<Vec<Monitor>>,
+    /// Power / energy management settings.
+    #[serde(default)]
+    pub power: Option<PowerConfig>,
 }
 
 /// Settings for the terminal emulator.
@@ -283,6 +293,85 @@ pub struct BarModuleConfig {
     pub config: HashMap<String, toml::Value>,
 }
 
+/// Appearance settings: border colors, background, cursor.
+///
+/// All fields are optional so an existing config without an `[appearance]`
+/// section keeps working unchanged. All fields are `Option<T>`, so missing
+/// keys in TOML deserialize to `None` — no `#[serde(default)]` on the struct
+/// itself, because that would start from `Default` (with `Some(...)` colors)
+/// and merge, leaving no way to express "not configured".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppearanceConfig {
+    /// Border color of the focused window (hex, e.g. `"#78a9ff"`).
+    pub focus_border_color: Option<String>,
+    /// Border color of unfocused windows (hex, e.g. `"#333333"`).
+    pub unfocused_border_color: Option<String>,
+    /// Background color of the root window (hex, e.g. `"#1e1e2e"`).
+    pub background_color: Option<String>,
+    /// Optional path to a PNG image used as the root-window background.
+    pub background_image: Option<String>,
+    /// Optional path to a PNG image used as the mouse cursor.
+    pub cursor_image: Option<String>,
+}
+
+/// Default appearance values, matching the WM's current hard-coded fallbacks.
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            focus_border_color: Some("#78a9ff".to_string()),
+            unfocused_border_color: Some("#333333".to_string()),
+            background_color: Some("#1e1e2e".to_string()),
+            background_image: None,
+            cursor_image: None,
+        }
+    }
+}
+
+/// A single monitor.
+///
+/// Deserialized from `[[monitor]]` array-of-tables in TOML.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    /// Output name as reported by RandR, e.g. `"DP-1"` or `"eDP-1"`.
+    pub name: String,
+    /// Whether this is the primary monitor (workspace 1 is bound to it).
+    pub primary: Option<bool>,
+    /// Horizontal position in pixels (left edge).
+    pub x: Option<i32>,
+    /// Vertical position in pixels (top edge).
+    pub y: Option<i32>,
+    /// Scaling factor (1.0 = native resolution).
+    pub scale: Option<f64>,
+}
+
+/// Power / energy management settings.
+///
+/// All fields are `Option<T>`, so missing keys in TOML deserialize to `None`.
+/// No `#[serde(default)]` on the struct itself, to avoid starting from
+/// `Default` (with `Some(...)` values) and merging.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PowerConfig {
+    /// Whether DPMS (display power management signaling) is enabled.
+    pub dpms: Option<bool>,
+    /// Seconds of inactivity before the display goes to standby.
+    pub standby_after: Option<u32>,
+    /// Seconds of inactivity before the display is suspended.
+    pub suspend_after: Option<u32>,
+    /// Seconds of inactivity before the display is turned off.
+    pub off_after: Option<u32>,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            dpms: Some(true),
+            standby_after: Some(300),
+            suspend_after: Some(600),
+            off_after: Some(900),
+        }
+    }
+}
+
 impl Config {
     /// Parse a config from a TOML string.
     ///
@@ -347,6 +436,9 @@ action = { type = "kill" }
                 action: Action::ToggleFloat,
             }],
             bar: Some(BarConfig::default()),
+            appearance: None,
+            monitors: None,
+            power: None,
         };
         let text = config.to_toml_string().expect("serialize");
         let parsed = Config::from_toml_str(&text).expect("reparse");
@@ -448,5 +540,148 @@ action = { type = "focus", direction = "left" }
                 direction: Direction::Left
             }
         );
+    }
+
+    #[test]
+    fn empty_config_has_no_appearance_monitors_power() {
+        let config = Config::from_toml_str("").expect("empty config is valid");
+        assert!(config.appearance.is_none());
+        assert!(config.monitors.is_none());
+        assert!(config.power.is_none());
+    }
+
+    #[test]
+    fn appearance_section_is_deserialized() {
+        let text = r##"
+[appearance]
+focus_border_color = "#ff0000"
+unfocused_border_color = "#00ff00"
+background_color = "#0000ff"
+background_image = "/usr/share/backgrounds/wallpaper.png"
+cursor_image = "/usr/share/icons/cursor.png"
+"##;
+        let config = Config::from_toml_str(text).expect("valid appearance config");
+        let app = config.appearance.expect("appearance section present");
+        assert_eq!(app.focus_border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(app.unfocused_border_color.as_deref(), Some("#00ff00"));
+        assert_eq!(app.background_color.as_deref(), Some("#0000ff"));
+        assert_eq!(app.background_image.as_deref(), Some("/usr/share/backgrounds/wallpaper.png"));
+        assert_eq!(app.cursor_image.as_deref(), Some("/usr/share/icons/cursor.png"));
+    }
+
+    #[test]
+    fn appearance_partial_section_keeps_none_for_missing_fields() {
+        let text = r##"
+[appearance]
+focus_border_color = "#ff0000"
+"##;
+        let config = Config::from_toml_str(text).expect("valid partial appearance");
+        let app = config.appearance.expect("appearance section present");
+        assert_eq!(app.focus_border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(app.unfocused_border_color, None);
+        assert_eq!(app.background_color, None);
+        assert_eq!(app.background_image, None);
+        assert_eq!(app.cursor_image, None);
+    }
+
+    #[test]
+    fn monitors_section_is_deserialized() {
+        let text = r#"
+[[monitor]]
+name = "DP-1"
+primary = true
+x = 0
+y = 0
+scale = 1.0
+
+[[monitor]]
+name = "HDMI-1"
+primary = false
+x = 1920
+y = 0
+scale = 1.5
+"#;
+        let config = Config::from_toml_str(text).expect("valid monitors config");
+        let monitors = config.monitors.expect("monitors section present");
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(monitors[0].name, "DP-1");
+        assert_eq!(monitors[0].primary, Some(true));
+        assert_eq!(monitors[0].x, Some(0));
+        assert_eq!(monitors[0].y, Some(0));
+        assert_eq!(monitors[0].scale, Some(1.0));
+        assert_eq!(monitors[1].name, "HDMI-1");
+        assert_eq!(monitors[1].primary, Some(false));
+        assert_eq!(monitors[1].x, Some(1920));
+        assert_eq!(monitors[1].y, Some(0));
+        assert_eq!(monitors[1].scale, Some(1.5));
+    }
+
+    #[test]
+    fn power_section_is_deserialized() {
+        let text = r#"
+[power]
+dpms = true
+standby_after = 300
+suspend_after = 600
+off_after = 900
+"#;
+        let config = Config::from_toml_str(text).expect("valid power config");
+        let power = config.power.expect("power section present");
+        assert_eq!(power.dpms, Some(true));
+        assert_eq!(power.standby_after, Some(300));
+        assert_eq!(power.suspend_after, Some(600));
+        assert_eq!(power.off_after, Some(900));
+    }
+
+    #[test]
+    fn full_config_roundtrip_preserves_new_sections() {
+        let config = Config {
+            terminal: Terminal::default(),
+            layout: LayoutConfig::default(),
+            keybindings: vec![],
+            bar: None,
+            appearance: Some(AppearanceConfig {
+                focus_border_color: Some("#ff0000".to_string()),
+                unfocused_border_color: Some("#00ff00".to_string()),
+                background_color: Some("#0000ff".to_string()),
+                background_image: Some("/bg.png".to_string()),
+                cursor_image: Some("/cursor.png".to_string()),
+            }),
+            monitors: Some(vec![Monitor {
+                name: "DP-1".to_string(),
+                primary: Some(true),
+                x: Some(0),
+                y: Some(0),
+                scale: Some(1.0),
+            }]),
+            power: Some(PowerConfig {
+                dpms: Some(true),
+                standby_after: Some(300),
+                suspend_after: Some(600),
+                off_after: Some(900),
+            }),
+        };
+        let text = config.to_toml_string().expect("serialize");
+        let parsed = Config::from_toml_str(&text).expect("reparse");
+        assert_eq!(config, parsed);
+    }
+
+    #[test]
+    fn default_appearance_has_sensible_colors() {
+        let default = AppearanceConfig::default();
+        assert_eq!(default.focus_border_color.as_deref(), Some("#78a9ff"));
+        assert_eq!(default.unfocused_border_color.as_deref(), Some("#333333"));
+        assert_eq!(default.background_color.as_deref(), Some("#1e1e2e"));
+        assert_eq!(default.background_image, None);
+        assert_eq!(default.cursor_image, None);
+    }
+
+    #[test]
+    fn default_power_has_sensible_timeouts() {
+        let default = PowerConfig::default();
+        assert_eq!(default.dpms, Some(true));
+        assert_eq!(default.standby_after, Some(300));
+        assert_eq!(default.suspend_after, Some(600));
+        assert_eq!(default.off_after, Some(900));
     }
 }
