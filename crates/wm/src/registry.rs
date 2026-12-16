@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use i3neu_wm_core::{CoreError, Orientation, Rect, TreeSnapshot, WindowId};
+use i3neu_wm_core::{ContainerTreeSnapshot, CoreError, Orientation, Rect, TreeSnapshot, WindowId};
 use serde::{Deserialize, Serialize};
 
 /// Der fundamentale Basis-Zustand eines verwalteten Fensters.
@@ -222,10 +222,25 @@ impl WindowRegistry {
     }
 }
 
-/// Snapshot eines Workspaces für Persistence (Version 3).
+/// Snapshot eines Workspaces für Persistence (Version 4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
-    /// Tree-Struktur (nur Tiled-Fenster)
+    /// N-äre Container-Struktur (nur Tiled-Fenster)
+    pub tree: ContainerTreeSnapshot,
+    /// Vollständige Registry-Einträge (alle Fenster mit State)
+    pub registry: Vec<WindowEntry>,
+    /// Nächste Split-Orientierung
+    pub next_orientation: Orientation,
+    /// Fokussiertes Fenster
+    pub focused: Option<u32>,
+}
+
+/// Legacy-Snapshot eines Workspaces aus State-Version 3.
+///
+/// Dieses Schema bleibt ausschließlich für die Migration v3 → v4 erhalten.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LegacyWorkspaceSnapshot {
+    /// Binäre Tree-Struktur (nur Tiled-Fenster)
     pub tree: TreeSnapshot,
     /// Vollständige Registry-Einträge (alle Fenster mit State)
     pub registry: Vec<WindowEntry>,
@@ -321,15 +336,16 @@ mod tests {
 
     #[test]
     fn workspace_snapshot_serialization() {
-        use i3neu_wm_core::{Orientation, SnapshotNode, TreeSnapshot};
+        use i3neu_wm_core::{ContainerSnapshotNode, ContainerTreeSnapshot, Orientation};
         let snapshot = WorkspaceSnapshot {
-            tree: TreeSnapshot {
-                version: i3neu_wm_core::SNAPSHOT_VERSION,
-                nodes: vec![SnapshotNode::Leaf {
+            tree: ContainerTreeSnapshot {
+                version: i3neu_wm_core::CONTAINER_SNAPSHOT_VERSION,
+                nodes: vec![ContainerSnapshotNode::Leaf {
                     window: WindowId(1),
+                    percent: 1.0,
                 }],
                 root: Some(0),
-                focused: Some(WindowId(1)),
+                focused: Some(0),
             },
             registry: vec![WindowEntry::new_tiled(1, 1, "test".into())],
             next_orientation: Orientation::Horizontal,

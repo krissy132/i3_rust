@@ -45,8 +45,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use crate::registry::{WindowEntry, WorkspaceSnapshot};
-use i3neu_wm_core::{Orientation, Rect, SnapshotError, SnapshotNode, TreeSnapshot};
+use crate::registry::{LegacyWorkspaceSnapshot, WindowEntry, WorkspaceSnapshot};
+use i3neu_wm_core::{
+    ContainerSnapshotError, Orientation, Rect, SnapshotError, SnapshotNode, TreeSnapshot,
+    container_snapshot_from_legacy,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -54,8 +57,11 @@ use thiserror::Error;
 /// with a non-standard XDG layout). The CLI flag takes precedence.
 pub const STATE_PATH_ENV_VAR: &str = "I3NEU_STATE_PATH";
 
-/// The only state-file format version this build understands.
-pub const STATE_VERSION: u32 = 3; // Bumped for unified registry (v3)
+/// The state-file format version this build writes.
+///
+/// Version 4 stores the n-ary `ContainerTreeSnapshot` per workspace. Versions
+/// 1–3 remain readable through the migration chain below.
+pub const STATE_VERSION: u32 = 4;
 
 /// Upper bound on the state file size that is read at startup.
 ///
@@ -128,7 +134,7 @@ pub struct PersistedStateV2 {
 // Version 3 (unified registry per workspace)
 // ──────────────────────────────────────────────────────────────
 
-/// Version 3 state format (unified WorkspaceSnapshot per workspace).
+/// Version 3 state format (legacy binary tree per workspace).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedStateV3 {
     /// Format version (= 3).
@@ -137,16 +143,29 @@ pub struct PersistedStateV3 {
     pub session_token: String,
     /// The currently visible workspace number (1-99).
     pub current_workspace: u32,
-    /// Per-workspace unified snapshots (tree + registry).
-    pub workspaces: HashMap<u32, WorkspaceSnapshot>,
+    /// Per-workspace legacy snapshots (binary tree + registry).
+    pub workspaces: HashMap<u32, LegacyWorkspaceSnapshot>,
 }
 
 // ──────────────────────────────────────────────────────────────
-// Current format alias (v3)
+// Version 4 (n-ary container tree per workspace)
 // ──────────────────────────────────────────────────────────────
 
-/// Current persisted state format (version 3).
-pub type PersistedState = PersistedStateV3;
+/// Version 4 state format (n-ary container snapshot per workspace).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedStateV4 {
+    /// Format version (= 4).
+    pub version: u32,
+    /// Random token identifying the X server session that owns the window ids.
+    pub session_token: String,
+    /// The currently visible workspace number (1-99).
+    pub current_workspace: u32,
+    /// Per-workspace unified snapshots (container tree + registry).
+    pub workspaces: HashMap<u32, WorkspaceSnapshot>,
+}
+
+/// Current persisted state format (version 4).
+pub type PersistedState = PersistedStateV4;
 
 // ──────────────────────────────────────────────────────────────
 // Migration implementations
@@ -236,10 +255,11 @@ impl PersistedStateV3 {
                 .map(|p| p.next_orientation)
                 .unwrap_or(Orientation::Vertical);
 
-            // Build WorkspaceSnapshot
+            // Build the legacy v3 workspace snapshot. It is converted to v4
+            // only after the complete v3 state has been assembled.
             workspaces.insert(
                 ws_num,
-                WorkspaceSnapshot {
+                LegacyWorkspaceSnapshot {
                     tree: tree_snapshot,
                     registry,
                     next_orientation: next_orient,
@@ -252,6 +272,35 @@ impl PersistedStateV3 {
             version: 3,
             session_token: v2.session_token,
             current_workspace: v2.current_workspace,
+            workspaces,
+        })
+    }
+}
+
+impl PersistedStateV4 {
+    /// Migrate a version 3 state to version 4 (n-ary container snapshots).
+    fn migrate_from_v3(v3: PersistedStateV3) -> Result<Self, MigrationError> {
+        let mut workspaces = HashMap::new();
+        for (number, workspace) in v3.workspaces {
+            let tree = container_snapshot_from_legacy(&workspace.tree).map_err(|err| {
+                MigrationError::Other(format!(
+                    "workspace {number} could not be migrated to the container format: {err}"
+                ))
+            })?;
+            workspaces.insert(
+                number,
+                WorkspaceSnapshot {
+                    tree,
+                    registry: workspace.registry,
+                    next_orientation: workspace.next_orientation,
+                    focused: workspace.focused,
+                },
+            );
+        }
+        Ok(Self {
+            version: STATE_VERSION,
+            session_token: v3.session_token,
+            current_workspace: v3.current_workspace,
             workspaces,
         })
     }
@@ -319,9 +368,12 @@ pub enum StateError {
     /// The session token is missing, which makes safe restoration impossible.
     #[error("state file has an empty session token")]
     EmptyToken,
-    /// The embedded tree snapshot is invalid.
+    /// The embedded legacy tree snapshot is invalid.
     #[error("state tree is invalid: {0}")]
     InvalidTree(#[from] SnapshotError),
+    /// The embedded n-ary container snapshot is invalid.
+    #[error("state container tree is invalid: {0}")]
+    InvalidContainerTree(#[from] ContainerSnapshotError),
     /// The state path has no usable parent directory / file name.
     #[error("state path {} has no usable directory or file name", .0.display())]
     InvalidPath(PathBuf),
@@ -364,8 +416,8 @@ pub fn resolve_state_path(explicit: Option<&Path>) -> Option<PathBuf> {
 /// version, size limit, JSON schema, session token presence and the embedded
 /// tree snapshot (structure, ratios, focus, depth/count limits).
 ///
-/// Supports migration from version 1 → 2 → 3.
-pub fn load_state(path: &Path) -> Result<PersistedStateV3, StateError> {
+/// Supports migration from version 1 → 2 → 3 → 4.
+pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -411,14 +463,31 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV3, StateError> {
         });
     }
 
-    // Try to parse as version 3 first
-    let v3_result = serde_json::from_slice::<PersistedStateV3>(&bytes);
-    if let Ok(state) = v3_result {
-        validate_state_v3(&state)?;
+    // Try the current format first. A syntactically valid v4 document with an
+    // invalid or unsupported version is rejected immediately; it is never
+    // reinterpreted as an older format.
+    let v4_result = serde_json::from_slice::<PersistedStateV4>(&bytes);
+    if let Ok(state) = v4_result {
+        validate_state_v4(&state)?;
         return Ok(state);
     }
 
-    // Try to parse as version 2 and migrate
+    // Version 3: migrate the binary tree to the n-ary container schema.
+    let v3_result = serde_json::from_slice::<PersistedStateV3>(&bytes);
+    if let Ok(v3) = v3_result {
+        if v3.version != 3 {
+            return Err(StateError::UnsupportedVersion {
+                found: v3.version,
+                supported: STATE_VERSION,
+            });
+        }
+        validate_state_v3(&v3)?;
+        let migrated = PersistedStateV4::migrate_from_v3(v3)?;
+        validate_state_v4(&migrated)?;
+        return Ok(migrated);
+    }
+
+    // Version 2: v2 -> v3 -> v4.
     let v2_result = serde_json::from_slice::<PersistedStateV2>(&bytes);
     if let Ok(v2) = v2_result {
         if v2.version != 2 {
@@ -427,12 +496,14 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV3, StateError> {
                 supported: STATE_VERSION,
             });
         }
-        let migrated = PersistedStateV3::migrate_from_v2(v2)?;
-        validate_state_v3(&migrated)?;
+        let v3 = PersistedStateV3::migrate_from_v2(v2)?;
+        validate_state_v3(&v3)?;
+        let migrated = PersistedStateV4::migrate_from_v3(v3)?;
+        validate_state_v4(&migrated)?;
         return Ok(migrated);
     }
 
-    // Try to parse as version 1 and migrate (v1 -> v2 -> v3)
+    // Version 1: v1 -> v2 -> v3 -> v4.
     let v1_result = serde_json::from_slice::<PersistedStateV1>(&bytes);
     if let Ok(v1) = v1_result {
         if v1.version != 1 {
@@ -442,20 +513,22 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV3, StateError> {
             });
         }
         let v2 = PersistedStateV2::migrate_from_v1(v1);
-        let migrated = PersistedStateV3::migrate_from_v2(v2)?;
-        validate_state_v3(&migrated)?;
+        let v3 = PersistedStateV3::migrate_from_v2(v2)?;
+        validate_state_v3(&v3)?;
+        let migrated = PersistedStateV4::migrate_from_v3(v3)?;
+        validate_state_v4(&migrated)?;
         return Ok(migrated);
     }
 
-    // Neither version worked - use the v3 error for the Json error
+    // Neither version worked - use the current-format error for diagnostics.
     Err(StateError::Json {
         path: path.to_path_buf(),
-        source: v3_result.unwrap_err(),
+        source: v4_result.unwrap_err(),
     })
 }
 
-/// Validate a version 3 decoded state independently of the file.
-pub fn validate_state_v3(state: &PersistedStateV3) -> Result<(), StateError> {
+/// Validate a version 4 decoded state independently of the file.
+pub fn validate_state_v4(state: &PersistedStateV4) -> Result<(), StateError> {
     if state.version != STATE_VERSION {
         return Err(StateError::UnsupportedVersion {
             found: state.version,
@@ -468,18 +541,48 @@ pub fn validate_state_v3(state: &PersistedStateV3) -> Result<(), StateError> {
     if state.current_workspace == 0 || state.current_workspace > 99 {
         return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
     }
-    // Every workspace number must be in 1..=99
     for &num in state.workspaces.keys() {
         if num == 0 || num > 99 {
             return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
         }
     }
-    // Current workspace must exist (either in workspaces or be creatable)
-    // We allow current_workspace without an entry (empty workspace)
     for snapshot in state.workspaces.values() {
         snapshot.tree.validate()?;
     }
-    // Check for duplicate window IDs across workspaces (in registry)
+    // A window may belong to exactly one workspace.
+    let mut seen = std::collections::HashSet::new();
+    for snapshot in state.workspaces.values() {
+        for entry in &snapshot.registry {
+            if !seen.insert(entry.id) {
+                return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a legacy version 3 decoded state before migrating it.
+pub fn validate_state_v3(state: &PersistedStateV3) -> Result<(), StateError> {
+    if state.version != 3 {
+        return Err(StateError::UnsupportedVersion {
+            found: state.version,
+            supported: 3,
+        });
+    }
+    if state.session_token.trim().is_empty() {
+        return Err(StateError::EmptyToken);
+    }
+    if state.current_workspace == 0 || state.current_workspace > 99 {
+        return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+    }
+    for &num in state.workspaces.keys() {
+        if num == 0 || num > 99 {
+            return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+        }
+    }
+    for snapshot in state.workspaces.values() {
+        snapshot.tree.validate()?;
+    }
     let mut seen = std::collections::HashSet::new();
     for snapshot in state.workspaces.values() {
         for entry in &snapshot.registry {
@@ -559,37 +662,89 @@ pub fn validate_state_v2(state: &PersistedStateV2) -> Result<(), StateError> {
     Ok(())
 }
 
-/// Load the state if possible; on any error log a warning and quarantine the
-/// file so the next start does not parse it again.
+/// Path of the rolling last-known-good backup.
+pub fn backup_state_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".bak")
+}
+
+/// Path of the immutable pre-migration backup.
+pub fn pre_migration_state_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".pre-v4")
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("state.json"));
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Load the newest readable state from the main file, the rolling backup, or
+/// finally the immutable pre-migration backup.
 ///
-/// A missing file is normal (first start) and is only logged at debug level.
-/// This function never panics and never prevents startup.
-pub fn load_or_quarantine(path: &Path) -> Option<PersistedStateV3> {
+/// A damaged main file is quarantined only after one of the backups has been
+/// tried. Backups are never modified by this function. A missing file and
+/// missing backups simply produce an empty session; nothing panics.
+pub fn load_or_quarantine(path: &Path) -> Option<PersistedStateV4> {
     match load_state(path) {
         Ok(state) => {
-            let total_windows: usize = state.workspaces.values().map(|s| s.registry.len()).sum();
-            tracing::info!(
-                path = %path.display(),
-                windows = total_windows,
-                workspaces = state.workspaces.len(),
-                "persisted window state loaded"
-            );
-            Some(state)
+            log_loaded(path, &state, "main state file");
+            return Some(state);
         }
         Err(StateError::NotFound(_)) => {
-            tracing::debug!(path = %path.display(), "no persisted state; starting with an empty session");
-            None
+            tracing::debug!(path = %path.display(), "no main state file; trying backups");
         }
         Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "main state file is unusable; trying backups");
+        }
+    }
+
+    let backup = backup_state_path(path);
+    match load_state(&backup) {
+        Ok(state) => {
+            quarantine(path);
+            log_loaded(&backup, &state, "rolling backup");
+            return Some(state);
+        }
+        Err(err) => {
+            tracing::debug!(path = %backup.display(), %err, "rolling backup is not usable");
+        }
+    }
+
+    let pre_migration = pre_migration_state_path(path);
+    match load_state(&pre_migration) {
+        Ok(state) => {
+            quarantine(path);
+            log_loaded(&pre_migration, &state, "pre-migration backup");
+            Some(state)
+        }
+        Err(err) => {
+            if path.exists() {
+                quarantine(path);
+            }
             tracing::warn!(
                 path = %path.display(),
+                backup = %backup.display(),
+                pre_migration = %pre_migration.display(),
                 %err,
-                "persisted state is unusable; starting with an empty session"
+                "persisted state is unusable; no readable state or backup; starting with an empty session"
             );
-            quarantine(path);
             None
         }
     }
+}
+
+fn log_loaded(path: &Path, state: &PersistedStateV4, source: &str) {
+    let total_windows: usize = state.workspaces.values().map(|s| s.registry.len()).sum();
+    tracing::info!(
+        path = %path.display(),
+        source,
+        windows = total_windows,
+        workspaces = state.workspaces.len(),
+        "persisted window state loaded"
+    );
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -632,7 +787,10 @@ pub fn quarantine(path: &Path) {
 ///
 /// The target is either the previous complete file or the new complete file —
 /// never a truncated one. Temp files are removed on every error path.
-pub fn write_state(path: &Path, state: &PersistedStateV3) -> Result<(), StateError> {
+pub fn write_state(path: &Path, state: &PersistedStateV4) -> Result<(), StateError> {
+    // Never serialize a state that the loader would reject. This also keeps
+    // invalid snapshots out of the backup chain.
+    validate_state_v4(state)?;
     let bytes = serde_json::to_vec(state).map_err(|source| StateError::Json {
         path: path.to_path_buf(),
         source,
@@ -674,6 +832,14 @@ pub fn write_state(path: &Path, state: &PersistedStateV3) -> Result<(), StateErr
         });
     }
 
+    // Preserve the previous complete state before replacing it. A backup is
+    // taken only from a file that passes the complete read/migration path.
+    // If a required backup cannot be written, the main file is left alone.
+    if let Err(err) = prepare_backups(path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
     // Windows cannot replace an existing file with `rename`; the WM itself
     // only runs on Unix, but the module must compile and behave everywhere.
     #[cfg(windows)]
@@ -694,6 +860,80 @@ pub fn write_state(path: &Path, state: &PersistedStateV3) -> Result<(), StateErr
     #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Preserve the previous valid state before an atomic replacement.
+///
+/// The immutable `.pre-v4` copy is created exactly once, when the first v4
+/// write encounters a valid older state. The rolling `.bak` is refreshed only
+/// from a readable, fully validated previous main file. An unreadable main
+/// file never overwrites a good backup.
+fn prepare_backups(path: &Path) -> Result<(), StateError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    if let Err(err) = load_state(path) {
+        tracing::warn!(path = %path.display(), %err, "previous state is not valid; backups left untouched");
+        return Ok(());
+    }
+
+    let pre_migration = pre_migration_state_path(path);
+    if raw_state_version(path) == Some(STATE_VERSION) {
+        // The existing file is already v4: this is not the migration write.
+    } else if !pre_migration.exists() {
+        copy_file_atomic(path, &pre_migration)?;
+        tracing::info!(path = %pre_migration.display(), "created immutable pre-migration state backup");
+    }
+
+    let backup = backup_state_path(path);
+    copy_file_atomic(path, &backup)?;
+    Ok(())
+}
+
+/// Read just the format marker of an existing file without interpreting it.
+fn raw_state_version(path: &Path) -> Option<u32> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("version")?.as_u64()?.try_into().ok()
+}
+
+/// Copy a file through a private temporary file and an atomic rename.
+fn copy_file_atomic(source: &Path, destination: &Path) -> Result<(), StateError> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| StateError::InvalidPath(destination.to_path_buf()))?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| StateError::InvalidPath(destination.to_path_buf()))?;
+    let (temp_path, mut target) = create_temp(parent, file_name)?;
+    let result = (|| -> std::io::Result<()> {
+        let mut input = File::open(source)?;
+        std::io::copy(&mut input, &mut target)?;
+        target.flush()?;
+        target.sync_all()
+    })();
+    drop(target);
+    if let Err(source) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(StateError::Io {
+            path: destination.to_path_buf(),
+            source,
+        });
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(destination);
+    }
+    if let Err(source) = std::fs::rename(&temp_path, destination) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(StateError::Io {
+            path: destination.to_path_buf(),
+            source,
+        });
     }
     Ok(())
 }
@@ -732,7 +972,7 @@ fn create_temp(parent: &Path, file_name: &str) -> Result<(PathBuf, File), StateE
 
 /// A latest-wins slot between the event loop and the writer thread.
 struct Channel {
-    latest: Option<PersistedStateV3>,
+    latest: Option<PersistedStateV4>,
     stop: bool,
 }
 
@@ -771,7 +1011,7 @@ impl Persister {
     }
 
     /// Hand over the newest state. Never blocks on disk I/O.
-    pub fn request(&self, state: PersistedStateV3) {
+    pub fn request(&self, state: PersistedStateV4) {
         let (lock, cvar) = &*self.shared;
         let mut channel = match lock.lock() {
             Ok(channel) => channel,
@@ -859,8 +1099,10 @@ fn writer_loop(path: PathBuf, shared: Arc<(Mutex<Channel>, Condvar)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{WindowBaseState, WindowEntry, WorkspaceSnapshot};
-    use i3neu_wm_core::{Orientation, SnapshotNode, Tree, WindowId};
+    use crate::registry::{
+        LegacyWorkspaceSnapshot, WindowBaseState, WindowEntry, WorkspaceSnapshot,
+    };
+    use i3neu_wm_core::{Orientation, Tree, WindowId};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct TempDir {
@@ -888,7 +1130,7 @@ mod tests {
         }
     }
 
-    fn sample_v3_state(token: &str, orientation: Orientation) -> PersistedStateV3 {
+    fn sample_state(token: &str, orientation: Orientation) -> PersistedStateV4 {
         let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
         tree.insert_window(WindowId(11), Orientation::Horizontal)
             .unwrap();
@@ -904,13 +1146,40 @@ mod tests {
         workspaces.insert(
             1,
             WorkspaceSnapshot {
-                tree: tree.snapshot(),
+                tree: container_snapshot_from_legacy(&tree.snapshot()).unwrap(),
                 registry,
                 next_orientation: orientation,
                 focused: Some(11),
             },
         );
 
+        PersistedStateV4 {
+            version: STATE_VERSION,
+            session_token: token.to_owned(),
+            current_workspace: 1,
+            workspaces,
+        }
+    }
+
+    fn sample_legacy_v3_state(token: &str) -> PersistedStateV3 {
+        let mut tree = Tree::with_screen(Rect::new(0, 0, 800, 600));
+        tree.insert_window(WindowId(11), Orientation::Horizontal)
+            .unwrap();
+        tree.insert_window(WindowId(22), Orientation::Vertical)
+            .unwrap();
+        let mut workspaces = HashMap::new();
+        workspaces.insert(
+            1,
+            LegacyWorkspaceSnapshot {
+                tree: tree.snapshot(),
+                registry: vec![
+                    WindowEntry::new_tiled(11, 1, "win11".into()),
+                    WindowEntry::new_tiled(22, 1, "win22".into()),
+                ],
+                next_orientation: Orientation::Horizontal,
+                focused: Some(11),
+            },
+        );
         PersistedStateV3 {
             version: 3,
             session_token: token.to_owned(),
@@ -920,10 +1189,10 @@ mod tests {
     }
 
     #[test]
-    fn write_then_load_roundtrip_v3() {
+    fn write_then_load_roundtrip_v4() {
         let dir = TempDir::new("roundtrip-v3");
         let path = dir.join("state.json");
-        let state = sample_v3_state("token-a", Orientation::Vertical);
+        let state = sample_state("token-a", Orientation::Vertical);
         write_state(&path, &state).unwrap();
         let loaded = load_state(&path).unwrap();
         assert_eq!(loaded, state);
@@ -935,7 +1204,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("mode");
         let path = dir.join("state.json");
-        write_state(&path, &sample_v3_state("token", Orientation::Horizontal)).unwrap();
+        write_state(&path, &sample_state("token", Orientation::Horizontal)).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "state file must be user-only");
     }
@@ -944,8 +1213,8 @@ mod tests {
     fn concurrent_readers_never_see_a_partial_file() {
         let dir = TempDir::new("atomic");
         let path = dir.join("state.json");
-        let first = sample_v3_state("token-a", Orientation::Vertical);
-        let second = sample_v3_state("token-b", Orientation::Horizontal);
+        let first = sample_state("token-a", Orientation::Vertical);
+        let second = sample_state("token-b", Orientation::Horizontal);
         write_state(&path, &first).unwrap();
 
         use std::time::Duration;
@@ -961,8 +1230,8 @@ mod tests {
                 match load_state(&reader_path) {
                     Ok(state) => {
                         assert!(
-                            state == sample_v3_state("token-a", Orientation::Vertical)
-                                || state == sample_v3_state("token-b", Orientation::Horizontal),
+                            state == sample_state("token-a", Orientation::Vertical)
+                                || state == sample_state("token-b", Orientation::Horizontal),
                             "reader observed a state that was never written"
                         );
                         reads += 1;
@@ -1016,28 +1285,28 @@ mod tests {
     fn valid_json_with_invalid_tree_is_quarantined() {
         let dir = TempDir::new("invalid-tree");
         let path = dir.join("state.json");
-        let mut state = sample_v3_state("token", Orientation::Vertical);
-        // Corrupt tree: cycle
+        let mut state = sample_state("token", Orientation::Vertical);
+        // Corrupt container tree: a cycle between two containers.
         let mut workspaces = HashMap::new();
         let nodes = vec![
-            SnapshotNode::Split {
-                orientation: Orientation::Horizontal,
-                percent: 0.5,
-                first: 1,
-                second: 1,
+            i3neu_wm_core::ContainerSnapshotNode::Container {
+                layout: i3neu_wm_core::Layout::SplitHorizontal,
+                children: vec![1],
+                focus_order: vec![1],
+                percent: 1.0,
             },
-            SnapshotNode::Split {
-                orientation: Orientation::Vertical,
-                percent: 0.5,
-                first: 0,
-                second: 0,
+            i3neu_wm_core::ContainerSnapshotNode::Container {
+                layout: i3neu_wm_core::Layout::SplitVertical,
+                children: vec![0],
+                focus_order: vec![0],
+                percent: 1.0,
             },
         ];
         workspaces.insert(
             1,
             WorkspaceSnapshot {
-                tree: TreeSnapshot {
-                    version: i3neu_wm_core::SNAPSHOT_VERSION,
+                tree: i3neu_wm_core::ContainerTreeSnapshot {
+                    version: i3neu_wm_core::CONTAINER_SNAPSHOT_VERSION,
                     nodes,
                     root: Some(0),
                     focused: None,
@@ -1057,7 +1326,7 @@ mod tests {
     fn wrong_version_is_quarantined() {
         let dir = TempDir::new("version");
         let path = dir.join("state.json");
-        let mut state = sample_v3_state("token", Orientation::Vertical);
+        let mut state = sample_state("token", Orientation::Vertical);
         state.version = STATE_VERSION + 1;
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(load_or_quarantine(&path).is_none());
@@ -1065,25 +1334,25 @@ mod tests {
     }
 
     #[test]
-    fn version_1_state_is_migrated_to_version_3() {
+    fn version_1_state_is_migrated_to_version_4() {
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state_v1.json");
         if !fixture.exists() {
             return;
         }
-        let loaded = load_state(&fixture).expect("v1 fixture should load and migrate to v3");
-        assert_eq!(loaded.version, 3);
+        let loaded = load_state(&fixture).expect("v1 fixture should load and migrate to v4");
+        assert_eq!(loaded.version, STATE_VERSION);
         assert_eq!(loaded.current_workspace, 1);
         assert_eq!(loaded.workspaces.len(), 1);
         assert!(loaded.workspaces.contains_key(&1));
         // Registry should have entries for the windows in the tree
         let ws = &loaded.workspaces[&1];
         assert!(!ws.registry.is_empty());
-        validate_state_v3(&loaded).expect("migrated state should be valid");
+        validate_state_v4(&loaded).expect("migrated state should be valid");
     }
 
     #[test]
-    fn version_2_state_is_migrated_to_version_3() {
+    fn version_2_state_is_migrated_to_version_4() {
         // Create a v2 state with tree + floating + fullscreen
         let mut tree = Tree::with_screen(i3neu_wm_core::Rect::new(0, 0, 800, 600));
         tree.insert_window(WindowId(1), Orientation::Horizontal)
@@ -1140,16 +1409,12 @@ mod tests {
             },
         };
 
-        let dir = TempDir::new("migrate-v2-to-v3");
+        let dir = TempDir::new("migrate-v2-to-v4");
         let path = dir.join("state.json");
-        write_state(
-            &path,
-            &PersistedStateV3::migrate_from_v2(v2.clone()).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&path, serde_json::to_vec(&v2).unwrap()).unwrap();
 
-        let loaded = load_state(&path).expect("v2 state should migrate to v3");
-        assert_eq!(loaded.version, 3);
+        let loaded = load_state(&path).expect("v2 state should migrate to v4");
+        assert_eq!(loaded.version, STATE_VERSION);
 
         // Check registry has all three windows
         let ws = &loaded.workspaces[&1];
@@ -1175,7 +1440,7 @@ mod tests {
         assert!(e3.state.is_floating());
         assert_eq!(e3.floating_geometry, Some(Rect::new(100, 100, 200, 150)));
 
-        validate_state_v3(&loaded).expect("migrated state should be valid");
+        validate_state_v4(&loaded).expect("migrated state should be valid");
     }
 
     #[test]
@@ -1192,7 +1457,7 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let path = blocker.join("state.json");
-        assert!(write_state(&path, &sample_v3_state("token", Orientation::Horizontal)).is_err());
+        assert!(write_state(&path, &sample_state("token", Orientation::Horizontal)).is_err());
         assert!(load_or_quarantine(&path).is_none());
     }
 
@@ -1202,7 +1467,7 @@ mod tests {
         let path = dir.join("state.json");
         let persister = Persister::start(path.clone()).expect("start writer");
         for i in 0..20 {
-            let state = sample_v3_state(
+            let state = sample_state(
                 &format!("token-{i}"),
                 if i % 2 == 0 {
                     Orientation::Horizontal
@@ -1224,6 +1489,143 @@ mod tests {
             resolve_state_path(Some(explicit)),
             Some(explicit.to_path_buf())
         );
+    }
+
+    #[test]
+    fn migration_write_preserves_pre_v4_and_rolls_the_backup() {
+        let dir = TempDir::new("backup-migration");
+        let path = dir.join("state.json");
+        let legacy = sample_legacy_v3_state("legacy-token");
+        let original = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let migrated = load_state(&path).unwrap();
+        assert_eq!(migrated.version, STATE_VERSION);
+        write_state(&path, &migrated).unwrap();
+
+        let pre = pre_migration_state_path(&path);
+        let backup = backup_state_path(&path);
+        assert_eq!(std::fs::read(&pre).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+
+        let next = sample_state("next-token", Orientation::Vertical);
+        write_state(&path, &next).unwrap();
+        assert_eq!(
+            std::fs::read(&pre).unwrap(),
+            original,
+            "pre-v4 is immutable"
+        );
+        assert_eq!(load_state(&backup).unwrap(), migrated);
+        assert_eq!(load_state(&path).unwrap(), next);
+    }
+
+    #[test]
+    fn corrupt_main_file_is_restored_from_the_rolling_backup() {
+        let dir = TempDir::new("restore-bak");
+        let path = dir.join("state.json");
+        let first = sample_state("first", Orientation::Horizontal);
+        let second = sample_state("second", Orientation::Vertical);
+        write_state(&path, &first).unwrap();
+        write_state(&path, &second).unwrap();
+        let backup = backup_state_path(&path);
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        std::fs::write(&path, b"not json").unwrap();
+        let restored = load_or_quarantine(&path).expect("backup should restore the session");
+        assert_eq!(restored, first);
+        assert!(!path.exists());
+        assert!(dir.join("state.json.corrupt").exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+    }
+
+    #[test]
+    fn pre_v4_backup_is_the_last_resort() {
+        let dir = TempDir::new("restore-pre-v4");
+        let path = dir.join("state.json");
+        let legacy = sample_legacy_v3_state("pre-token");
+        let original = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let migrated = load_state(&path).unwrap();
+        write_state(&path, &migrated).unwrap();
+
+        let backup = backup_state_path(&path);
+        let pre = pre_migration_state_path(&path);
+        std::fs::write(&path, b"broken main").unwrap();
+        std::fs::write(&backup, b"broken backup").unwrap();
+        let restored = load_or_quarantine(&path).expect("pre-v4 should restore the session");
+        assert_eq!(restored, migrated);
+        assert_eq!(std::fs::read(&pre).unwrap(), original);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn all_unreadable_sources_preserve_backups_and_start_empty() {
+        let dir = TempDir::new("all-corrupt");
+        let path = dir.join("state.json");
+        let backup = backup_state_path(&path);
+        let pre = pre_migration_state_path(&path);
+        std::fs::write(&path, b"main").unwrap();
+        std::fs::write(&backup, b"backup").unwrap();
+        std::fs::write(&pre, b"pre").unwrap();
+
+        assert!(load_or_quarantine(&path).is_none());
+        assert!(!path.exists());
+        assert!(dir.join("state.json.corrupt").exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"backup");
+        assert_eq!(std::fs::read(&pre).unwrap(), b"pre");
+    }
+
+    #[test]
+    fn an_invalid_main_file_never_replaces_a_good_backup_on_write() {
+        let dir = TempDir::new("backup-not-clobbered");
+        let path = dir.join("state.json");
+        let first = sample_state("first", Orientation::Horizontal);
+        let second = sample_state("second", Orientation::Vertical);
+        write_state(&path, &first).unwrap();
+        write_state(&path, &second).unwrap();
+        let backup = backup_state_path(&path);
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        std::fs::write(&path, b"tampered").unwrap();
+        let third = sample_state("third", Orientation::Horizontal);
+        write_state(&path, &third).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        assert_eq!(load_state(&path).unwrap(), third);
+    }
+
+    #[test]
+    fn a_future_version_falls_back_to_the_backup() {
+        let dir = TempDir::new("future-version");
+        let path = dir.join("state.json");
+        let first = sample_state("first", Orientation::Horizontal);
+        let second = sample_state("second", Orientation::Vertical);
+        write_state(&path, &first).unwrap();
+        write_state(&path, &second).unwrap();
+        let mut future = second;
+        future.version = STATE_VERSION + 100;
+        std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+
+        let restored = load_or_quarantine(&path).expect("valid backup should be used");
+        assert_eq!(restored, first);
+        assert!(dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn v3_upgrade_preserves_the_restored_binary_geometry() {
+        let legacy = sample_legacy_v3_state("geometry");
+        let dir = TempDir::new("upgrade-geometry");
+        let path = dir.join("state.json");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let migrated = load_state(&path).unwrap();
+        let original = legacy.workspaces.get(&1).unwrap();
+        let upgraded = migrated.workspaces.get(&1).unwrap();
+        let downgraded =
+            i3neu_wm_core::tree_snapshot_from_container(&upgraded.tree, Rect::new(0, 0, 800, 600))
+                .unwrap();
+        assert_eq!(downgraded, original.tree);
+        assert_eq!(upgraded.registry, original.registry);
+        assert_eq!(upgraded.focused, original.focused);
     }
 
     /// Table-driven validation tests for version-3 state file.

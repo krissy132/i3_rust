@@ -144,20 +144,28 @@ fn leaf_count(state: &serde_json::Value) -> Option<usize> {
 }
 
 /// The largest split ratio in the persisted tree (across all workspaces).
-/// Supports both v2 format (nodes directly under workspace) and v3 format (nodes under tree.nodes).
+/// Supports v2 (nodes directly under workspace), v3 (binary tree.nodes) and
+/// v4 (container tree.nodes). The v4 root node's share is always 1.0 and is
+/// therefore excluded, just like the root split ratio is not a child share.
 fn largest_percent(state: &serde_json::Value) -> Option<f64> {
-    state["workspaces"]
-        .as_object()?
-        .values()
-        .filter_map(|ws| {
-            // v3 format: nodes under tree.nodes
-            ws["tree"]["nodes"]
-                .as_array()
-                .or_else(|| ws["nodes"].as_array()) // v2 format: nodes directly
-        })
-        .flat_map(|nodes| nodes.iter())
-        .filter_map(|node| node["percent"].as_f64())
-        .max_by(f64::total_cmp)
+    let mut largest = None;
+    for ws in state["workspaces"].as_object()?.values() {
+        let nodes = ws["tree"]["nodes"]
+            .as_array()
+            .or_else(|| ws["nodes"].as_array())?;
+        let root = ws["tree"]["root"].as_u64().or_else(|| ws["root"].as_u64());
+        for (index, node) in nodes.iter().enumerate() {
+            if root == Some(index as u64) {
+                continue;
+            }
+            if let Some(percent) = node["percent"].as_f64()
+                && largest.is_none_or(|current: f64| percent > current)
+            {
+                largest = Some(percent);
+            }
+        }
+    }
+    largest
 }
 
 /// The session token in the persisted state.

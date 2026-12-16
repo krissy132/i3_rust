@@ -55,6 +55,26 @@ pub enum CoreError {
     ScreenFull,
 }
 
+impl From<crate::container::ContainerError> for CoreError {
+    fn from(error: crate::container::ContainerError) -> Self {
+        use crate::container::ContainerError as C;
+        use crate::layout::LayoutError;
+
+        match error {
+            C::NodeNotFound(_) => CoreError::InvalidTree,
+            C::WindowNotFound(window) => CoreError::WindowNotFound(window),
+            C::DuplicateWindow(window) => CoreError::DuplicateWindow(window),
+            C::NoFocus => CoreError::NoFocus,
+            C::NoParent | C::ShareTooSmall => CoreError::CannotResize,
+            C::NotContainer(_) | C::InvalidTree => CoreError::InvalidTree,
+            C::TooManyChildren { .. } => CoreError::ScreenFull,
+            C::NoTarget(direction) => CoreError::NoFocusTarget(direction),
+            C::Layout(LayoutError::AreaTooSmall) => CoreError::ScreenFull,
+            C::Layout(_) => CoreError::InvalidTree,
+        }
+    }
+}
+
 /// The window tree for one workspace/screen.
 #[derive(Debug, Clone)]
 pub struct Tree {

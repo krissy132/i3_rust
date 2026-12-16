@@ -5,6 +5,7 @@
 //! structure. That makes the layout logic fully unit- and property-testable
 //! without a display server.
 
+pub mod compat;
 pub mod container;
 pub mod container_snapshot;
 pub mod layout;
@@ -13,6 +14,7 @@ pub mod rect;
 pub mod snapshot;
 pub mod tree;
 
+pub use compat::{DowngradeError, container_snapshot_from_legacy, tree_snapshot_from_container};
 pub use container::{
     ContainerError, ContainerTree, MAX_CHILD_PERCENT, MAX_CONTAINER_CHILDREN, MIN_CHILD_PERCENT,
 };

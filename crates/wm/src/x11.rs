@@ -43,7 +43,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
-use crate::persist::{self, PersistedState, PersistedStateV3, Persister, STATE_VERSION};
+use crate::persist::{self, PersistedState, PersistedStateV4, Persister, STATE_VERSION};
 use crate::session::{Session, Struts, core_direction, split_orientation};
 use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
@@ -935,11 +935,18 @@ impl X11Backend {
         };
         let state = {
             let session = self.sess();
-            PersistedStateV3 {
+            let workspaces = match session.snapshot_all() {
+                Ok(workspaces) => workspaces,
+                Err(err) => {
+                    tracing::warn!(%err, "could not snapshot the session; state file left untouched");
+                    return;
+                }
+            };
+            PersistedStateV4 {
                 version: STATE_VERSION,
                 session_token: token.clone(),
                 current_workspace: session.current_workspace(),
-                workspaces: session.snapshot_all(),
+                workspaces,
             }
         };
         persister.request(state);
@@ -3467,7 +3474,7 @@ impl X11Backend {
                 if let Some(ws) = session.workspace(ws_num) {
                     let ws_layout = ws.layout();
                     if !ws_layout.is_empty() {
-                        layouts.push((ws_num, ws_layout));
+                        layouts.push((ws_num, ws_layout, ws.layout_is_stale()));
                     }
                 }
             }
@@ -3478,40 +3485,59 @@ impl X11Backend {
         const UNFOCUSED_BORDER_PIXEL: u32 = 0x333333; // Dark grey for unfocused
 
         // Apply layout for each workspace
-        for (ws_num, layout) in workspace_layouts {
+        for (ws_num, layout, layout_is_stale) in workspace_layouts {
+            if layout_is_stale {
+                tracing::warn!(
+                    workspace = ws_num,
+                    "layout is stale for this workspace; skipping window geometry updates but keeping focus/EWMH"
+                );
+            }
             for (window, rect) in layout {
                 let focused_here = Some(window) == focused && current_ws == ws_num;
                 let is_fullscreen = self.sess().is_fullscreen(window);
 
-                // Set geometry and border width
-                let aux = ConfigureWindowAux::new()
-                    .x(rect.x)
-                    .y(rect.y)
-                    .width(rect.width)
-                    .height(rect.height);
-                let aux = if is_fullscreen {
-                    // Fullscreen windows are always on top with no border
-                    aux.stack_mode(StackMode::ABOVE).border_width(0)
-                } else if focused_here {
-                    aux.stack_mode(StackMode::ABOVE)
-                        .border_width(FOCUSED_BORDER_WIDTH)
-                } else {
-                    aux.border_width(0)
-                };
-                // VoidCookies drop their errors silently; BadWindow races show up
-                // later in the event stream and are tolerated there.
-                let _ = self.conn.configure_window(window, &aux);
+                if !layout_is_stale {
+                    // Set geometry and border width
+                    let aux = ConfigureWindowAux::new()
+                        .x(rect.x)
+                        .y(rect.y)
+                        .width(rect.width)
+                        .height(rect.height);
+                    let aux = if is_fullscreen {
+                        // Fullscreen windows are always on top with no border
+                        aux.stack_mode(StackMode::ABOVE).border_width(0)
+                    } else if focused_here {
+                        aux.stack_mode(StackMode::ABOVE)
+                            .border_width(FOCUSED_BORDER_WIDTH)
+                    } else {
+                        aux.border_width(0)
+                    };
+                    // VoidCookies drop their errors silently; BadWindow races show up
+                    // later in the event stream and are tolerated there.
+                    let _ = self.conn.configure_window(window, &aux);
 
-                // Set border color via ChangeWindowAttributes
-                let attr_aux = if is_fullscreen {
-                    // No border for fullscreen
-                    ChangeWindowAttributesAux::new()
-                } else if focused_here {
-                    ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
-                } else {
-                    ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
-                };
-                let _ = self.conn.change_window_attributes(window, &attr_aux);
+                    // Set border color via ChangeWindowAttributes
+                    let attr_aux = if is_fullscreen {
+                        // No border for fullscreen
+                        ChangeWindowAttributesAux::new()
+                    } else if focused_here {
+                        ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
+                    } else {
+                        ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
+                    };
+                    let _ = self.conn.change_window_attributes(window, &attr_aux);
+                } else if focused_here || is_fullscreen {
+                    // Even with a stale layout we still need to manage stacking/borders
+                    // for fullscreen and the focused window.
+                    let attr_aux = if is_fullscreen {
+                        ChangeWindowAttributesAux::new()
+                    } else if focused_here {
+                        ChangeWindowAttributesAux::new().border_pixel(FOCUSED_BORDER_PIXEL)
+                    } else {
+                        ChangeWindowAttributesAux::new().border_pixel(UNFOCUSED_BORDER_PIXEL)
+                    };
+                    let _ = self.conn.change_window_attributes(window, &attr_aux);
+                }
             }
         }
         // Focus the focused window on the current workspace
