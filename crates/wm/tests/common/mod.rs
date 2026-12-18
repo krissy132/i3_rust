@@ -7,7 +7,7 @@
 //!   Xvfb cannot be found, started, or reached, the test *fails loudly*
 //!   instead of silently passing. Only on platforms where X11 testing is
 //!   explicitly unsupported (the Windows dev box) does the harness print
-//!   [`SKIP_MSG`] — a loud, grep-able marker that [`scripts/check.sh`] and CI
+//!   [`SKIP_MSG`] — a loud, grep-able marker that quality-gate tooling and CI
 //!   treat as an incomplete run, so a skipped X11 test can never look green.
 //! - [`Xvfb`], [`Wm`] and [`Xterm`] kill their child processes (and remove
 //!   their temporary files) on drop, so even a panicking test leaves no
@@ -43,7 +43,7 @@ use x11rb::rust_connection::RustConnection;
 use i3neu_wm_core::Rect;
 
 /// Printed by every X11 test that had to skip because this platform cannot
-/// run X11 at all. Deliberately unique and grep-able: `scripts/check.sh` and
+/// run X11 at all. Deliberately unique and grep-able: quality-gate tooling and
 /// CI fail the run when they see it, because a skipped X11 test is not a
 /// passed integration test.
 pub const SKIP_MSG: &str = "X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)";

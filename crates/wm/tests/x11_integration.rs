@@ -5,7 +5,7 @@
 //! cannot be found, started, or reached, the test fails loudly with the exact
 //! cause (see [`common::SetupError`]). Only on platforms where X11 testing is
 //! unsupported (the Windows dev box) is the test skipped, with the loud
-//! [`common::SKIP_MSG`] marker that `scripts/check.sh` and CI treat as an
+//! [`common::SKIP_MSG`] marker that quality-gate tooling and CI treat as an
 //! incomplete run.
 //!
 //! The WM does not reparent: test windows stay direct children of the root
@@ -23,6 +23,7 @@ use common::{
 };
 use i3neu_wm_core::Rect;
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
 /// The full screen, as a rect.
 const FULL: Rect = Rect::new(0, 0, SCREEN_W, SCREEN_H);
@@ -556,6 +557,106 @@ fn window_title_updates_are_reported() {
 
     // Clean up
     client.destroy(win);
+}
+
+#[test]
+fn ewmh_focus_and_fullscreen_client_messages_are_applied() {
+    let Some(env) = setup() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let first = env.client.create_window("ewmh-first", false);
+    env.client.map_window(first);
+    env.client.wait_tiled(first);
+    let second = env.client.create_window("ewmh-second", false);
+    env.client.map_window(second);
+    env.client.wait_focus(second);
+    let first_rect = env.client.geometry(first).expect("first window geometry");
+
+    let active = env.client.intern("_NET_ACTIVE_WINDOW").unwrap();
+    assert_eq!(
+        env.client.property_window(env.client.root, active),
+        Some(second)
+    );
+
+    let focus_message = x11rb::protocol::xproto::ClientMessageEvent::new(
+        32,
+        first,
+        active,
+        x11rb::protocol::xproto::ClientMessageData::from([1, 0, 0, 0, 0]),
+    );
+    env.client
+        .conn()
+        .send_event(
+            false,
+            env.client.root,
+            x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            focus_message,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    env.client.conn().flush().unwrap();
+    env.client.wait_focus(first);
+    assert_eq!(
+        env.client.property_window(env.client.root, active),
+        Some(first)
+    );
+
+    let state = env.client.intern("_NET_WM_STATE").unwrap();
+    let fullscreen = env.client.intern("_NET_WM_STATE_FULLSCREEN").unwrap();
+    let enter_message = x11rb::protocol::xproto::ClientMessageEvent::new(
+        32,
+        first,
+        state,
+        x11rb::protocol::xproto::ClientMessageData::from([1, fullscreen, 0, 1, 0]),
+    );
+    env.client
+        .conn()
+        .send_event(
+            false,
+            env.client.root,
+            x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            enter_message,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    env.client.conn().flush().unwrap();
+    env.client.wait_rects(&[(first, FULL)]);
+    assert!(
+        env.client
+            .property_atom_list(first, state)
+            .contains(&fullscreen)
+    );
+
+    let toggle_message = x11rb::protocol::xproto::ClientMessageEvent::new(
+        32,
+        first,
+        state,
+        x11rb::protocol::xproto::ClientMessageData::from([2, fullscreen, 0, 1, 0]),
+    );
+    env.client
+        .conn()
+        .send_event(
+            false,
+            env.client.root,
+            x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT
+                | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            toggle_message,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    env.client.conn().flush().unwrap();
+    env.client.wait_rects(&[(first, first_rect)]);
+    assert!(
+        !env.client
+            .property_atom_list(first, state)
+            .contains(&fullscreen)
+    );
 }
 
 /// Test that EWMH atoms are set correctly on startup.

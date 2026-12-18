@@ -273,14 +273,25 @@ fn garbage_and_oversized_lines_never_kill_the_server() {
 
     // An oversized line (> 1 MiB) kills only that connection…
     let mut oversized = socket::connect(&env.wm.socket).expect("connect to IPC socket");
-    oversized
-        .write_line(&"x".repeat(2 * 1024 * 1024))
-        .expect("write oversized line");
-    assert!(
-        oversized
+    let rejected = match oversized.write_line(&"x".repeat(2 * 1024 * 1024)) {
+        Ok(()) => oversized
             .read_line()
             .expect("read after oversized line")
             .is_none(),
+        // The bounded server reader closes as soon as the limit is exceeded,
+        // so an already-blocked writer can observe the shutdown directly.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            true
+        }
+        Err(err) => panic!("unexpected oversized-line write error: {err}"),
+    };
+    assert!(
+        rejected,
         "server should have closed the oversized-line connection"
     );
 

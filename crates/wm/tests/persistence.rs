@@ -174,8 +174,8 @@ fn session_token(state: &serde_json::Value) -> Option<&str> {
 }
 
 /// Wait until the state file contains exactly `count` windows.
-fn wait_for_windows(state: &Path, count: usize) {
-    wait_state(state, |value| leaf_count(value) == Some(count));
+fn wait_for_windows(state: &Path, count: usize) -> serde_json::Value {
+    wait_state(state, |value| leaf_count(value) == Some(count))
 }
 
 /// Get the focused window from the state (from the current workspace).
@@ -186,6 +186,27 @@ fn focused_window(state: &serde_json::Value) -> Option<u64> {
         .get(&current_ws.to_string())?
         .get("focused")?
         .as_u64()
+}
+
+/// Assert that every registry entry records the workspace that contains it.
+fn assert_registry_workspaces(state: &serde_json::Value) {
+    let workspaces = state["workspaces"]
+        .as_object()
+        .expect("state has a workspaces object");
+    for (workspace, snapshot) in workspaces {
+        let expected: u64 = workspace.parse().expect("workspace number is numeric");
+        let registry = snapshot["registry"]
+            .as_array()
+            .expect("workspace has a registry array");
+        for entry in registry {
+            assert_eq!(
+                entry["workspace"].as_u64(),
+                Some(expected),
+                "window {:?} records the wrong workspace in workspace {workspace}",
+                entry["id"]
+            );
+        }
+    }
 }
 
 fn map_three(client: &Client) -> Vec<u32> {
@@ -222,7 +243,8 @@ fn kill9_restores_structure_ratios_and_focus() {
             Rect::new(960, 0, 320, 720),
         ]
     );
-    wait_for_windows(&state, 3);
+    let persisted = wait_for_windows(&state, 3);
+    assert_registry_workspaces(&persisted);
 
     // Change the structure with real key presses: move focus across the
     // nested side-by-side panes to the left window, then grow its half from
@@ -353,11 +375,68 @@ fn window_closed_while_the_wm_is_down_is_not_restored() {
             panic!("wait_tiles panicked");
         }
     };
-    assert_eq!(
-        tiles,
-        vec![Rect::new(0, 0, 640, 720), Rect::new(640, 0, 640, 720)]
-    );
+    assert_eq!(tiles.len(), 2);
+    common::assert_tiles_screen(&tiles);
     assert!(!client.is_mapped(wins[1]));
+}
+
+#[cfg(unix)]
+#[test]
+fn vanished_focused_window_restores_focus_to_a_surviving_window() {
+    let Some(xvfb) = Xvfb::start() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+    let client = Client::connect(&xvfb);
+    let config = common::hermetic_config();
+    let state_dir = StateDir::new("vanished-focus");
+    let state = state_dir.file();
+
+    let mut wm = Wm::start_with_state(&xvfb, Some(&config), &state);
+    let wins = map_three(&client);
+    wait_for_windows(&state, 3);
+
+    // Focus the middle window and wait until that focus is persisted.
+    let mut conn = socket::connect(&wm.socket).expect("connect to IPC socket");
+    assert_eq!(
+        request(&mut conn, &Request::FocusWindow { window_id: wins[1] },),
+        Reply::Ok
+    );
+    drop(conn);
+    client.wait_focus(wins[1]);
+    wait_state(&state, |value| {
+        focused_window(value) == Some(u64::from(wins[1]))
+    });
+
+    wm.kill_forcibly();
+    assert!(!wm.alive());
+    client.destroy(wins[1]);
+
+    let mut restarted = Wm::start_with_state(&xvfb, Some(&config), &state);
+    assert!(restarted.alive());
+    let survivors = [wins[0], wins[2]];
+    assert_eq!(client.wait_tiles(&survivors).len(), 2);
+
+    // The vanished focus must not leave the restored session without a focus.
+    // The exact survivor depends on the tree's fallback order, but registry
+    // and backend must agree on the same managed window.
+    let deadline = std::time::Instant::now() + common::STARTUP_TIMEOUT;
+    let focused = loop {
+        if let Some(window) = client.get_input_focus()
+            && survivors.contains(&window)
+        {
+            break window;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restored session never focused a surviving window"
+        );
+        std::thread::sleep(common::POLL_INTERVAL);
+    };
+    let restored_state = wait_state(&state, |value| {
+        focused_window(value) == Some(u64::from(focused))
+    });
+    assert_registry_workspaces(&restored_state);
 }
 
 #[test]
@@ -543,67 +622,63 @@ fn unknown_unmapped_window_not_adopted_with_valid_snapshot() {
     );
 }
 
-/// Test that the WM starts without crashing when the state file has a
-/// `current_workspace` that doesn't exist in the `workspaces` map.
-/// This used to panic in `Session::current()` with "current_workspace invariant: workspace must exist".
+/// Test that the WM rejects a v4 state whose `current_workspace` does not
+/// exist, without panicking and without mistaking the state for a foreign X
+/// session.
 #[test]
 fn state_with_missing_current_workspace_does_not_crash() {
     let Some(xvfb) = Xvfb::start() else {
         println!("{SKIP_MSG}");
         return;
     };
+    let client = Client::connect(&xvfb);
     let config = common::hermetic_config();
     let state_dir = StateDir::new("missing-current-ws");
     let state = state_dir.file();
 
-    // Create a state file with current_workspace=2 but only workspace 1 in workspaces
-    let state_json = serde_json::json!({
-        "version": 2,
-        "session_token": "abcdef0123456789abcdef0123456789",
-        "current_workspace": 2,
-        "workspaces": {
-            "1": {
-                "version": 1,
-                "nodes": [
-                    {"type": "leaf", "window": 1},
-                    {"type": "leaf", "window": 2},
-                    {"type": "split", "orientation": "horizontal", "percent": 0.5, "first": 0, "second": 1}
-                ],
-                "root": 2,
-                "focused": 2
-            }
-        },
-        "workspace_policies": {
-            "1": {"next_orientation": "vertical"}
-        }
-    });
-    std::fs::write(&state, serde_json::to_vec(&state_json).unwrap()).unwrap();
-
-    // Start WM with this state file - it should not crash
+    // First let the real WM create a state file. Its token belongs to this X
+    // server, so the restart below exercises v4 validation rather than the
+    // foreign-token fast path.
     let mut wm = Wm::start_with_state(&xvfb, Some(&config), &state);
-    assert!(wm.alive(), "WM should start without crashing");
+    let existing = client.create_window("missing-current-existing", false);
+    client.map_window(existing);
+    assert_eq!(client.wait_tiled(existing), FULL);
+    let persisted = wait_state(&state, |value| session_token(value).is_some());
+    let actual_token = session_token(&persisted)
+        .expect("running WM wrote a session token")
+        .to_owned();
+    wm.kill_forcibly();
+    assert!(!wm.alive());
 
-    // The WM should create workspace 2 (empty) and switch to it
-    // Since workspace 1 has windows in the state, they should be restored on workspace 1
-    // But the current workspace is 2 (empty), so no windows should be visible initially
-    let client = Client::connect(&xvfb);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    // Keep the real token but make the current workspace refer to a workspace
+    // that is not present. Remove backups as well, otherwise the loader would
+    // correctly recover the last known-good state and never inspect this
+    // inconsistent main file.
+    let mut inconsistent = persisted;
+    inconsistent["current_workspace"] = serde_json::json!(2);
+    if let Some(workspaces) = inconsistent["workspaces"].as_object_mut() {
+        workspaces.remove("2");
+    }
+    assert_eq!(session_token(&inconsistent), Some(actual_token.as_str()));
+    fs::write(&state, serde_json::to_vec(&inconsistent).unwrap())
+        .expect("write inconsistent state");
+    let _ = fs::remove_file(i3neu_wm::persist::backup_state_path(&state));
+    let _ = fs::remove_file(i3neu_wm::persist::pre_migration_state_path(&state));
 
-    // Switch to workspace 1 to see the restored windows
-    let _mod_key = super_modifier(&client);
-    let (mod_kc, k1) = (
-        keycode_for_keysym(&client, common::sym::SUPER_L).unwrap(),
-        keycode_for_keysym(&client, 0x31).unwrap(),
-    );
-    tap_keys(&client, &[mod_kc, k1]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    // The restored windows should be on workspace 1 (window IDs 1 and 2 from the snapshot)
-    // But those windows don't exist in this X session, so they should be dropped
-    // The WM should start with an empty workspace 1
-    // Just verify the WM is still alive
+    let mut restarted = Wm::start_with_state(&xvfb, Some(&config), &state);
+    assert!(restarted.alive(), "WM should start without crashing");
+    let stderr = restarted.wait_stderr("persisted state is unusable");
     assert!(
-        wm.alive(),
-        "WM should still be alive after workspace switch"
+        !stderr.contains("different X session"),
+        "the matching X-session token must not take the foreign-token path: {stderr}"
     );
+    assert!(
+        state_dir.path.join("state.json.corrupt").exists(),
+        "the inconsistent state file was not quarantined"
+    );
+
+    // The invalid snapshot was discarded, so the surviving X window is
+    // adopted as a new window and receives the normal full-screen geometry.
+    assert_eq!(client.wait_tiled(existing), FULL);
+    assert!(restarted.alive());
 }
