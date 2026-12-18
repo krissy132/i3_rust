@@ -19,28 +19,31 @@
 //! pretending to work.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::ffi::OsString;
+use std::io::{BufReader, Read, Write};
 use std::panic;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
-use i3neu_config::{Action, Config};
+use i3neu_config::{Action, Config, fallback::CONFIG_PATH_ENV_VAR, model::AppearanceConfig};
+use i3neu_protocol::SOCKET_ENV_VAR;
 use i3neu_wm_core::{Direction, Rect, WindowId};
-use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo, NotifyMask};
 use x11rb::protocol::xproto::{
     Allow, AtomEnum, ButtonIndex, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux,
     ClientMessageData, ClientMessageEvent, ConfigureRequestEvent, ConfigureWindowAux,
-    ConnectionExt, EventMask, GrabMode, InputFocus, KeyPressEvent, MapRequestEvent, MapState,
-    Mapping, MappingNotifyEvent, ModMask, PropMode, Property, PropertyNotifyEvent, StackMode,
-    Window, WindowClass,
+    ConnectionExt, CreateGCAux, Cursor, EventMask, Gcontext, GrabMode, ImageFormat, ImageOrder,
+    InputFocus, KeyPressEvent, MapRequestEvent, MapState, Mapping, MappingNotifyEvent, ModMask,
+    Pixmap, PropMode, Property, PropertyNotifyEvent, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
+use x11rb::{CURRENT_TIME, NONE};
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, PersistedStateV4, Persister, STATE_VERSION};
@@ -68,6 +71,23 @@ const SESSION_TOKEN_ATOM_NAME: &str = "_I3NEU_SESSION_TOKEN";
 
 /// One keybinding-triggered resize step, as a share of the screen.
 const RESIZE_STEP: f64 = 0.05;
+
+/// Maximum cursor width and height accepted from a configured image.
+///
+/// Real cursors are tiny. The limit also keeps a malformed or hostile image
+/// from forcing a multi-megabyte allocation before the X11 request-size check
+/// can reject it.
+const MAX_CURSOR_WIDTH: u32 = 1024;
+const MAX_CURSOR_HEIGHT: u32 = 1024;
+
+/// Maximum number of pixels accepted in one cursor image.
+const MAX_CURSOR_PIXELS: u64 = 1024 * 1024;
+
+/// Bytes in a core `PutImage` request before its image data.
+///
+/// The request header and fixed arguments occupy 24 bytes; the final image
+/// bytes may need up to three bytes of protocol padding.
+const PUT_IMAGE_REQUEST_OVERHEAD: usize = 24;
 
 /// Test hook: setting `I3NEU_TEST_PANIC_AFTER_EVENTS=<n>` makes the event loop
 /// panic — inside its own panic supervisor — right after processing event *n*.
@@ -151,6 +171,7 @@ struct Atoms {
     utf8_string: u32,
     wm_protocols: u32,
     delete_window: u32,
+    wm_transient_for: u32,
     // EWMH workspace atoms
     net_number_of_desktops: u32,
     net_current_desktop: u32,
@@ -168,6 +189,416 @@ struct Atoms {
     // Strut atoms (for dock/panel detection)
     net_wm_strut: u32,
     net_wm_strut_partial: u32,
+}
+
+/// Temporary X11 resources used while constructing a core cursor.
+///
+/// Core cursors are made from two depth-one pixmaps and one GC per pixmap.
+/// Keeping the resources in this guard means every early return still frees
+/// the resources that were successfully created. All cleanup requests are
+/// checked; cleanup failures are logged because the original construction
+/// error is the actionable one.
+struct CursorBuildResources<'a> {
+    conn: &'a RustConnection,
+    pixmaps: Vec<Pixmap>,
+    gcs: Vec<Gcontext>,
+}
+
+impl<'a> CursorBuildResources<'a> {
+    fn new(conn: &'a RustConnection) -> Self {
+        Self {
+            conn,
+            pixmaps: Vec::new(),
+            gcs: Vec::new(),
+        }
+    }
+}
+
+impl Drop for CursorBuildResources<'_> {
+    fn drop(&mut self) {
+        for gc in self.gcs.drain(..) {
+            match self.conn.free_gc(gc) {
+                Ok(cookie) => {
+                    if let Err(err) = cookie.check() {
+                        tracing::warn!(%gc, %err, "could not free cursor graphics context");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%gc, %err, "could not send cursor graphics-context cleanup");
+                }
+            }
+        }
+        for pixmap in self.pixmaps.drain(..) {
+            free_pixmap_checked(self.conn, pixmap);
+        }
+    }
+}
+
+/// Free a pixmap and report a cleanup failure without panicking.
+fn free_pixmap_checked(conn: &RustConnection, pixmap: Pixmap) {
+    match conn.free_pixmap(pixmap) {
+        Ok(cookie) => {
+            if let Err(err) = cookie.check() {
+                tracing::warn!(%pixmap, %err, "could not free cursor pixmap");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%pixmap, %err, "could not send cursor pixmap cleanup");
+        }
+    }
+}
+
+/// Free a cursor resource and report a cleanup failure without panicking.
+fn free_cursor_checked(conn: &RustConnection, cursor: Cursor) {
+    match conn.free_cursor(cursor) {
+        Ok(cookie) => {
+            if let Err(err) = cookie.check() {
+                tracing::warn!(%cursor, %err, "could not free stale cursor");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%cursor, %err, "could not send stale-cursor cleanup");
+        }
+    }
+}
+
+/// Parse the configuration's `#rrggbb` color syntax into X11's 16-bit RGB
+/// components.
+///
+/// The config validator accepts six hexadecimal digits with an optional `#`
+/// prefix. Returning `None` for every other shape keeps malformed runtime
+/// values from reaching the X server as an arbitrary named color.
+fn parse_hex_color(color: &str) -> Option<(u16, u16, u16)> {
+    let digits = color.trim().trim_start_matches('#');
+    if digits.len() != 6 {
+        return None;
+    }
+    let component = |offset: usize| -> Option<u16> {
+        let high = digits.as_bytes().get(offset)?.to_ascii_lowercase();
+        let low = digits.as_bytes().get(offset + 1)?.to_ascii_lowercase();
+        let digit = |byte: u8| -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        };
+        let value = digit(high)? * 16 + digit(low)?;
+        // Replicate the 8-bit component into both halves of X11's 16-bit
+        // channel so the requested intensity is preserved exactly.
+        Some(u16::from(value) * 257)
+    };
+    Some((component(0)?, component(2)?, component(4)?))
+}
+
+/// Pack a one-bit image in the X11 bitmap format expected by the server.
+///
+/// Core `CreateCursor` accepts depth-one source and mask pixmaps, not RGBA
+/// `ZPixmap` data. The server describes the exact layout in its connection
+/// setup: scanlines are padded to `scanline_pad_bits`, quantized in
+/// `scanline_unit_bits` units, and each unit uses the advertised bit and byte
+/// order. This helper follows all four values instead of assuming the common
+/// 32-bit, least-significant-first layout.
+fn encode_x11_bitmap<F>(
+    width: u32,
+    height: u32,
+    mut bit_at: F,
+    scanline_unit_bits: u8,
+    scanline_pad_bits: u8,
+    bitmap_bit_order: ImageOrder,
+    image_byte_order: ImageOrder,
+) -> Result<Vec<u8>, X11BackendError>
+where
+    F: FnMut(u32, u32) -> bool,
+{
+    if width == 0 || height == 0 {
+        return Err(X11BackendError::Appearance(
+            "cursor image is empty".to_string(),
+        ));
+    }
+
+    let unit_bits = usize::from(scanline_unit_bits);
+    let pad_bits = usize::from(scanline_pad_bits);
+    if !matches!(unit_bits, 8 | 16 | 32) {
+        return Err(X11BackendError::Appearance(format!(
+            "X11 server advertised an invalid bitmap scanline unit: {scanline_unit_bits}"
+        )));
+    }
+    if !matches!(pad_bits, 8 | 16 | 32) || pad_bits < unit_bits || pad_bits % unit_bits != 0 {
+        return Err(X11BackendError::Appearance(format!(
+            "X11 server advertised an invalid bitmap scanline pad: {scanline_pad_bits}"
+        )));
+    }
+
+    let width = usize::try_from(width)
+        .map_err(|_| X11BackendError::Appearance("cursor width is too large".to_string()))?;
+    let height = usize::try_from(height)
+        .map_err(|_| X11BackendError::Appearance("cursor height is too large".to_string()))?;
+    let padded_width = width.div_ceil(pad_bits) * pad_bits;
+    let units_per_row = padded_width / unit_bits;
+    let bytes_per_row = units_per_row * (unit_bits / 8);
+    let data_len = bytes_per_row
+        .checked_mul(height)
+        .ok_or_else(|| X11BackendError::Appearance("cursor bitmap size overflowed".to_string()))?;
+    let mut data = vec![0u8; data_len];
+
+    let least_significant_bit = u8::from(bitmap_bit_order) == u8::from(ImageOrder::LSB_FIRST);
+    let least_significant_byte = u8::from(image_byte_order) == u8::from(ImageOrder::LSB_FIRST);
+    let unit_bytes = unit_bits / 8;
+
+    for y in 0..height {
+        let row_offset = y * bytes_per_row;
+        for unit_index in 0..units_per_row {
+            let mut unit = 0u32;
+            for bit_index in 0..unit_bits {
+                let x = unit_index * unit_bits + bit_index;
+                if x < width && bit_at(x as u32, y as u32) {
+                    let target_bit = if least_significant_bit {
+                        bit_index
+                    } else {
+                        unit_bits - 1 - bit_index
+                    };
+                    unit |= 1u32 << target_bit;
+                }
+            }
+
+            let unit_offset = row_offset + unit_index * unit_bytes;
+            for byte_index in 0..unit_bytes {
+                let shift = if least_significant_byte {
+                    byte_index * 8
+                } else {
+                    (unit_bytes - 1 - byte_index) * 8
+                };
+                data[unit_offset + byte_index] = ((unit >> shift) & 0xff) as u8;
+            }
+        }
+    }
+
+    Ok(data)
+}
+
+/// The two depth-one pixmaps used to build a core X11 cursor.
+///
+/// The source pixmap selects the cursor foreground (bit one) or background
+/// (bit zero). The mask pixmap selects visible source pixels (bit one) or
+/// transparent pixels (bit zero).
+#[derive(Clone, Copy)]
+pub struct CursorBitmapPixmaps {
+    source: Pixmap,
+    mask: Pixmap,
+}
+
+impl CursorBitmapPixmaps {
+    /// The source pixmap passed to `CreateCursor`.
+    pub fn source(self) -> Pixmap {
+        self.source
+    }
+
+    /// The mask pixmap passed to `CreateCursor`.
+    pub fn mask(self) -> Pixmap {
+        self.mask
+    }
+
+    /// Free both pixmaps on `conn`.
+    ///
+    /// The X server copies cursor bitmap data when `CreateCursor` succeeds, so
+    /// these pixmaps can be released as soon as the cursor has been created.
+    pub fn free(self, conn: &RustConnection) {
+        free_pixmap_checked(conn, self.source);
+        free_pixmap_checked(conn, self.mask);
+    }
+}
+
+/// Convert an RGBA cursor image into depth-one source and mask pixmaps.
+///
+/// This is the same upload path used by the window manager. Each pixmap is
+/// written with an `XY_BITMAP` graphics context whose foreground is one and
+/// background is zero; this is required because X11 maps bitmap bit one to
+/// the graphics context's foreground and bit zero to its background.
+///
+/// The returned pixmaps remain owned by the caller. Call
+/// [`CursorBitmapPixmaps::free`] after `CreateCursor` has copied them (or when
+/// finished inspecting them in a test).
+pub fn create_cursor_bitmap_pixmaps(
+    conn: &RustConnection,
+    root: Window,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<CursorBitmapPixmaps, X11BackendError> {
+    X11Backend::validate_cursor_dimensions(width, height)?;
+
+    let width_usize = usize::try_from(width)
+        .map_err(|_| X11BackendError::Appearance("cursor width is too large".to_string()))?;
+    let height_usize = usize::try_from(height)
+        .map_err(|_| X11BackendError::Appearance("cursor height is too large".to_string()))?;
+    let expected_len = width_usize
+        .checked_mul(height_usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| X11BackendError::Appearance("cursor image size overflowed".to_string()))?;
+    if rgba.len() != expected_len {
+        return Err(X11BackendError::Appearance(format!(
+            "cursor RGBA data has {} bytes; expected {expected_len}",
+            rgba.len()
+        )));
+    }
+    if !rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+        return Err(X11BackendError::Appearance(
+            "cursor image is completely transparent".to_string(),
+        ));
+    }
+
+    let (
+        scanline_unit_bits,
+        scanline_pad_bits,
+        bitmap_bit_order,
+        image_byte_order,
+        max_image_bytes,
+    ) = {
+        let setup = conn.setup();
+        let max_request_bytes = usize::from(setup.maximum_request_length).saturating_mul(4);
+        (
+            setup.bitmap_format_scanline_unit,
+            setup.bitmap_format_scanline_pad,
+            setup.bitmap_format_bit_order,
+            setup.image_byte_order,
+            max_request_bytes.saturating_sub(PUT_IMAGE_REQUEST_OVERHEAD + 3),
+        )
+    };
+
+    // The source bit selects the cursor's white foreground for bright pixels
+    // and its black background for dark pixels. The mask contains every
+    // non-transparent pixel.
+    let source_data = encode_x11_bitmap(
+        width,
+        height,
+        |x, y| {
+            let index = ((y as usize) * width_usize + (x as usize)) * 4;
+            if rgba[index + 3] == 0 {
+                return false;
+            }
+            let red = u32::from(rgba[index]);
+            let green = u32::from(rgba[index + 1]);
+            let blue = u32::from(rgba[index + 2]);
+            let luminance = 299 * red + 587 * green + 114 * blue;
+            luminance >= 128_000
+        },
+        scanline_unit_bits,
+        scanline_pad_bits,
+        bitmap_bit_order,
+        image_byte_order,
+    )?;
+    let mask_data = encode_x11_bitmap(
+        width,
+        height,
+        |x, y| {
+            let index = ((y as usize) * width_usize + (x as usize)) * 4;
+            rgba[index + 3] != 0
+        },
+        scanline_unit_bits,
+        scanline_pad_bits,
+        bitmap_bit_order,
+        image_byte_order,
+    )?;
+
+    if source_data.len() > max_image_bytes || mask_data.len() > max_image_bytes {
+        return Err(X11BackendError::Appearance(format!(
+            "cursor bitmap is too large for one X11 PutImage request ({} bytes, limit {max_image_bytes})",
+            source_data.len().max(mask_data.len())
+        )));
+    }
+
+    let width_u16 = u16::try_from(width)
+        .map_err(|_| X11BackendError::Appearance("cursor width exceeds X11 limits".to_string()))?;
+    let height_u16 = u16::try_from(height)
+        .map_err(|_| X11BackendError::Appearance("cursor height exceeds X11 limits".to_string()))?;
+
+    let source_pixmap = Pixmap::from(conn.generate_id().map_err(|err| {
+        X11BackendError::Appearance(format!("cannot allocate cursor pixmap ID: {err}"))
+    })?);
+    let mask_pixmap = Pixmap::from(conn.generate_id().map_err(|err| {
+        X11BackendError::Appearance(format!("cannot allocate cursor mask ID: {err}"))
+    })?);
+    let source_gc = Gcontext::from(conn.generate_id().map_err(|err| {
+        X11BackendError::Appearance(format!("cannot allocate cursor GC ID: {err}"))
+    })?);
+    let mask_gc = Gcontext::from(conn.generate_id().map_err(|err| {
+        X11BackendError::Appearance(format!("cannot allocate cursor mask ID: {err}"))
+    })?);
+
+    let request_error = |err: x11rb::errors::ConnectionError| {
+        X11BackendError::Appearance(format!("could not send X11 cursor request: {err}"))
+    };
+    let reply_error =
+        |err: ReplyError| X11BackendError::Appearance(format!("X11 cursor request failed: {err}"));
+
+    let mut resources = CursorBuildResources::new(conn);
+    conn.create_pixmap(1, source_pixmap, root, width_u16, height_u16)
+        .map_err(request_error)?
+        .check()
+        .map_err(reply_error)?;
+    resources.pixmaps.push(source_pixmap);
+    conn.create_pixmap(1, mask_pixmap, root, width_u16, height_u16)
+        .map_err(request_error)?
+        .check()
+        .map_err(reply_error)?;
+    resources.pixmaps.push(mask_pixmap);
+
+    // For XY_BITMAP, bit one uses the graphics context's foreground and bit
+    // zero uses its background. Set both explicitly so the server stores the
+    // intended one and zero values instead of its defaults.
+    let bitmap_gc = CreateGCAux::new().foreground(1).background(0);
+    conn.create_gc(source_gc, source_pixmap, &bitmap_gc)
+        .map_err(request_error)?
+        .check()
+        .map_err(reply_error)?;
+    resources.gcs.push(source_gc);
+    conn.create_gc(mask_gc, mask_pixmap, &bitmap_gc)
+        .map_err(request_error)?
+        .check()
+        .map_err(reply_error)?;
+    resources.gcs.push(mask_gc);
+
+    conn.put_image(
+        ImageFormat::XY_BITMAP,
+        source_pixmap,
+        source_gc,
+        width_u16,
+        height_u16,
+        0,
+        0,
+        0,
+        1,
+        &source_data,
+    )
+    .map_err(request_error)?
+    .check()
+    .map_err(reply_error)?;
+    conn.put_image(
+        ImageFormat::XY_BITMAP,
+        mask_pixmap,
+        mask_gc,
+        width_u16,
+        height_u16,
+        0,
+        0,
+        0,
+        1,
+        &mask_data,
+    )
+    .map_err(request_error)?
+    .check()
+    .map_err(reply_error)?;
+
+    // The pixmaps must outlive this helper so the caller can create the
+    // cursor (or inspect their server-side contents in an integration test).
+    // Clear the guard's ownership now that both uploads have succeeded.
+    resources.pixmaps.clear();
+    Ok(CursorBitmapPixmaps {
+        source: source_pixmap,
+        mask: mask_pixmap,
+    })
 }
 
 /// A monitor (output) as reported by RandR.
@@ -272,12 +703,51 @@ pub enum X11BackendError {
 
 /// Where the config lives, so the X11 side can reload it for a `Reload`
 /// keybinding with exactly the code the IPC server uses.
+///
+/// Besides the config file and its backup, it carries the IPC socket path
+/// of the running WM: spawned editor launcher processes are given the
+/// running WM's config path and socket (see [`spawn_env`]).
 #[derive(Debug, Clone)]
 pub struct ConfigPaths {
     /// The primary config file on disk.
     pub path: std::path::PathBuf,
     /// The last-known-good backup (`<path>.bak`).
     pub backup: std::path::PathBuf,
+    /// The IPC socket path of the running WM.
+    pub socket: std::path::PathBuf,
+}
+
+/// Whether a spawn command refers to the configuration editor.
+///
+/// The default binding runs `config`; a config may also spawn the
+/// `i3neu-gui` binary directly. Only these commands are given the WM's
+/// config path and IPC socket; every other command keeps the inherited
+/// environment.
+fn is_editor_command(command: &str) -> bool {
+    let first = command.split_whitespace().next().unwrap_or("");
+    // A command may name a path (`./config`, `/usr/local/bin/i3neu-gui`);
+    // only the file name decides.
+    let name = first.rsplit('/').next().unwrap_or(first);
+    name == "config" || name == "i3neu-gui"
+}
+
+/// The environment entries to set on the child of a spawned command.
+///
+/// Editor launcher commands get the WM's actual config path and IPC socket,
+/// so the editor they start opens the same config file as the WM and
+/// reloads the same IPC socket. Every other command gets no entry: it
+/// keeps the inherited environment.
+fn spawn_env(command: &str, paths: Option<&ConfigPaths>) -> Vec<(String, OsString)> {
+    if !is_editor_command(command) {
+        return Vec::new();
+    }
+    let Some(paths) = paths else {
+        return Vec::new();
+    };
+    vec![
+        (CONFIG_PATH_ENV_VAR.to_string(), paths.path.clone().into()),
+        (SOCKET_ENV_VAR.to_string(), paths.socket.clone().into()),
+    ]
 }
 
 /// The keyboard as the running X server reports it, plus the grab plan for the
@@ -311,6 +781,17 @@ fn holds_combination(grabs: &[Grab], grab: &Grab) -> bool {
     grabs
         .iter()
         .any(|held| held.keycode == grab.keycode && held.modifiers == grab.modifiers)
+}
+
+/// Window attributes most recently sent to the X server. Keeping this small
+/// applied-state cache lets focus changes avoid resending identical geometry
+/// and lets appearance reloads update only colors that really changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedWindowState {
+    rect: Rect,
+    border_width: u32,
+    border_pixel: Option<u32>,
+    raised: bool,
 }
 
 /// The X11 side of the window manager: connection, session, and atom cache.
@@ -385,10 +866,24 @@ pub struct X11Backend {
     focus_border_pixel: Option<u32>,
     /// Cached pixel value for the unfocused window border color.
     unfocus_border_pixel: Option<u32>,
-    /// Cached pixel value for the root background color.
-    background_pixel: Option<u32>,
-    /// Path to a PNG image to use as the mouse cursor, if configured.
+    /// Path to the PNG image whose custom cursor is currently installed.
+    ///
+    /// This tracks the *active* cursor, not merely the desired config value:
+    /// a failed image load must leave the previous usable cursor in place.
     cursor_image_path: Option<String>,
+    /// The custom cursor resource currently installed on the root window.
+    ///
+    /// It is freed only after the root has been switched to its replacement,
+    /// so a failed reload can never leave the root pointing at a freed XID.
+    custom_cursor: Option<Cursor>,
+    /// Last geometry/border state sent for each managed window.
+    applied_windows: HashMap<Window, AppliedWindowState>,
+    /// Last published `_NET_CLIENT_LIST`; `None` means never published.
+    published_client_list: Option<Vec<Window>>,
+    /// Last published `_NET_WM_DESKTOP` value per window.
+    published_window_desktops: HashMap<Window, u32>,
+    /// Last published `_NET_ACTIVE_WINDOW` value (`None` means no active client).
+    published_active_window: Option<Window>,
 }
 
 impl X11Backend {
@@ -428,6 +923,7 @@ impl X11Backend {
                 utf8_string: 0,
                 wm_protocols: 0,
                 delete_window: 0,
+                wm_transient_for: 0,
                 // EWMH workspace atoms
                 net_number_of_desktops: 0,
                 net_current_desktop: 0,
@@ -469,8 +965,12 @@ impl X11Backend {
             strut_windows: HashMap::new(),
             focus_border_pixel: None,
             unfocus_border_pixel: None,
-            background_pixel: None,
             cursor_image_path: None,
+            custom_cursor: None,
+            applied_windows: HashMap::new(),
+            published_client_list: None,
+            published_window_desktops: HashMap::new(),
+            published_active_window: None,
         };
         backend.resolve_atoms();
 
@@ -503,167 +1003,271 @@ impl X11Backend {
     /// Set a solid background color on the root window.
     ///
     /// Uses the color from `[appearance] background_color` if configured,
-    /// otherwise falls back to `#1e1e2e` (dark blue-grey).
-    /// If allocation fails, falls back to black (pixel 0).
+    /// otherwise uses the documented model default (`#1e1e2e`). A failed
+    /// color allocation or X11 request leaves the previous usable background
+    /// in place.
     fn set_root_background(&mut self) {
+        let defaults = AppearanceConfig::default();
         let bg_color = self
             .config
             .appearance
             .as_ref()
-            .and_then(|a| a.background_color.as_deref())
+            .and_then(|appearance| appearance.background_color.as_deref())
+            .or(defaults.background_color.as_deref())
             .unwrap_or("#1e1e2e");
 
-        let pixel = self
-            .conn
-            .alloc_named_color(self.default_colormap, bg_color.as_bytes())
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|reply| reply.pixel)
-            .unwrap_or(0); // Fallback to black (pixel 0)
+        let Some(pixel) = self.alloc_color_pixel(bg_color) else {
+            tracing::warn!(
+                color = bg_color,
+                "could not allocate the root background color"
+            );
+            return;
+        };
 
-        self.background_pixel = Some(pixel);
-
-        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().background_pixel(pixel);
-        let _ = self.conn.change_window_attributes(self.root, &aux);
-        // Ignore errors — background is cosmetic, not critical.
+        let aux = ChangeWindowAttributesAux::new().background_pixel(pixel);
+        match self.conn.change_window_attributes(self.root, &aux) {
+            Ok(cookie) => match cookie.check() {
+                Ok(()) => {
+                    self.clear_root_background();
+                }
+                Err(err) => {
+                    tracing::warn!(color = bg_color, %err, "could not set the root background color");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(color = bg_color, %err, "could not send the root background color");
+            }
+        }
     }
 
-    /// Allocate a named color (e.g. `"#78a9ff"`) and return its pixel value.
+    /// Repaint the root with its current background color.
     ///
-    /// Returns `None` if the color cannot be allocated.
-    fn alloc_named_color_pixel(&self, color_name: &str) -> Option<u32> {
+    /// Changing the root window's background attribute does not repaint pixels
+    /// that the server has already materialized. `ClearArea` forces that
+    /// repaint without generating expose events. Very large virtual desktops
+    /// are cleared in protocol-sized tiles because `ClearArea` uses 16-bit
+    /// dimensions.
+    fn clear_root_background(&self) {
+        let width = self.screen_rect.width;
+        let height = self.screen_rect.height;
+        if width == 0 || height == 0 {
+            return;
+        }
+        const TILE: u32 = u16::MAX as u32;
+        for y in (0..height).step_by(TILE as usize) {
+            let tile_height = TILE.min(height - y);
+            for x in (0..width).step_by(TILE as usize) {
+                let tile_width = TILE.min(width - x);
+                match self.conn.clear_area(
+                    false,
+                    self.root,
+                    x as i16,
+                    y as i16,
+                    tile_width as u16,
+                    tile_height as u16,
+                ) {
+                    Ok(cookie) => {
+                        if let Err(err) = cookie.check() {
+                            tracing::warn!(%err, "could not repaint the root background");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "could not send the root-background repaint");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Allocate a configured hex color and return its X11 pixel value.
+    ///
+    /// Returns `None` if the color is malformed or cannot be allocated in the
+    /// root window's default colormap.
+    fn alloc_color_pixel(&self, color: &str) -> Option<u32> {
+        let (red, green, blue) = parse_hex_color(color)?;
         self.conn
-            .alloc_named_color(self.default_colormap, color_name.as_bytes())
+            .alloc_color(self.default_colormap, red, green, blue)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| reply.pixel)
     }
 
-    /// Load a PNG image and install it as the X11 cursor.
+    /// Open a cursor image and determine its format from the file content.
+    fn open_cursor_image_reader(
+        path: &str,
+    ) -> Result<image::ImageReader<BufReader<std::fs::File>>, X11BackendError> {
+        let file = std::fs::File::open(path).map_err(|err| {
+            X11BackendError::Appearance(format!("cannot open cursor image: {err}"))
+        })?;
+        image::ImageReader::new(BufReader::new(file))
+            .with_guessed_format()
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("cannot inspect cursor image: {err}"))
+            })
+    }
+
+    /// Load an image and install it as the X11 cursor.
     ///
-    /// The PNG is decoded with the `image` crate, uploaded as a pixmap, and an
-    /// alpha mask is derived from the alpha channel. The cursor hotspot is
-    /// (0, 0).
+    /// The core X11 cursor protocol accepts two depth-one bitmaps: a source
+    /// bitmap (foreground versus background pixels) and a shape mask. RGBA
+    /// `ZPixmap` bytes are therefore *not* uploaded to either pixmap. The PNG
+    /// is reduced to those two bitmaps, with the alpha channel defining the
+    /// visible shape. The cursor hotspot is (0, 0).
     ///
     /// Returns an error if the file cannot be read, decoded, or the cursor
-    /// cannot be created.
-    fn set_cursor_from_png(&mut self, path: &str) -> Result<(), X11BackendError> {
-        let img = image::open(path)
-            .map_err(|e| X11BackendError::Appearance(format!("cannot open cursor image: {e}")))?
+    /// cannot be created. The previous cursor remains installed on every
+    /// failure path.
+    fn set_cursor_from_image(&mut self, path: &str) -> Result<(), X11BackendError> {
+        // Read the dimensions before decoding the pixels. This rejects an
+        // oversized image without first allocating the full RGBA buffer.
+        let reader = Self::open_cursor_image_reader(path)?;
+        let (width, height) = reader.into_dimensions().map_err(|err| {
+            X11BackendError::Appearance(format!("cannot read cursor image dimensions: {err}"))
+        })?;
+        Self::validate_cursor_dimensions(width, height)?;
+
+        // Decode from the file content rather than from its extension. The
+        // configured path need not end in `.png`, and a valid PNG with another
+        // suffix must still work. The second reader keeps the dimension probe
+        // allocation-free.
+        let img = Self::open_cursor_image_reader(path)?
+            .decode()
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("cannot decode cursor image: {err}"))
+            })?
             .into_rgba8();
-        let (width, height) = img.dimensions();
+        let (decoded_width, decoded_height) = img.dimensions();
+        if decoded_width != width || decoded_height != height {
+            return Err(X11BackendError::Appearance(
+                "cursor image dimensions changed while it was being decoded".to_string(),
+            ));
+        }
+        if !img.pixels().any(|pixel| pixel[3] != 0) {
+            return Err(X11BackendError::Appearance(
+                "cursor image is completely transparent".to_string(),
+            ));
+        }
+
+        let rgba = img.as_raw();
+        // Every XID is allocated by this connection. Fixed XIDs can collide
+        // with another resource and are not tied to the X server's range.
+        let cursor_id = Cursor::from(self.conn.generate_id().map_err(|err| {
+            X11BackendError::Appearance(format!("cannot allocate cursor ID: {err}"))
+        })?);
+        let bitmaps = create_cursor_bitmap_pixmaps(&self.conn, self.root, width, height, rgba)?;
+
+        let request_error = |err: x11rb::errors::ConnectionError| {
+            X11BackendError::Appearance(format!("could not send X11 cursor request: {err}"))
+        };
+        let reply_error = |err: ReplyError| {
+            X11BackendError::Appearance(format!("X11 cursor request failed: {err}"))
+        };
+        let create_result = self
+            .conn
+            .create_cursor(
+                cursor_id,
+                bitmaps.source(),
+                bitmaps.mask(),
+                0xffff,
+                0xffff,
+                0xffff,
+                0x0000,
+                0x0000,
+                0x0000,
+                0,
+                0,
+            )
+            .map_err(request_error)
+            .and_then(|cookie| cookie.check().map_err(reply_error));
+        if let Err(err) = create_result {
+            bitmaps.free(&self.conn);
+            return Err(err);
+        }
+
+        // The X server copies the bitmap data when it creates the cursor, so
+        // the temporary pixmaps and graphics contexts can now be released.
+        bitmaps.free(&self.conn);
+        if let Err(err) =
+            Self::install_cursor(&self.conn, self.root, &mut self.custom_cursor, cursor_id)
+        {
+            free_cursor_checked(&self.conn, cursor_id);
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    /// Validate cursor dimensions before decoding or converting them to X11's
+    /// 16-bit request fields.
+    fn validate_cursor_dimensions(width: u32, height: u32) -> Result<(), X11BackendError> {
         if width == 0 || height == 0 {
             return Err(X11BackendError::Appearance(
                 "cursor image is empty".to_string(),
             ));
         }
-        let width_u16 = width as u16;
-        let height_u16 = height as u16;
-
-        // Use fixed XIDs — cursor setup runs only once per config load, so
-        // collisions with other resources are extremely unlikely.
-        let cursor_id = x11rb::protocol::xproto::Cursor::from(1000u32);
-        let pixmap_id = x11rb::protocol::xproto::Pixmap::from(1001u32);
-        let gc_id = x11rb::protocol::xproto::Gcontext::from(1002u32);
-        let mask_id = x11rb::protocol::xproto::Pixmap::from(1003u32);
-
-        let create_err = |e: x11rb::errors::ConnectionError| {
-            X11BackendError::Appearance(format!("X11 request failed: {e}"))
-        };
-
-        // Create pixmaps: one for the color image (screen depth), one for the
-        // alpha mask (depth 1).
-        self.conn
-            .create_pixmap(self.depth, pixmap_id, self.root, width_u16, height_u16)
-            .map_err(create_err)?;
-        self.conn
-            .create_pixmap(1, mask_id, self.root, width_u16, height_u16)
-            .map_err(create_err)?;
-
-        // GC for drawing into the pixmaps.
-        self.conn
-            .create_gc(
-                gc_id,
-                pixmap_id,
-                &x11rb::protocol::xproto::CreateGCAux::new(),
-            )
-            .map_err(create_err)?;
-
-        // Upload RGBA image data as a ZPixmap.
-        let rgba = img.into_raw();
-        self.conn
-            .put_image(
-                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
-                pixmap_id,
-                gc_id,
-                width_u16,
-                height_u16,
-                0,
-                0,
-                0,
-                self.depth,
-                &rgba,
-            )
-            .map_err(create_err)?;
-
-        // Build a 1-bit mask from the alpha channel (MSB-first bit order).
-        let row_bytes = (width as usize).div_ceil(8);
-        let mut mask_data = Vec::with_capacity(row_bytes * height as usize);
-        for y in 0..height {
-            for byte_i in 0..row_bytes {
-                let mut byte: u8 = 0;
-                for bit in 0..8 {
-                    let x = byte_i * 8 + bit;
-                    if x < width as usize {
-                        let idx = ((y as usize) * (width as usize) + x) * 4 + 3;
-                        if rgba[idx] > 128 {
-                            byte |= 1 << (7 - bit);
-                        }
-                    }
-                }
-                mask_data.push(byte);
-            }
+        if width > MAX_CURSOR_WIDTH || height > MAX_CURSOR_HEIGHT {
+            return Err(X11BackendError::Appearance(format!(
+                "cursor image is too large ({}x{}); maximum is {MAX_CURSOR_WIDTH}x{MAX_CURSOR_HEIGHT}",
+                width, height
+            )));
         }
-        self.conn
-            .put_image(
-                x11rb::protocol::xproto::ImageFormat::XY_BITMAP,
-                mask_id,
-                gc_id,
-                width_u16,
-                height_u16,
-                0,
-                0,
-                0,
-                1,
-                &mask_data,
-            )
-            .map_err(create_err)?;
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MAX_CURSOR_PIXELS {
+            return Err(X11BackendError::Appearance(format!(
+                "cursor image has too many pixels ({pixels}); maximum is {MAX_CURSOR_PIXELS}"
+            )));
+        }
+        u16::try_from(width).map_err(|_| {
+            X11BackendError::Appearance("cursor width exceeds X11 limits".to_string())
+        })?;
+        u16::try_from(height).map_err(|_| {
+            X11BackendError::Appearance("cursor height exceeds X11 limits".to_string())
+        })?;
+        Ok(())
+    }
 
-        // Create the cursor. Foreground/background are white/black; the mask
-        // controls which parts are transparent.
-        self.conn
-            .create_cursor(
-                cursor_id, pixmap_id, mask_id, 0xffff, 0xffff, 0xffff, // foreground: white
-                0x0000, 0x0000, 0x0000, // background: black
-                0, 0, // hotspot
-            )
-            .map_err(create_err)?;
+    /// Install a newly created cursor on the root window and retire the old
+    /// custom cursor only after the root points at the replacement.
+    fn install_cursor(
+        conn: &RustConnection,
+        root: Window,
+        custom_cursor: &mut Option<Cursor>,
+        cursor: Cursor,
+    ) -> Result<(), X11BackendError> {
+        let aux = ChangeWindowAttributesAux::new().cursor(cursor);
+        conn.change_window_attributes(root, &aux)
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("could not send cursor installation: {err}"))
+            })?
+            .check()
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("could not install cursor: {err}"))
+            })?;
 
-        // Install the cursor on the root window.
-        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(cursor_id);
+        if let Some(previous) = custom_cursor.replace(cursor) {
+            free_cursor_checked(conn, previous);
+        }
+        Ok(())
+    }
+
+    /// Restore the X server's default root cursor and free the custom cursor.
+    fn reset_cursor_to_default(&mut self) -> Result<(), X11BackendError> {
+        // `None` is the root window's initial cursor attribute. On the root it
+        // selects the server's normal pointer instead of hiding the pointer.
+        let aux = ChangeWindowAttributesAux::new().cursor(Cursor::from(NONE));
         self.conn
             .change_window_attributes(self.root, &aux)
-            .map_err(create_err)?;
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("could not send default-cursor reset: {err}"))
+            })?
+            .check()
+            .map_err(|err| {
+                X11BackendError::Appearance(format!("could not restore the default cursor: {err}"))
+            })?;
 
-        // The cursor holds its own copy of the pixmap data, so we can free the
-        // temporary pixmaps and GC.
-        let _ = self.conn.free_pixmap(pixmap_id);
-        let _ = self.conn.free_pixmap(mask_id);
-        let _ = self.conn.free_gc(gc_id);
-
-        // Flush so the cursor change takes effect.
-        let _ = self.conn.flush();
-
+        if let Some(previous) = self.custom_cursor.take() {
+            free_cursor_checked(&self.conn, previous);
+        }
         Ok(())
     }
 
@@ -721,50 +1325,84 @@ impl X11Backend {
     /// means the previous appearance stays in effect.
     fn apply_appearance(&mut self) {
         // Copy out config values first, so we can make mutable calls on self
-        // without borrow conflicts.
+        // without borrow conflicts. Missing appearance values use the model
+        // defaults: a removed `[appearance]` section therefore resets the
+        // previous colors instead of leaving stale values active.
         let (focus_color, unfocus_color, cursor_path) = {
-            let appearance = match &self.config.appearance {
-                Some(a) => a,
-                None => return,
-            };
+            let defaults = AppearanceConfig::default();
+            let appearance = self.config.appearance.as_ref();
             (
                 appearance
-                    .focus_border_color
-                    .as_deref()
-                    .map(|s| s.to_string()),
+                    .and_then(|appearance| appearance.focus_border_color.as_deref())
+                    .or(defaults.focus_border_color.as_deref())
+                    .unwrap_or("#78a9ff")
+                    .to_string(),
                 appearance
-                    .unfocused_border_color
-                    .as_deref()
-                    .map(|s| s.to_string()),
-                appearance.cursor_image.as_deref().map(|s| s.to_string()),
+                    .and_then(|appearance| appearance.unfocused_border_color.as_deref())
+                    .or(defaults.unfocused_border_color.as_deref())
+                    .unwrap_or("#333333")
+                    .to_string(),
+                appearance
+                    .and_then(|appearance| appearance.cursor_image.as_deref())
+                    .map(ToOwned::to_owned),
             )
         };
 
-        // Cache border color pixels for use in apply_layout().
-        self.focus_border_pixel = focus_color
-            .as_deref()
-            .and_then(|c| self.alloc_named_color_pixel(c));
-        self.unfocus_border_pixel = unfocus_color
-            .as_deref()
-            .and_then(|c| self.alloc_named_color_pixel(c));
+        // Cache border color pixels for use in apply_layout(). If allocation
+        // fails, retain the previous pixel value rather than replacing a
+        // working border with an arbitrary fallback.
+        match self.alloc_color_pixel(&focus_color) {
+            Some(pixel) => self.focus_border_pixel = Some(pixel),
+            None => tracing::warn!(
+                color = focus_color,
+                "could not allocate the focused-border color; keeping the previous color"
+            ),
+        }
+        match self.alloc_color_pixel(&unfocus_color) {
+            Some(pixel) => self.unfocus_border_pixel = Some(pixel),
+            None => tracing::warn!(
+                color = unfocus_color,
+                "could not allocate the unfocused-border color; keeping the previous color"
+            ),
+        }
 
         // Re-apply root background color.
         self.set_root_background();
 
-        // Load cursor image if configured and it differs from the current one.
-        if let Some(path) = cursor_path
-            && self.cursor_image_path.as_deref() != Some(&path)
-        {
-            match self.set_cursor_from_png(&path) {
-                Ok(()) => {
-                    self.cursor_image_path = Some(path.clone());
-                    tracing::info!(path, "loaded cursor image");
-                }
-                Err(err) => {
-                    tracing::warn!(path, %err, "failed to load cursor image");
+        match cursor_path {
+            Some(path) if self.cursor_image_path.as_deref() != Some(path.as_str()) => {
+                match self.set_cursor_from_image(&path) {
+                    Ok(()) => {
+                        self.cursor_image_path = Some(path.clone());
+                        tracing::info!(path = %path, "loaded cursor image");
+                    }
+                    Err(err) => {
+                        // The previous custom cursor (or the X11 default when
+                        // there was none) remains installed and usable.
+                        tracing::warn!(path, %err, "failed to load cursor image");
+                    }
                 }
             }
+            Some(_) => {}
+            None if self.cursor_image_path.is_some() => {
+                match self.reset_cursor_to_default() {
+                    Ok(()) => {
+                        self.cursor_image_path = None;
+                        tracing::info!("reset cursor to the X11 default");
+                    }
+                    Err(err) => {
+                        // Keep tracking the custom cursor so a later reload can
+                        // retry the reset instead of silently forgetting it.
+                        tracing::warn!(%err, "failed to reset cursor to the X11 default");
+                    }
+                }
+            }
+            None => {}
         }
+
+        // Border attributes live on the managed windows, so a reload must
+        // re-run the layout pass to make newly configured colors observable.
+        self.apply_layout();
     }
 
     /// Apply the configured split policy to the live session.
@@ -1177,6 +1815,7 @@ impl X11Backend {
         self.atoms.utf8_string = self.intern_atom("UTF8_STRING", false);
         self.atoms.wm_protocols = self.intern_atom("WM_PROTOCOLS", false);
         self.atoms.delete_window = self.intern_atom(WM_DELETE_WINDOW_NAME, false);
+        self.atoms.wm_transient_for = self.intern_atom("WM_TRANSIENT_FOR", false);
         // EWMH workspace atoms — create if they don't exist
         self.atoms.net_number_of_desktops = self.intern_atom("_NET_NUMBER_OF_DESKTOPS", false);
         tracing::debug!(
@@ -1688,6 +2327,7 @@ impl X11Backend {
     /// come from `GetKeyboardMapping` and the lock modifiers from
     /// `GetModifierMapping`, so nothing here depends on a hard-coded layout.
     fn refresh_key_grabs(&mut self) {
+        let start = Instant::now();
         let facts = match self.read_keyboard_facts() {
             Ok(facts) => facts,
             Err(err) => {
@@ -1765,6 +2405,12 @@ impl X11Backend {
         });
         // Refresh button grabs for click-to-focus (uses the same lock bits).
         self.refresh_button_grabs();
+        tracing::debug!(
+            section = "refresh_key_grabs",
+            elapsed_us = start.elapsed().as_micros(),
+            grabs = self.installed_grabs.len(),
+            "key grabs refreshed"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2004,6 +2650,7 @@ impl X11Backend {
     /// can never reach the key grabs, and the previously active bindings simply
     /// stay active.
     fn apply_pending_config(&mut self) {
+        let start = Instant::now();
         let Some(signal) = self.reload_signal.as_ref() else {
             return;
         };
@@ -2018,6 +2665,16 @@ impl X11Backend {
         self.config = config;
         self.apply_layout_policy();
         self.refresh_key_grabs();
+        // Appearance is part of the active config too. Without this call a
+        // reload changed colors and cursor settings only in the config model,
+        // while the live X11 root and windows kept their old appearance.
+        self.apply_appearance();
+        tracing::debug!(
+            section = "apply_pending_config",
+            generation,
+            elapsed_us = start.elapsed().as_micros(),
+            "config reloaded and applied"
+        );
     }
 
     /// Process pending X11 actions from the IPC thread.
@@ -2200,6 +2857,7 @@ impl X11Backend {
             ];
 
             loop {
+                let loop_start = Instant::now();
                 self.apply_pending_config();
                 self.reap_children();
                 // Process pending X11 actions from the IPC thread.
@@ -2276,6 +2934,11 @@ impl X11Backend {
                     // the transport error that ends the loop.
                     self.drain_pending_events()?;
                 }
+                tracing::trace!(
+                    section = "event_loop_iteration",
+                    elapsed_us = loop_start.elapsed().as_micros(),
+                    "event loop iteration"
+                );
             }
         }
 
@@ -2284,6 +2947,7 @@ impl X11Backend {
             // X11 support in this workspace is Unix-only in practice; keep the
             // loop compiling elsewhere with the original polling fallback.
             loop {
+                let loop_start = Instant::now();
                 self.apply_pending_config();
                 self.reap_children();
                 match self.conn.poll_for_event() {
@@ -2294,6 +2958,11 @@ impl X11Backend {
                         return Err(X11BackendError::Stream(err));
                     }
                 }
+                tracing::trace!(
+                    section = "event_loop_iteration",
+                    elapsed_us = loop_start.elapsed().as_micros(),
+                    "event loop iteration"
+                );
             }
         }
     }
@@ -2310,6 +2979,7 @@ impl X11Backend {
     /// to wait for a reply — windows would stay unmapped or stuck at their 1x1
     /// creation size.
     fn handle_event_safely(&mut self, event: &Event) {
+        let start = Instant::now();
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             self.handle_event(event);
             self.panic_hook_after_event();
@@ -2323,6 +2993,12 @@ impl X11Backend {
         if let Err(err) = self.conn.flush() {
             tracing::error!(%err, "failed to flush X11 requests to the server");
         }
+        tracing::trace!(
+            section = "handle_event_safely",
+            event = ?event,
+            elapsed_us = start.elapsed().as_micros(),
+            "event handled safely"
+        );
     }
 
     /// Test hook: panic after the *n*-th successfully processed event, when
@@ -2349,6 +3025,7 @@ impl X11Backend {
     fn panic_hook_after_event(&self) {}
 
     fn handle_event(&mut self, event: &Event) {
+        let start = Instant::now();
         tracing::trace!(event = ?event, "received event");
         match event {
             Event::MapRequest(req) => self.on_map_request(req),
@@ -2368,6 +3045,12 @@ impl X11Backend {
             // ignored: the tiling layout is authoritative, not the client's idea.
             _ => {}
         }
+        tracing::trace!(
+            section = "handle_event",
+            event = ?event,
+            elapsed_us = start.elapsed().as_micros(),
+            "event handled"
+        );
     }
 
     /// A new window wants to be mapped: adopt it, read its title, tile it and
@@ -2690,15 +3373,58 @@ impl X11Backend {
         )
     }
 
-    /// Client messages: for now only `WM_DELETE_WINDOW` matters — the user
-    /// wants to close the window, so we unmanage it.
+    /// Client messages for ICCCM close requests and the EWMH messages
+    /// advertised by this WM.
     fn on_client_message(&mut self, msg: &ClientMessageEvent) {
-        if msg.format != 32 || msg.type_ != self.atoms.wm_protocols {
+        if msg.format != 32 {
             return;
         }
-        if msg.data.as_data32()[0] == self.atoms.delete_window {
-            self.unmanage(msg.window);
+        if msg.type_ == self.atoms.wm_protocols {
+            if msg.data.as_data32()[0] == self.atoms.delete_window {
+                self.unmanage(msg.window);
+            }
+            return;
         }
+        if msg.type_ == self.atoms.net_wm_state {
+            self.on_net_wm_state(msg);
+            return;
+        }
+        if msg.type_ == self.atoms.net_active_window {
+            self.handle_focus_window(msg.window);
+        }
+    }
+
+    /// Apply an EWMH `_NET_WM_STATE` request. Currently fullscreen is the only
+    /// changeable state; urgency remains a client-owned property hint.
+    fn on_net_wm_state(&mut self, msg: &ClientMessageEvent) {
+        let data = msg.data.as_data32();
+        let changes_fullscreen = data[1] == self.atoms.net_wm_state_fullscreen
+            || data[2] == self.atoms.net_wm_state_fullscreen;
+        if !changes_fullscreen || self.atoms.net_wm_state_fullscreen == 0 {
+            return;
+        }
+        let current = {
+            let session = self.sess();
+            if !session.is_managed(msg.window) {
+                return;
+            }
+            session.is_fullscreen(msg.window)
+        };
+        let fullscreen = match data[0] {
+            0 => false, // _NET_WM_STATE_REMOVE
+            1 => true,  // _NET_WM_STATE_ADD
+            2 => !current,
+            _ => return,
+        };
+        if fullscreen == current {
+            return;
+        }
+        if let Err(err) = self.sess().set_fullscreen(msg.window, fullscreen) {
+            tracing::debug!(window = msg.window, %err, "EWMH fullscreen request failed");
+            return;
+        }
+        self.update_window_fullscreen_property(msg.window, fullscreen);
+        self.apply_layout();
     }
 
     /// A client asks the WM to configure one of its windows.
@@ -2912,6 +3638,11 @@ impl X11Backend {
         {
             use std::os::unix::process::CommandExt;
             child.process_group(0);
+        }
+        // Editor launcher commands get the WM's actual config path and IPC
+        // socket; other commands keep the inherited environment.
+        for (key, value) in spawn_env(command, self.config_paths.as_ref()) {
+            child.env(key, value);
         }
         match child.spawn() {
             Ok(child) => {
@@ -3135,11 +3866,9 @@ impl X11Backend {
         self.force_close(window);
     }
 
-    /// Toggle fullscreen state of the focused window using EWMH.
-    ///
-    /// Sends a `_NET_WM_STATE` client message to the ROOT window (per EWMH spec)
-    /// to add/remove `_NET_WM_STATE_FULLSCREEN`. The WM manages the fullscreen
-    /// state internally and updates the window geometry accordingly.
+    /// Toggle fullscreen state of the focused window and publish it through
+    /// `_NET_WM_STATE`. External clients use the corresponding ClientMessage
+    /// path in [`Self::on_net_wm_state`].
     fn toggle_fullscreen(&mut self) {
         let Some(window) = self.sess().focused() else {
             tracing::debug!("toggle_fullscreen: no window is focused");
@@ -3149,39 +3878,14 @@ impl X11Backend {
             tracing::debug!("toggle_fullscreen: EWMH atoms not available");
             return;
         }
-        // Toggle fullscreen state in the session first
         let is_fullscreen = self.sess().is_fullscreen(window);
-        let action = if is_fullscreen { 0u32 } else { 1u32 }; // 0 = remove, 1 = add
-        // Update session state
         if let Err(err) = self.sess().toggle_fullscreen(window) {
             tracing::debug!(window, %err, "toggle_fullscreen failed");
             return;
         }
 
-        // Send _NET_WM_STATE client message to ROOT window with SubstructureNotify mask
-        // (per EWMH: client messages for state changes must be sent to root)
-        let message = ClientMessageEvent::new(
-            32,
-            self.root,
-            self.atoms.net_wm_state,
-            ClientMessageData::from([
-                action,
-                self.atoms.net_wm_state_fullscreen,
-                0,
-                1, // source indication: 1 = normal application
-                0,
-            ]),
-        );
-        if let Ok(cookie) = self.conn.send_event(
-            false,
-            self.root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            message,
-        ) && let Err(err) = cookie.check()
-        {
-            tracing::debug!(window, %err, "_NET_WM_STATE could not be delivered");
-        }
-        // Also update the window's _NET_WM_STATE property directly to reflect the state
+        // A keybinding is already handled by the WM, so no synthetic client
+        // message is needed. Publish the resulting state directly.
         self.update_window_fullscreen_property(window, !is_fullscreen);
         // Re-apply layout to position/size the fullscreen window
         self.apply_layout();
@@ -3300,13 +4004,7 @@ impl X11Backend {
 
     /// Check if a window is a dialog (has WM_TRANSIENT_FOR set).
     fn is_dialog_window(&self, window: Window) -> bool {
-        let atom = match self.conn.intern_atom(true, b"WM_TRANSIENT_FOR") {
-            Ok(cookie) => match cookie.reply() {
-                Ok(reply) => reply.atom,
-                Err(_) => return false,
-            },
-            Err(_) => return false,
-        };
+        let atom = self.atoms.wm_transient_for;
         if atom == 0 {
             return false;
         }
@@ -3433,26 +4131,46 @@ impl X11Backend {
     }
 
     /// Read a window title: prefer `_NET_WM_NAME` (UTF-8), fall back to
-    /// `WM_NAME` (Latin-1).
+    /// `WM_NAME`. Both requests are sent before waiting for either reply so a
+    /// missing UTF-8 title does not cost two serial server round-trips.
     fn window_title(&self, window: Window) -> Option<String> {
-        self.title_atom(self.atoms.net_wm_name, self.atoms.utf8_string, window)
-            .or_else(|| self.title_atom(self.atoms.wm_name, u32::from(AtomEnum::STRING), window))
-    }
-
-    fn title_atom(&self, atom: u32, type_atom: u32, window: Window) -> Option<String> {
-        if atom == 0 {
-            return None;
+        fn decode(reply: x11rb::protocol::xproto::GetPropertyReply) -> Option<String> {
+            String::from_utf8(reply.value)
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
         }
-        // Request the concrete property type so `_NET_WM_NAME` (UTF8_STRING)
-        // is not filtered out by the server; 0 (ANY) would also work but can
-        // return unrelated large properties.
-        self.conn
-            .get_property(false, window, atom, type_atom, 0, 4096)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| String::from_utf8(reply.value).ok())
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty())
+
+        let utf8 = (self.atoms.net_wm_name != 0)
+            .then(|| {
+                self.conn.get_property(
+                    false,
+                    window,
+                    self.atoms.net_wm_name,
+                    self.atoms.utf8_string,
+                    0,
+                    4096,
+                )
+            })
+            .and_then(Result::ok);
+        let legacy = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.wm_name,
+                u32::from(AtomEnum::STRING),
+                0,
+                4096,
+            )
+            .ok();
+        utf8.and_then(|cookie| cookie.reply().ok())
+            .and_then(decode)
+            .or_else(|| {
+                legacy
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(decode)
+            })
     }
 
     /// Publish the authoritative list of windows managed by this WM.
@@ -3460,7 +4178,7 @@ impl X11Backend {
     /// `_NET_CLIENT_LIST` is the EWMH source that distinguishes managed clients
     /// from unrelated root children. It contains windows on every workspace,
     /// including windows currently unmapped because another workspace is active.
-    fn update_client_list(&self) {
+    fn update_client_list(&mut self) {
         if self.atoms.net_client_list == 0 {
             return;
         }
@@ -3475,6 +4193,9 @@ impl X11Backend {
         };
         windows.sort_unstable();
         windows.dedup();
+        if self.published_client_list.as_ref() == Some(&windows) {
+            return;
+        }
 
         let data: Vec<u8> = windows
             .iter()
@@ -3491,7 +4212,7 @@ impl X11Backend {
         ) {
             let _ = cookie.check();
         }
-        let _ = self.conn.flush();
+        self.published_client_list = Some(windows);
     }
 
     /// Update the EWMH _NET_CURRENT_DESKTOP property (0-indexed).
@@ -3517,10 +4238,9 @@ impl X11Backend {
         );
     }
 
-    /// Update the EWMH _NET_ACTIVE_WINDOW property.
-    #[allow(dead_code)]
-    fn update_active_window(&self, window: Option<Window>) {
-        if self.atoms.net_active_window == 0 {
+    /// Update the EWMH _NET_ACTIVE_WINDOW property when focus actually changed.
+    fn update_active_window(&mut self, window: Option<Window>) {
+        if self.atoms.net_active_window == 0 || self.published_active_window == window {
             return;
         }
         let window_id = window.unwrap_or(0);
@@ -3534,6 +4254,7 @@ impl X11Backend {
             1,
             &data,
         );
+        self.published_active_window = window;
     }
 
     /// Update the EWMH _NET_NUMBER_OF_DESKTOPS and _NET_DESKTOP_NAMES.
@@ -3593,8 +4314,11 @@ impl X11Backend {
         let _ = self.conn.flush();
     }
 
-    /// Set the _NET_WM_DESKTOP property on a window.
-    fn set_window_desktop(&self, window: Window, desktop: u32) {
+    /// Set the _NET_WM_DESKTOP property on a window if it changed.
+    fn set_window_desktop(&mut self, window: Window, desktop: u32) {
+        if self.published_window_desktops.get(&window) == Some(&desktop) {
+            return;
+        }
         let net_wm_desktop = if self.atoms.net_wm_desktop != 0 {
             self.atoms.net_wm_desktop
         } else {
@@ -3620,29 +4344,36 @@ impl X11Backend {
             1,
             &data,
         );
+        self.published_window_desktops.insert(window, desktop);
     }
 
-    /// Update _NET_WM_DESKTOP for all managed windows.
-    fn update_window_desktop_hints(&self) {
-        tracing::debug!("update_window_desktop_hints: start");
+    /// Update _NET_WM_DESKTOP for new or moved managed windows only.
+    fn update_window_desktop_hints(&mut self) {
         if self.atoms.net_wm_desktop == 0 {
-            tracing::debug!("update_window_desktop_hints: net_wm_desktop is 0, returning");
             return;
         }
-        let numbers = self.sess().workspace_numbers();
-        tracing::debug!(?numbers, "update_window_desktop_hints: workspace_numbers");
-        for ws_num in numbers {
-            let windows = self.sess().managed_ids_on_workspace(ws_num);
-            tracing::debug!(
-                ws_num,
-                ?windows,
-                "update_window_desktop_hints: managed_ids_on_workspace"
-            );
-            for window in windows {
-                self.set_window_desktop(window, ws_num);
-            }
+        let assignments = {
+            let session = self.sess();
+            session
+                .workspace_numbers()
+                .into_iter()
+                .flat_map(|number| {
+                    session
+                        .managed_ids_on_workspace(number)
+                        .into_iter()
+                        .map(move |window| (window, number))
+                })
+                .collect::<Vec<_>>()
+        };
+        let managed = assignments
+            .iter()
+            .map(|(window, _)| *window)
+            .collect::<HashSet<_>>();
+        self.published_window_desktops
+            .retain(|window, _| managed.contains(window));
+        for (window, workspace) in assignments {
+            self.set_window_desktop(window, workspace);
         }
-        tracing::debug!("update_window_desktop_hints: done");
     }
 
     /// Apply workspace switch: unmap windows from previous workspace, map for new.
@@ -3657,6 +4388,9 @@ impl X11Backend {
             let _ = self
                 .conn
                 .configure_window(window, &ConfigureWindowAux::new().border_width(0));
+            if let Some(applied) = self.applied_windows.get_mut(&window) {
+                applied.border_width = 0;
+            }
             let _ = self.conn.unmap_window(window);
         }
 
@@ -3677,12 +4411,12 @@ impl X11Backend {
         self.update_desktop_count_and_names();
     }
 
-    /// Push the session layout to the X server and focus the focused window.
+    /// Push changed session state to the X server and focus the focused window.
     /// With multi-monitor, applies layout for all workspaces on their assigned monitors.
     fn apply_layout(&mut self) {
-        // Copy the data out under a single lock, then apply it without holding
-        // the lock: the configure_window calls are X11 round-trips and must not
-        // block the IPC reader.
+        let start = Instant::now();
+        // Copy everything needed out under one lock. In particular, do not take
+        // the session mutex once per window while IPC readers are active.
         let (focused, current_ws, workspace_layouts) = {
             let session = self.sess();
             let focused = session.focused();
@@ -3691,88 +4425,389 @@ impl X11Backend {
             for ws_num in session.workspace_numbers() {
                 if let Some(ws) = session.workspace(ws_num) {
                     let ws_layout = ws.layout();
-                    if !ws_layout.is_empty() {
-                        layouts.push((ws_num, ws_layout, ws.layout_is_stale()));
+                    let stale = ws.layout_is_stale();
+                    for (window, rect) in ws_layout {
+                        layouts.push((ws_num, window, rect, stale, session.is_fullscreen(window)));
                     }
                 }
             }
             (focused, current_ws, layouts)
         };
         const FOCUSED_BORDER_WIDTH: u32 = 2;
-        // Border colors come from [appearance] in the config, cached in
-        // self.focus_border_pixel / self.unfocus_border_pixel by set_config().
-        // Fall back to green / dark grey if not configured.
         let focus_border_pixel = self.focus_border_pixel.unwrap_or(0x00ff00);
         let unfocus_border_pixel = self.unfocus_border_pixel.unwrap_or(0x333333);
 
-        // Apply layout for each workspace
-        for (ws_num, layout, layout_is_stale) in workspace_layouts {
+        let live_windows = workspace_layouts
+            .iter()
+            .map(|(_, window, _, _, _)| *window)
+            .collect::<HashSet<_>>();
+        let window_count = workspace_layouts.len();
+        self.applied_windows
+            .retain(|window, _| live_windows.contains(window));
+
+        for (ws_num, window, rect, layout_is_stale, is_fullscreen) in workspace_layouts {
+            let focused_here = Some(window) == focused && current_ws == ws_num;
+            let border_width = if is_fullscreen {
+                0
+            } else if focused_here {
+                FOCUSED_BORDER_WIDTH
+            } else {
+                0
+            };
+            let border_pixel = if is_fullscreen {
+                None
+            } else if focused_here {
+                Some(focus_border_pixel)
+            } else {
+                Some(unfocus_border_pixel)
+            };
+            let raised = focused_here || is_fullscreen;
+            let previous = self.applied_windows.get(&window).copied();
+
             if layout_is_stale {
                 tracing::warn!(
                     workspace = ws_num,
-                    "layout is stale for this workspace; skipping window geometry updates but keeping focus/EWMH"
+                    window,
+                    "layout is stale; skipping window geometry updates but keeping focus/EWMH"
                 );
-            }
-            for (window, rect) in layout {
-                let focused_here = Some(window) == focused && current_ws == ws_num;
-                let is_fullscreen = self.sess().is_fullscreen(window);
-
-                if !layout_is_stale {
-                    // Set geometry and border width
-                    let aux = ConfigureWindowAux::new()
-                        .x(rect.x)
-                        .y(rect.y)
-                        .width(rect.width)
-                        .height(rect.height);
-                    let aux = if is_fullscreen {
-                        // Fullscreen windows are always on top with no border
-                        aux.stack_mode(StackMode::ABOVE).border_width(0)
-                    } else if focused_here {
-                        aux.stack_mode(StackMode::ABOVE)
-                            .border_width(FOCUSED_BORDER_WIDTH)
-                    } else {
-                        aux.border_width(0)
-                    };
-                    // VoidCookies drop their errors silently; BadWindow races show up
-                    // later in the event stream and are tolerated there.
-                    let _ = self.conn.configure_window(window, &aux);
-
-                    // Set border color via ChangeWindowAttributes
-                    let attr_aux = if is_fullscreen {
-                        // No border for fullscreen
-                        ChangeWindowAttributesAux::new()
-                    } else if focused_here {
-                        ChangeWindowAttributesAux::new().border_pixel(focus_border_pixel)
-                    } else {
-                        ChangeWindowAttributesAux::new().border_pixel(unfocus_border_pixel)
-                    };
+                // Match the previous stale-frame behavior: only the focused
+                // non-fullscreen border is refreshed. Do not cache unapplied
+                // geometry, so a later valid frame is always sent.
+                if focused_here
+                    && !is_fullscreen
+                    && previous.and_then(|state| state.border_pixel) != border_pixel
+                {
+                    let attr_aux =
+                        ChangeWindowAttributesAux::new().border_pixel(focus_border_pixel);
                     let _ = self.conn.change_window_attributes(window, &attr_aux);
-                } else if focused_here || is_fullscreen {
-                    // Even with a stale layout we still need to manage stacking/borders
-                    // for fullscreen and the focused window.
-                    let attr_aux = if is_fullscreen {
-                        ChangeWindowAttributesAux::new()
-                    } else if focused_here {
-                        ChangeWindowAttributesAux::new().border_pixel(focus_border_pixel)
-                    } else {
-                        ChangeWindowAttributesAux::new().border_pixel(unfocus_border_pixel)
-                    };
-                    let _ = self.conn.change_window_attributes(window, &attr_aux);
+                    if let Some(state) = self.applied_windows.get_mut(&window) {
+                        state.border_pixel = border_pixel;
+                    }
                 }
+                continue;
             }
+
+            let desired = AppliedWindowState {
+                rect,
+                border_width,
+                border_pixel,
+                raised,
+            };
+            let configure_needed = previous.is_none_or(|state| {
+                state.rect != rect
+                    || state.border_width != border_width
+                    || (!state.raised && raised)
+            });
+            if configure_needed {
+                let aux = ConfigureWindowAux::new()
+                    .x(rect.x)
+                    .y(rect.y)
+                    .width(rect.width)
+                    .height(rect.height);
+                let aux = if raised {
+                    aux.stack_mode(StackMode::ABOVE).border_width(border_width)
+                } else {
+                    aux.border_width(border_width)
+                };
+                let _ = self.conn.configure_window(window, &aux);
+            }
+
+            if previous.and_then(|state| state.border_pixel) != border_pixel
+                && let Some(pixel) = border_pixel
+            {
+                let attr_aux = ChangeWindowAttributesAux::new().border_pixel(pixel);
+                let _ = self.conn.change_window_attributes(window, &attr_aux);
+            }
+            self.applied_windows.insert(window, desired);
         }
-        // Focus the focused window on the current workspace
+
         if let Some(focused) = focused {
             let _ = self
                 .conn
                 .set_input_focus(InputFocus::POINTER_ROOT, focused, CURRENT_TIME);
         }
-        // Update EWMH _NET_WM_DESKTOP for all managed windows
+        self.update_active_window(focused);
         self.update_window_desktop_hints();
-        // Keep the EWMH client list in sync with the authoritative registry.
         self.update_client_list();
-        // Tree or focus changed: persist the new state. The call only hands
-        // the snapshot to the writer thread, so it cannot block the loop.
+        // Tree or focus changed: persist the new state. Disk I/O remains on the
+        // background writer; only the required state snapshot is made here.
         self.persist_state();
+        tracing::debug!(
+            section = "apply_layout",
+            elapsed_us = start.elapsed().as_micros(),
+            window_count,
+            "layout applied to X server"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_colors_are_parsed_into_x11_rgb_components() {
+        assert_eq!(parse_hex_color("#ff8000"), Some((65535, 32896, 0)));
+        assert_eq!(parse_hex_color("00ff00"), Some((0, 65535, 0)));
+        assert_eq!(parse_hex_color("#GG0000"), None);
+        assert_eq!(parse_hex_color("#fff"), None);
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn cursor_bitmap_uses_lsb_first_bits_and_pads_each_scanline() {
+        let data = encode_x11_bitmap(
+            3,
+            2,
+            |x, y| x == 1 && y == 0,
+            8,
+            8,
+            ImageOrder::LSB_FIRST,
+            ImageOrder::LSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(data, vec![0b0000_0010, 0]);
+    }
+
+    #[test]
+    fn cursor_bitmap_honors_msb_first_bit_order() {
+        let data = encode_x11_bitmap(
+            8,
+            1,
+            |x, _| x == 0,
+            8,
+            8,
+            ImageOrder::MSB_FIRST,
+            ImageOrder::LSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(data, vec![0b1000_0000]);
+    }
+
+    #[test]
+    fn cursor_bitmap_honors_image_byte_order() {
+        let lsb = encode_x11_bitmap(
+            1,
+            1,
+            |_, _| true,
+            32,
+            32,
+            ImageOrder::LSB_FIRST,
+            ImageOrder::LSB_FIRST,
+        )
+        .expect("valid bitmap");
+        let msb = encode_x11_bitmap(
+            1,
+            1,
+            |_, _| true,
+            32,
+            32,
+            ImageOrder::LSB_FIRST,
+            ImageOrder::MSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(lsb, vec![1, 0, 0, 0]);
+        assert_eq!(msb, vec![0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn cursor_bitmap_uses_the_servers_scanline_padding() {
+        let data = encode_x11_bitmap(
+            1,
+            2,
+            |_, y| y == 1,
+            8,
+            32,
+            ImageOrder::LSB_FIRST,
+            ImageOrder::LSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(data, vec![0, 0, 0, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cursor_bitmap_supports_sixteen_bit_units_and_independent_orders() {
+        let data = encode_x11_bitmap(
+            1,
+            1,
+            |_, _| true,
+            16,
+            16,
+            ImageOrder::MSB_FIRST,
+            ImageOrder::MSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(data, vec![0x80, 0x00]);
+    }
+
+    #[test]
+    fn cursor_bitmap_supports_units_smaller_than_scanline_padding() {
+        let data = encode_x11_bitmap(
+            1,
+            1,
+            |_, _| true,
+            8,
+            32,
+            ImageOrder::LSB_FIRST,
+            ImageOrder::LSB_FIRST,
+        )
+        .expect("valid bitmap");
+
+        assert_eq!(data, vec![0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn cursor_bitmap_rejects_invalid_server_formats_and_empty_images() {
+        assert!(
+            encode_x11_bitmap(
+                1,
+                1,
+                |_, _| true,
+                24,
+                32,
+                ImageOrder::LSB_FIRST,
+                ImageOrder::LSB_FIRST,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_x11_bitmap(
+                1,
+                1,
+                |_, _| true,
+                32,
+                16,
+                ImageOrder::LSB_FIRST,
+                ImageOrder::LSB_FIRST,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_x11_bitmap(
+                0,
+                1,
+                |_, _| true,
+                8,
+                8,
+                ImageOrder::LSB_FIRST,
+                ImageOrder::LSB_FIRST,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cursor_dimensions_are_bounded_before_decoding() {
+        assert!(X11Backend::validate_cursor_dimensions(0, 1).is_err());
+        assert!(X11Backend::validate_cursor_dimensions(1, 0).is_err());
+        assert!(X11Backend::validate_cursor_dimensions(MAX_CURSOR_WIDTH + 1, 1).is_err());
+        assert!(X11Backend::validate_cursor_dimensions(1, MAX_CURSOR_HEIGHT + 1).is_err());
+        assert!(
+            X11Backend::validate_cursor_dimensions(MAX_CURSOR_WIDTH, MAX_CURSOR_HEIGHT).is_ok()
+        );
+    }
+    // -----------------------------------------------------------------
+    // Editor launcher environment: the WM passes its actual config path
+    // and IPC socket to spawned editor launcher commands.
+    // -----------------------------------------------------------------
+
+    fn paths_with(dir: &std::path::Path, config_name: &str, socket_name: &str) -> ConfigPaths {
+        ConfigPaths {
+            path: dir.join(config_name),
+            backup: dir.join(format!("{config_name}.bak")),
+            socket: dir.join(socket_name),
+        }
+    }
+
+    #[test]
+    fn is_editor_command_recognizes_the_editor_entry_points() {
+        assert!(is_editor_command("config"));
+        assert!(is_editor_command("i3neu-gui"));
+        assert!(is_editor_command("config --foo"));
+        assert!(is_editor_command("/usr/local/bin/config"));
+        assert!(is_editor_command("./config"));
+        assert!(!is_editor_command("xterm"));
+        assert!(!is_editor_command("sleep 5"));
+        assert!(!is_editor_command("sh -c foo"));
+        assert!(!is_editor_command("my-config"));
+    }
+
+    #[test]
+    fn spawn_env_gives_the_wm_paths_for_editor_commands_only() {
+        let dir =
+            std::env::temp_dir().join(format!("i3neu-wm-x11-test-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let paths = paths_with(&dir, "my config.toml", "my socket.sock");
+
+        // Explicit config path and socket path, as the WM resolved them.
+        let entries = spawn_env("config", Some(&paths));
+        assert_eq!(entries.len(), 2, "only the two path variables");
+        assert_eq!(entries[0].0, "I3NEU_CONFIG_PATH");
+        assert_eq!(entries[0].1.to_string_lossy(), paths.path.to_string_lossy());
+        assert_eq!(entries[1].0, "I3NEU_IPC_SOCKET");
+        assert_eq!(
+            entries[1].1.to_string_lossy(),
+            paths.socket.to_string_lossy()
+        );
+
+        // The same for a direct `i3neu-gui` command.
+        assert_eq!(spawn_env("i3neu-gui", Some(&paths)).len(), 2);
+
+        // A normal command gets no entries: it keeps the inherited env.
+        assert!(spawn_env("xterm", Some(&paths)).is_empty());
+        assert!(spawn_env("sleep 5", Some(&paths)).is_empty());
+
+        // Without known WM paths, an editor command gets nothing.
+        assert!(spawn_env("config", None).is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_spawned_editor_command_receives_the_wm_paths() {
+        let dir = std::env::temp_dir().join(format!("i3neu-wm-x11-child-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Paths with spaces: the OsString values must survive untouched.
+        let config_path = dir.join("my config.toml");
+        let socket_path = dir.join("my socket.sock");
+        let paths = ConfigPaths {
+            path: config_path.clone(),
+            backup: dir.join("my config.toml.bak"),
+            socket: socket_path.clone(),
+        };
+
+        // The command the WM would run through `sh -c`: print the two env
+        // variables.
+        let command = "printf '%s\\n' \"$I3NEU_CONFIG_PATH\" \"$I3NEU_IPC_SOCKET\"";
+        let mut child = Command::new("sh");
+        child.arg("-c").arg(command);
+        // An inherited (wrong) value must be overridden by the WM's paths.
+        child.env("I3NEU_CONFIG_PATH", "inherited-wrong.toml");
+        child.env("I3NEU_IPC_SOCKET", "inherited-wrong.sock");
+        for (key, value) in spawn_env("config", Some(&paths)) {
+            child.env(key, value);
+        }
+        let output = child.output().expect("spawn sh");
+        assert!(output.status.success());
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some(config_path.to_string_lossy().as_ref()));
+        assert_eq!(lines.next(), Some(socket_path.to_string_lossy().as_ref()));
+
+        // A normal command keeps the inherited environment: the variable
+        // is not set, so the shell expands it to an empty string.
+        let mut child = Command::new("sh");
+        child.arg("-c").arg("printf '%s\\n' \"$I3NEU_CONFIG_PATH\"");
+        let output = child.output().expect("spawn sh");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(stdout, "\n");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

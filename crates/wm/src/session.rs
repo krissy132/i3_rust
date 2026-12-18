@@ -17,6 +17,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use i3neu_wm_core::{
     ContainerError, ContainerTree, ContainerTreeSnapshot, CoreError, Direction, Orientation, Rect,
@@ -333,7 +334,7 @@ impl LayoutBackend {
         match self {
             Self::Legacy(tree) => tree.insert_window(window, orientation),
             Self::Container(tree) => tree
-                .open_window(window, orientation)
+                .insert_window(window, orientation)
                 .map(|_| ())
                 .map_err(Into::into),
         }
@@ -365,7 +366,8 @@ impl LayoutBackend {
             Self::Legacy(tree) => tree.resize(direction, delta),
             Self::Container(tree) => {
                 let node = tree.focused_leaf().ok_or(CoreError::NoFocus)?;
-                tree.resize_node(node, delta).map_err(Into::into)
+                tree.resize_toward(node, direction, delta)
+                    .map_err(Into::into)
             }
         }
     }
@@ -412,6 +414,11 @@ impl LayoutBackend {
         match self {
             Self::Legacy(tree) => Ok(tree.rects()),
             Self::Container(tree) => {
+                // An empty container tree has no root to render. That is a
+                // valid workspace state, not an inconsistent layout.
+                if tree.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let frame = tree
                     .render_screen()
                     .map_err(|error| CoreError::from(ContainerError::Layout(error)))?;
@@ -439,6 +446,11 @@ impl LayoutBackend {
 
 #[derive(Debug, Default, Clone)]
 struct LayoutCache {
+    /// Fully derived layout, including floating and fullscreen windows.
+    /// `None` means that a structural or geometric change invalidated it.
+    current: Option<Vec<(u32, Rect)>>,
+    /// Last successfully rendered tiling-only frame, used when the available
+    /// screen becomes too small for the strict layout calculator.
     last_good: Vec<(u32, Rect)>,
     stale: bool,
 }
@@ -531,6 +543,13 @@ impl WorkspaceState {
         }
     }
 
+    /// Invalidate derived geometry after a structural or geometric mutation.
+    /// Focus-only MRU changes do not call this: split rectangles are
+    /// independent of which child is focused.
+    fn invalidate_layout(&mut self) {
+        self.layout_cache.get_mut().current = None;
+    }
+
     /// Whether a window is part of the productive tiling backend.
     #[cfg(test)]
     fn contains_tiled_window(&self, id: u32) -> bool {
@@ -565,6 +584,7 @@ impl WorkspaceState {
         if let Some(shadow) = &mut self.shadow {
             shadow.set_screen(tiling);
         }
+        self.invalidate_layout();
         self.compare_shadow();
     }
 
@@ -582,6 +602,7 @@ impl WorkspaceState {
         if let Some(shadow) = &mut self.shadow {
             shadow.set_screen(tiling);
         }
+        self.invalidate_layout();
         self.compare_shadow();
     }
 
@@ -591,20 +612,31 @@ impl WorkspaceState {
 
     /// Start managing a window: insert it into the layout and record its title.
     /// Adds to Registry AND Tree (since new windows start as Tiled).
-    pub(crate) fn manage(&mut self, id: u32, title: impl Into<String>) -> Result<(), CoreError> {
+    ///
+    /// `workspace` is persisted with the registry entry and must be the actual
+    /// workspace containing this state.
+    pub(crate) fn manage(
+        &mut self,
+        id: u32,
+        workspace: u32,
+        title: impl Into<String>,
+    ) -> Result<(), CoreError> {
         let title = title.into();
         if self.registry.contains(id) {
             // Already managed: refresh the title and treat as success.
             if let Some(entry) = self.registry.get_mut(id) {
                 entry.title = title;
+                entry.workspace = workspace;
             }
             return Ok(());
         }
         let orientation = self.next_orientation;
         self.backend.insert_window(WindowId(id), orientation)?;
         self.mirror_insert(id, orientation);
-        self.registry.insert(WindowEntry::new_tiled(id, 0, title)); // workspace set by Session
+        self.registry
+            .insert(WindowEntry::new_tiled(id, workspace, title));
         self.registry.set_focused(id)?;
+        self.invalidate_layout();
         self.compare_shadow();
         Ok(())
     }
@@ -628,6 +660,7 @@ impl WorkspaceState {
                 .map(|w| w.0)
                 .or_else(|| self.registry.all_ids().first().copied());
         }
+        self.invalidate_layout();
         self.compare_shadow_invariants();
         Ok(entry)
     }
@@ -649,11 +682,12 @@ impl WorkspaceState {
         self.registry.contains(id)
     }
 
-    /// True if the window is currently floating (base state, not fullscreen overlay).
+    /// True when the window's base state is floating. Fullscreen is an overlay
+    /// and does not change that underlying state.
     pub fn is_floating(&self, id: u32) -> bool {
         self.registry
             .get(id)
-            .map(|e| e.state.is_floating())
+            .map(|e| e.state.base_state() == WindowBaseState::Floating)
             .unwrap_or(false)
     }
 
@@ -697,6 +731,7 @@ impl WorkspaceState {
         if was_focused {
             self.registry.focused = Some(id);
         }
+        self.invalidate_layout();
         self.compare_shadow_invariants();
         Ok(())
     }
@@ -732,6 +767,7 @@ impl WorkspaceState {
         if was_focused {
             self.registry.focused = Some(id);
         }
+        self.invalidate_layout();
         self.compare_shadow_invariants();
         Ok(())
     }
@@ -766,6 +802,7 @@ impl WorkspaceState {
             entry.state.fullscreen = false;
             entry.fullscreen_saved_geometry = None;
         }
+        self.invalidate_layout();
         Ok(())
     }
 
@@ -788,11 +825,12 @@ impl WorkspaceState {
     /// Focus a managed window (tiled, floating, or fullscreen).
     pub(crate) fn focus(&mut self, id: u32) -> Result<(), CoreError> {
         self.registry.set_focused(id)?;
-        // If Tiled: also update tree's focus
+        // If the base state is tiled, also update the tree's focus. Fullscreen
+        // is only an overlay and must not make a tiled window look floating.
         if self
             .registry
             .get(id)
-            .map(|e| e.state.is_tiled())
+            .map(|e| e.state.base_state() == WindowBaseState::Tiled)
             .unwrap_or(false)
         {
             self.backend.focus_window(WindowId(id))?;
@@ -817,6 +855,7 @@ impl WorkspaceState {
     pub(crate) fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
         let result = self.backend.move_window(WindowId(id), direction);
         if result.is_ok() {
+            self.invalidate_layout();
             if let Some(shadow) = &mut self.shadow {
                 // Move semantics intentionally differ (legacy swaps leaves,
                 // container moves subtrees structurally). Only check that the
@@ -832,13 +871,14 @@ impl WorkspaceState {
     pub(crate) fn resize(&mut self, direction: Direction, delta: f64) -> Result<(), CoreError> {
         let result = self.backend.resize(direction, delta);
         if result.is_ok() {
+            self.invalidate_layout();
             if let Some(shadow) = &mut self.shadow {
                 // Resize semantics intentionally differ (legacy resizes any
                 // split ancestor, container only matches the axis). Only check
                 // that the shadow remains structurally valid.
                 let _ = shadow
                     .focused_leaf()
-                    .and_then(|node| shadow.resize_node(node, delta).ok());
+                    .and_then(|node| shadow.resize_toward(node, direction, delta).ok());
             }
             self.compare_shadow_invariants();
         }
@@ -857,6 +897,7 @@ impl WorkspaceState {
     /// Rectangles from the productive engine, with a tightly controlled
     /// last-good fallback for an unrenderably small screen.
     fn tiled_rects(&self) -> Vec<(u32, Rect)> {
+        let start = Instant::now();
         match self.backend.rects() {
             Ok(rects) => {
                 let converted: Vec<(u32, Rect)> = rects
@@ -866,12 +907,24 @@ impl WorkspaceState {
                 let mut cache = self.layout_cache.borrow_mut();
                 cache.last_good = converted.clone();
                 cache.stale = false;
+                tracing::debug!(
+                    section = "tiled_rects",
+                    elapsed_us = start.elapsed().as_micros(),
+                    count = converted.len(),
+                    "tiled rects rendered"
+                );
                 converted
             }
             Err(err) => {
                 let mut cache = self.layout_cache.borrow_mut();
                 cache.stale = true;
                 tracing::warn!(%err, "layout cannot be rendered on the current screen; retaining the last valid frame without applying stale geometry");
+                tracing::debug!(
+                    section = "tiled_rects",
+                    elapsed_us = start.elapsed().as_micros(),
+                    err = %err,
+                    "tiled rects render failed; retaining last good frame"
+                );
                 cache.last_good.clone()
             }
         }
@@ -885,7 +938,20 @@ impl WorkspaceState {
 
     /// The layout to apply: `(window id, rect)` for ALL managed windows.
     /// Each window appears exactly once with correct geometry for its state.
+    /// The derived frame is reused until a structural or geometric mutation
+    /// invalidates it; focus-only changes therefore do not re-render the tree.
     pub fn layout(&self) -> Vec<(u32, Rect)> {
+        let start = Instant::now();
+        if let Some(cached) = self.layout_cache.borrow().current.clone() {
+            tracing::trace!(
+                section = "workspace_layout",
+                cached = true,
+                elapsed_us = start.elapsed().as_micros(),
+                "layout cache hit"
+            );
+            return cached;
+        }
+
         let mut result = Vec::new();
         let screen = self.backend.screen();
         let tiled: BTreeMap<u32, Rect> = self.tiled_rects().into_iter().collect();
@@ -904,19 +970,22 @@ impl WorkspaceState {
                 result.push((entry.id, r));
             }
         }
+        self.layout_cache.borrow_mut().current = Some(result.clone());
+        tracing::debug!(
+            section = "workspace_layout",
+            cached = false,
+            elapsed_us = start.elapsed().as_micros(),
+            window_count = result.len(),
+            "layout computed"
+        );
         result
     }
 
     /// The rect of a managed window (tiled, floating, or fullscreen).
     pub fn rect(&self, id: u32) -> Option<Rect> {
-        let tiled: BTreeMap<u32, Rect> = self.tiled_rects().into_iter().collect();
-        self.registry
-            .get(id)
-            .and_then(|entry| match (entry.state.base, entry.state.fullscreen) {
-                (WindowBaseState::Tiled, false) => tiled.get(&id).copied(),
-                (WindowBaseState::Floating, false) => entry.floating_geometry,
-                (_, true) => Some(self.backend.screen()),
-            })
+        self.layout()
+            .into_iter()
+            .find_map(|(window, rect)| (window == id).then_some(rect))
     }
 
     /// Get the floating geometry of a window, if it's floating.
@@ -960,6 +1029,7 @@ impl WorkspaceState {
 
     /// Verify all layout invariants (Registry <-> Tree consistency).
     pub fn check_invariants(&self) -> Result<(), CoreError> {
+        let start = Instant::now();
         self.backend.check_invariants()?;
 
         // 1. Registry-Tree consistency: Windows with Tiled base state == Tree windows
@@ -989,9 +1059,11 @@ impl WorkspaceState {
             return Err(CoreError::InvalidTree);
         }
 
-        // 3. Focus points to existing window
-        if let Some(f) = self.registry.focused()
-            && !self.registry.windows.contains_key(&f)
+        // 3. Focus points to an existing managed window. Inspect the raw
+        // value: `focused()` intentionally hides a stale focus, so using it
+        // here would make this invariant impossible to detect.
+        if let Some(focused) = self.registry.focused
+            && !self.registry.windows.contains_key(&focused)
         {
             return Err(CoreError::InvalidTree);
         }
@@ -1003,6 +1075,11 @@ impl WorkspaceState {
             }
         }
 
+        tracing::trace!(
+            section = "check_invariants",
+            elapsed_us = start.elapsed().as_micros(),
+            "invariants verified"
+        );
         Ok(())
     }
 
@@ -1017,7 +1094,7 @@ impl WorkspaceState {
             tree: self.backend.snapshot()?,
             registry: self.registry.windows.values().cloned().collect(),
             next_orientation: self.next_orientation,
-            focused: self.registry.focused,
+            focused: self.registry.focused(),
         })
     }
 
@@ -1079,9 +1156,26 @@ impl WorkspaceState {
             }
             registry.insert(entry);
         }
-        registry.focused = snapshot
+
+        // The persisted focus may refer to a window that disappeared while the
+        // WM was down. The tree backend already falls back to its first
+        // surviving leaf; mirror that choice in the registry so both parts of
+        // the restored workspace agree. If only floating windows survived,
+        // focus the first of those instead.
+        let persisted_focus = snapshot
             .focused
             .filter(|id| registry.windows.contains_key(id));
+        let backend_focus = backend
+            .focused_window()
+            .map(|window| window.0)
+            .filter(|id| registry.windows.contains_key(id));
+        let fallback_focus = backend_focus.or_else(|| registry.all_ids().first().copied());
+        registry.focused = persisted_focus.or(fallback_focus);
+        let focused = registry.focused;
+        let focused_is_tiled = focused
+            .and_then(|id| registry.get(id))
+            .map(|entry| entry.state.base_state() == WindowBaseState::Tiled)
+            .unwrap_or(false);
 
         let mut state = Self {
             backend,
@@ -1093,13 +1187,19 @@ impl WorkspaceState {
             struts: Struts::default(),
             original_screen: screen,
         };
+        if let Some(focused) = focused
+            && focused_is_tiled
+        {
+            state.backend.focus_window(WindowId(focused))?;
+            state.mirror_focus(focused);
+        }
         state.compare_shadow();
         Ok(state)
     }
 
     fn mirror_insert(&mut self, id: u32, orientation: Orientation) {
         if let Some(shadow) = &mut self.shadow
-            && let Err(err) = shadow.open_window(WindowId(id), orientation)
+            && let Err(err) = shadow.insert_window(WindowId(id), orientation)
         {
             self.note_shadow_mismatch(format!("shadow insert failed: {err}"));
         }
@@ -1313,7 +1413,39 @@ impl Session {
     }
 
     /// A session around already restored workspaces (crash recovery).
-    pub fn restored(workspaces: HashMap<u32, WorkspaceState>, current_workspace: u32) -> Self {
+    ///
+    /// The containing workspace is authoritative for registry metadata. A
+    /// missing or invalid current workspace is normalized to the lowest valid
+    /// restored workspace (or workspace 1) instead of leaving the session in
+    /// a state that could panic on the first query.
+    pub fn restored(mut workspaces: HashMap<u32, WorkspaceState>, current_workspace: u32) -> Self {
+        for (ws_num, workspace) in &mut workspaces {
+            for entry in workspace.registry.windows.values_mut() {
+                entry.workspace = *ws_num;
+            }
+        }
+
+        let current_workspace = if (1..=99).contains(&current_workspace)
+            && workspaces.contains_key(&current_workspace)
+        {
+            current_workspace
+        } else {
+            workspaces
+                .keys()
+                .copied()
+                .filter(|number| (1..=99).contains(number))
+                .min()
+                .unwrap_or(1)
+        };
+        workspaces.entry(current_workspace).or_insert_with(|| {
+            WorkspaceState::new_with_engine(
+                Rect::default(),
+                Orientation::Horizontal,
+                LayoutEngine::from_environment(),
+                shadow_enabled_from_environment(),
+            )
+        });
+
         // Build window_workspace map from workspaces
         let mut window_workspace = HashMap::new();
         for (ws_num, ws) in &workspaces {
@@ -1345,11 +1477,9 @@ impl Session {
             })
     }
 
-    /// Get a reference to the current workspace.
-    fn current(&self) -> &WorkspaceState {
-        self.workspaces
-            .get(&self.current_workspace)
-            .expect("current_workspace invariant: workspace must exist")
+    /// Get a reference to the current workspace, if it exists.
+    fn current(&self) -> Option<&WorkspaceState> {
+        self.workspaces.get(&self.current_workspace)
     }
 
     /// Get a mutable reference to a workspace, creating it if it doesn't exist.
@@ -1391,7 +1521,9 @@ impl Session {
 
     /// The screen area currently being tiled (for the current workspace).
     pub fn screen(&self) -> Rect {
-        self.current().screen()
+        self.current()
+            .map(WorkspaceState::screen)
+            .unwrap_or_default()
     }
 
     /// Get the screen rect for a specific workspace.
@@ -1484,11 +1616,11 @@ impl Session {
         let title = title.into();
         if let Some(&ws_num) = self.window_workspace.get(&id) {
             // Already managed: refresh title on its workspace
-            self.workspace_mut(ws_num).manage(id, title)?;
+            self.workspace_mut(ws_num).manage(id, ws_num, title)?;
             return Ok(());
         }
         let ws_num = self.current_workspace;
-        self.workspace_mut(ws_num).manage(id, title)?;
+        self.workspace_mut(ws_num).manage(id, ws_num, title)?;
         self.window_workspace.insert(id, ws_num);
         Ok(())
     }
@@ -1625,7 +1757,7 @@ impl Session {
 
     /// The focused window on the current workspace, if any.
     pub fn focused(&self) -> Option<u32> {
-        self.current().focused()
+        self.current().and_then(WorkspaceState::focused)
     }
 
     /// Focus a managed window on the current workspace.
@@ -1707,6 +1839,7 @@ impl Session {
         }
         target_ws.registry.insert(entry);
         target_ws.registry.set_focused(window)?;
+        target_ws.invalidate_layout();
         target_ws.compare_shadow();
 
         // 4. Update global mapping
@@ -1720,7 +1853,9 @@ impl Session {
 
     /// All managed window ids on the current workspace.
     pub fn managed_ids(&self) -> Vec<u32> {
-        self.current().managed_ids()
+        self.current()
+            .map(WorkspaceState::managed_ids)
+            .unwrap_or_default()
     }
 
     /// All managed window ids on a specific workspace.
@@ -1732,12 +1867,23 @@ impl Session {
 
     /// The layout to apply on the current workspace.
     pub fn layout(&self) -> Vec<(u32, Rect)> {
-        self.current().layout()
+        let start = Instant::now();
+        let result = self
+            .current()
+            .map(WorkspaceState::layout)
+            .unwrap_or_default();
+        tracing::trace!(
+            section = "session_layout",
+            elapsed_us = start.elapsed().as_micros(),
+            count = result.len(),
+            "session layout"
+        );
+        result
     }
 
     /// The rect of a single managed window on the current workspace.
     pub fn rect(&self, id: u32) -> Option<Rect> {
-        self.current().rect(id)
+        self.current().and_then(|workspace| workspace.rect(id))
     }
 
     /// The rect of a single managed window on any workspace.
@@ -1750,6 +1896,9 @@ impl Session {
 
     /// Verify all layout invariants for all workspaces.
     pub fn check_invariants(&self) -> Result<(), CoreError> {
+        if !self.workspaces.contains_key(&self.current_workspace) {
+            return Err(CoreError::InvalidTree);
+        }
         // Check each workspace's internal invariants
         for ws in self.workspaces.values() {
             ws.check_invariants()?;
@@ -1757,11 +1906,14 @@ impl Session {
         // Check global window_workspace consistency
         let mut all_windows = std::collections::HashSet::new();
         for (ws_num, ws) in &self.workspaces {
-            for id in ws.registry.all_ids() {
-                if !all_windows.insert(id) {
+            for (id, entry) in &ws.registry.windows {
+                if !all_windows.insert(*id) {
                     return Err(CoreError::InvalidTree);
                 }
-                if self.window_workspace.get(&id) != Some(ws_num) {
+                if self.window_workspace.get(id) != Some(ws_num) {
+                    return Err(CoreError::InvalidTree);
+                }
+                if entry.workspace != *ws_num {
                     return Err(CoreError::InvalidTree);
                 }
             }
@@ -1817,10 +1969,20 @@ impl Session {
         engine: LayoutEngine,
         shadow_enabled: bool,
     ) -> Result<Self, CoreError> {
+        if !(1..=99).contains(&current_workspace) || !snapshots.contains_key(&current_workspace) {
+            return Err(CoreError::InvalidTree);
+        }
+        if snapshots.keys().any(|number| !(1..=99).contains(number)) {
+            return Err(CoreError::InvalidTree);
+        }
+
         let mut workspaces = HashMap::new();
         let mut window_workspace = HashMap::new();
 
         for (ws_num, snap) in snapshots {
+            if snap.registry.iter().any(|entry| entry.workspace != ws_num) {
+                return Err(CoreError::InvalidTree);
+            }
             let ws = WorkspaceState::from_snapshot_with_engine(
                 snap,
                 screen,
@@ -1856,7 +2018,7 @@ impl Session {
 
     /// Whether the current workspace is using its last-good layout fallback.
     pub fn layout_is_stale(&self) -> bool {
-        self.current().layout_is_stale()
+        self.current().is_some_and(WorkspaceState::layout_is_stale)
     }
 
     /// Get the next_orientation for a specific workspace.
@@ -1890,6 +2052,13 @@ mod tests {
         assert_eq!(s.focused(), None);
         assert_eq!(s.screen(), Rect::new(0, 0, 1000, 800));
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn empty_container_session_has_a_valid_non_stale_layout() {
+        let s = Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        assert!(s.layout().is_empty());
+        assert!(!s.layout_is_stale());
     }
 
     #[test]
@@ -2159,11 +2328,105 @@ mod tests {
     }
 
     #[test]
+    fn managed_registry_entries_record_their_actual_workspace() {
+        let mut s = session();
+        s.manage(11, "workspace-one").unwrap();
+        s.switch_workspace(2);
+        s.manage(22, "workspace-two").unwrap();
+
+        let snapshots = s.snapshot_all().unwrap();
+        let first = snapshots.get(&1).expect("workspace 1 snapshot");
+        let second = snapshots.get(&2).expect("workspace 2 snapshot");
+        assert_eq!(first.registry[0].workspace, 1);
+        assert_eq!(second.registry[0].workspace, 2);
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn restore_focuses_a_surviving_window_when_the_persisted_focus_disappeared() {
+        let mut original = session();
+        original.manage(1, "survivor").unwrap();
+        original.manage(2, "disappears").unwrap();
+        original.focus(2).unwrap();
+        let snapshot = original
+            .current()
+            .expect("current workspace")
+            .snapshot()
+            .unwrap();
+
+        let existing = HashSet::from([1]);
+        let restored =
+            WorkspaceState::from_snapshot(snapshot, Rect::new(0, 0, 1000, 800), &existing).unwrap();
+
+        assert_eq!(restored.focused(), Some(1));
+        assert_eq!(restored.backend.focused_window(), Some(WindowId(1)));
+        assert_eq!(restored.registry.focused, Some(1));
+        restored.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn restore_falls_back_to_a_surviving_floating_window() {
+        let mut original = session();
+        original.manage(1, "disappears").unwrap();
+        original.toggle_floating(1).unwrap();
+        original.manage(2, "survivor").unwrap();
+        original.toggle_floating(2).unwrap();
+        original.focus(1).unwrap();
+        let snapshot = original
+            .current()
+            .expect("current workspace")
+            .snapshot()
+            .unwrap();
+
+        let existing = HashSet::from([2]);
+        let restored =
+            WorkspaceState::from_snapshot(snapshot, Rect::new(0, 0, 1000, 800), &existing).unwrap();
+
+        assert_eq!(restored.focused(), Some(2));
+        assert_eq!(restored.backend.focused_window(), None);
+        restored.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn restoring_with_a_missing_current_workspace_is_rejected_safely() {
+        let mut original = session();
+        original.manage(1, "window").unwrap();
+        let snapshots = original.snapshot_all().unwrap();
+
+        let error = Session::from_snapshots(
+            snapshots,
+            2,
+            Rect::new(0, 0, 1000, 800),
+            &HashSet::from([1]),
+        )
+        .expect_err("missing current workspace must be rejected");
+        assert!(matches!(error, CoreError::InvalidTree));
+    }
+
+    #[test]
+    fn a_restored_session_normalizes_a_missing_current_workspace() {
+        let mut original = session();
+        original.manage(1, "window").unwrap();
+        let workspaces =
+            HashMap::from([(1, original.current().expect("current workspace").clone())]);
+
+        let restored = Session::restored(workspaces, 2);
+        assert_eq!(restored.current_workspace(), 1);
+        assert!(restored.workspace(1).is_some());
+        assert_eq!(restored.focused(), Some(1));
+        restored.check_invariants().unwrap();
+    }
+
+    #[test]
     fn restored_workspace_preserves_registry() {
         let mut original = session();
         original.manage(1, "a").unwrap();
         original.manage(2, "b").unwrap();
-        let snap = original.current().snapshot().unwrap();
+        let snap = original
+            .current()
+            .expect("current workspace")
+            .snapshot()
+            .unwrap();
 
         let existing: std::collections::HashSet<_> = [1, 2].into_iter().collect();
         let restored =
@@ -2248,6 +2511,52 @@ mod tests {
         let layout = s.layout();
         assert_eq!(layout[0], (1, Rect::new(0, 0, 700, 800)));
         assert_eq!(layout[1], (2, Rect::new(700, 0, 300, 800)));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn container_resize_direction_shrinks_the_focused_branch() {
+        let mut s =
+            Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        s.manage(1, "left").unwrap();
+        s.manage(2, "right").unwrap();
+        s.focus(2).unwrap();
+
+        s.resize(Direction::Left, 0.1).unwrap();
+
+        let layout = s.layout();
+        assert_eq!(layout[0], (1, Rect::new(0, 0, 600, 800)));
+        assert_eq!(layout[1], (2, Rect::new(600, 0, 400, 800)));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn container_resize_rejects_a_non_matching_axis_atomically() {
+        let mut s =
+            Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        s.set_split_orientation(Orientation::Vertical);
+        s.manage(1, "top").unwrap();
+        s.manage(2, "bottom").unwrap();
+        let before = s.layout();
+
+        let error = s.resize(Direction::Right, 0.1).unwrap_err();
+        assert!(matches!(error, CoreError::CannotResize));
+        assert_eq!(s.layout(), before);
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn container_resize_failure_leaves_the_layout_unchanged() {
+        let mut s =
+            Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        s.manage(1, "left").unwrap();
+        s.manage(2, "right").unwrap();
+        s.focus(1).unwrap();
+        let before = s.layout();
+
+        let error = s.resize(Direction::Right, 2.0).unwrap_err();
+        assert!(matches!(error, CoreError::CannotResize));
+        assert_eq!(s.layout(), before);
         s.check_invariants().unwrap();
     }
 
@@ -2339,7 +2648,11 @@ mod tests {
         assert!(!s.is_managed(1) || s.is_floating(1)); // still managed
         assert_eq!(s.managed_ids(), vec![1, 2]);
         // Window 1 should no longer be in tree
-        assert!(!s.current().contains_tiled_window(1));
+        assert!(
+            !s.current()
+                .expect("current workspace")
+                .contains_tiled_window(1)
+        );
         s.check_invariants().unwrap();
     }
 
@@ -2352,7 +2665,11 @@ mod tests {
 
         s.toggle_floating(1).unwrap(); // 1 -> tiled
         assert!(!s.is_floating(1));
-        assert!(s.current().contains_tiled_window(1));
+        assert!(
+            s.current()
+                .expect("current workspace")
+                .contains_tiled_window(1)
+        );
         assert_eq!(s.managed_ids(), vec![1, 2]);
         s.check_invariants().unwrap();
     }
@@ -2480,6 +2797,29 @@ mod tests {
     }
 
     #[test]
+    fn focusing_a_fullscreen_tiled_window_updates_the_tree_focus() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        s.focus(2).unwrap();
+        s.set_fullscreen(1, true).unwrap();
+
+        s.focus(1).unwrap();
+
+        assert_eq!(s.focused(), Some(1));
+        assert_eq!(
+            s.current()
+                .expect("current workspace")
+                .backend
+                .focused_window(),
+            Some(WindowId(1))
+        );
+        let snapshot = s.current().expect("current workspace").snapshot().unwrap();
+        assert_eq!(snapshot.focused, Some(1));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
     fn fullscreen_over_floating() {
         let mut s = session();
         s.manage(1, "a").unwrap();
@@ -2488,9 +2828,14 @@ mod tests {
 
         s.set_fullscreen(1, true).unwrap();
         assert!(s.is_fullscreen(1));
+        assert!(s.is_floating(1));
         // Check base state is preserved (floating), even though fullscreen overlay is active
         assert_eq!(
-            s.current().registry.get(1).map(|e| e.state.base_state()),
+            s.current()
+                .expect("current workspace")
+                .registry
+                .get(1)
+                .map(|e| e.state.base_state()),
             Some(WindowBaseState::Floating)
         );
         assert_eq!(s.rect(1), Some(s.screen()));
@@ -2511,6 +2856,58 @@ mod tests {
         s.focus(1).unwrap();
         assert_eq!(s.focused(), Some(1));
         s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn layout_cache_survives_focus_and_is_invalidated_by_geometry_changes() {
+        let mut s = session();
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        let expected = s.layout();
+        assert!(
+            s.current()
+                .expect("current workspace")
+                .layout_cache
+                .borrow()
+                .current
+                .is_some()
+        );
+
+        s.focus(1).unwrap();
+        assert_eq!(s.layout(), expected);
+        assert!(
+            s.current()
+                .expect("current workspace")
+                .layout_cache
+                .borrow()
+                .current
+                .is_some(),
+            "focus-only MRU changes must not invalidate split geometry"
+        );
+
+        s.resize(Direction::Right, 0.05).unwrap();
+        assert!(
+            s.current()
+                .expect("current workspace")
+                .layout_cache
+                .borrow()
+                .current
+                .is_none(),
+            "resize must invalidate derived geometry"
+        );
+        let resized = s.layout();
+        assert_ne!(resized, expected);
+
+        s.set_fullscreen(1, true).unwrap();
+        assert!(
+            s.current()
+                .expect("current workspace")
+                .layout_cache
+                .borrow()
+                .current
+                .is_none(),
+            "fullscreen changes the effective frame and must invalidate it"
+        );
     }
 
     #[test]
@@ -2536,7 +2933,7 @@ mod tests {
         s.toggle_floating(1).unwrap();
         s.set_fullscreen(2, true).unwrap();
 
-        let snap = s.current().snapshot().unwrap();
+        let snap = s.current().expect("current workspace").snapshot().unwrap();
         let existing: std::collections::HashSet<_> = [1, 2].into_iter().collect();
         let restored =
             WorkspaceState::from_snapshot(snap, Rect::new(0, 0, 1000, 800), &existing).unwrap();
@@ -2546,11 +2943,13 @@ mod tests {
         assert_eq!(restored.managed_ids(), vec![1, 2]);
         assert_eq!(
             restored.floating_geometry(1),
-            s.current().floating_geometry(1)
+            s.current().expect("current workspace").floating_geometry(1)
         );
         assert_eq!(
             restored.fullscreen_saved_geometry(2),
-            s.current().fullscreen_saved_geometry(2)
+            s.current()
+                .expect("current workspace")
+                .fullscreen_saved_geometry(2)
         );
         restored.check_invariants().unwrap();
     }
