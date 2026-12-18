@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc da086f86b8eabb62c51fb912ba981ddf53a5e1aa288df87af8b0fdf823ab8512 # shrinks to operations = [Split(Horizontal)]
+cc 42b82a79ba9fad312a2bc7822b27e19bf6d085c4ea6f7b5562d15dbdd4c693d5 # shrinks to operations = [Open(5), Open(6), Open(4), Open(4), Open(7), Focus(4), Open(12), Split(Horizontal), Split(Horizontal), Resize(4, Left), Focus(4), Open(1), Move(12, Left)]

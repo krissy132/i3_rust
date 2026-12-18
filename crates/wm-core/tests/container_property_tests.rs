@@ -15,6 +15,7 @@ enum Op {
     Remove(u32),
     Layout(Layout),
     Move(u32, Direction),
+    Resize(u32, Direction),
 }
 
 fn any_orientation() -> impl Strategy<Value = Orientation> {
@@ -47,6 +48,7 @@ fn any_op() -> impl Strategy<Value = Op> {
         (1..16u32).prop_map(Op::Remove),
         any_layout().prop_map(Op::Layout),
         (1..16u32, any_direction()).prop_map(|(window, direction)| Op::Move(window, direction)),
+        (1..16u32, any_direction()).prop_map(|(window, direction)| Op::Resize(window, direction)),
     ]
 }
 
@@ -71,6 +73,29 @@ proptest! {
     }
 
     #[test]
+    fn compatibility_insertion_matches_legacy_geometry_for_mixed_orientations(
+        orientations in prop::collection::vec(any_orientation(), 1..12)
+    ) {
+        let screen = Rect::new(11, 17, 2048, 2048);
+        let mut container = ContainerTree::with_screen(screen);
+        let mut legacy = Tree::with_screen(screen);
+
+        for (index, orientation) in orientations.iter().enumerate() {
+            let window = WindowId(index as u32 + 1);
+            container
+                .insert_window(window, *orientation)
+                .unwrap();
+            legacy.insert_window(window, *orientation).unwrap();
+        }
+
+        let frame = container.render_screen().unwrap();
+        for (window, rect) in legacy.rects() {
+            prop_assert_eq!(frame.window_rect(window), Some(rect));
+        }
+        prop_assert_eq!(container.focused_window(), legacy.focused_window());
+    }
+
+    #[test]
     fn random_operations_keep_the_container_tree_valid(
         operations in prop::collection::vec(any_op(), 1..100)
     ) {
@@ -80,8 +105,12 @@ proptest! {
         for operation in operations {
             match operation {
                 Op::Open(window) => {
-                    if tree.open_window(WindowId(window), Orientation::Horizontal).is_ok() {
+                    let before = tree.container_snapshot();
+                    let result = tree.open_window(WindowId(window), Orientation::Horizontal);
+                    if result.is_ok() {
                         managed.insert(window);
+                    } else {
+                        prop_assert_eq!(tree.container_snapshot(), before);
                     }
                 }
                 Op::Split(orientation) => {
@@ -106,7 +135,20 @@ proptest! {
                     }
                 }
                 Op::Move(window, direction) => {
-                    let _ = tree.move_window(WindowId(window), direction);
+                    let before = tree.container_snapshot();
+                    let result = tree.move_window(WindowId(window), direction);
+                    if result.is_err() {
+                        prop_assert_eq!(tree.container_snapshot(), before);
+                    }
+                }
+                Op::Resize(window, direction) => {
+                    let before = tree.container_snapshot();
+                    let result = tree
+                        .node_for_window(WindowId(window))
+                        .map(|node| tree.resize_toward(node, direction, 0.05));
+                    if let Some(Err(_)) = result {
+                        prop_assert_eq!(tree.container_snapshot(), before);
+                    }
                 }
             }
 
@@ -148,7 +190,20 @@ proptest! {
                     }
                 }
                 Op::Move(window, direction) => {
-                    let _ = tree.move_window(WindowId(window), direction);
+                    let before = tree.container_snapshot();
+                    let result = tree.move_window(WindowId(window), direction);
+                    if result.is_err() {
+                        prop_assert_eq!(tree.container_snapshot(), before);
+                    }
+                }
+                Op::Resize(window, direction) => {
+                    let before = tree.container_snapshot();
+                    let result = tree
+                        .node_for_window(WindowId(window))
+                        .map(|node| tree.resize_toward(node, direction, 0.05));
+                    if let Some(Err(_)) = result {
+                        prop_assert_eq!(tree.container_snapshot(), before);
+                    }
                 }
             }
 

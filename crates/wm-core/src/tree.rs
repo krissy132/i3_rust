@@ -67,7 +67,7 @@ impl From<crate::container::ContainerError> for CoreError {
             C::NoFocus => CoreError::NoFocus,
             C::NoParent | C::ShareTooSmall => CoreError::CannotResize,
             C::NotContainer(_) | C::InvalidTree => CoreError::InvalidTree,
-            C::TooManyChildren { .. } => CoreError::ScreenFull,
+            C::TooManyChildren { .. } | C::InsufficientShare { .. } => CoreError::ScreenFull,
             C::NoTarget(direction) => CoreError::NoFocusTarget(direction),
             C::Layout(LayoutError::AreaTooSmall) => CoreError::ScreenFull,
             C::Layout(_) => CoreError::InvalidTree,

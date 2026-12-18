@@ -58,6 +58,9 @@ pub enum ContainerError {
     /// A resize would give a sibling less than the minimum relative share.
     #[error("resize would reduce a sibling below the minimum relative share")]
     ShareTooSmall,
+    /// A container cannot fit another child while preserving minimum shares.
+    #[error("container {parent} has no room for another child at the minimum share")]
+    InsufficientShare { parent: NodeId },
     /// There is no target in the requested direction.
     #[error("no target in direction {0:?}")]
     NoTarget(Direction),
@@ -297,12 +300,82 @@ impl ContainerTree {
         Ok(wrapper)
     }
 
+    /// Insert a client using the legacy WM's split-focused-leaf policy.
+    ///
+    /// The focused leaf is wrapped in a two-child container and the new client
+    /// receives the other half of that branch. This reproduces the legacy
+    /// binary engine's geometry and pixel rounding exactly while retaining the
+    /// n-ary container model. The complete operation is transactional: a
+    /// duplicate, an invalid tree or an unrenderable result leaves the tree
+    /// unchanged.
+    pub fn insert_window(
+        &mut self,
+        window: WindowId,
+        orientation: Orientation,
+    ) -> Result<NodeId, ContainerError> {
+        let mut candidate = self.clone();
+        let leaf = candidate.insert_window_unchecked(window, orientation)?;
+        candidate.render_screen()?;
+        candidate.check_invariants()?;
+        *self = candidate;
+        Ok(leaf)
+    }
+
+    fn insert_window_unchecked(
+        &mut self,
+        window: WindowId,
+        orientation: Orientation,
+    ) -> Result<NodeId, ContainerError> {
+        if self.node_for_window(window).is_some() {
+            return Err(ContainerError::DuplicateWindow(window));
+        }
+        if self.root.is_none() {
+            return self.open_window_unchecked(window, orientation);
+        }
+
+        let Some(focused) = self.focused_leaf() else {
+            // There is no focused client. Preserve the legacy behavior by
+            // splitting the complete existing root from the new client.
+            let root = self.root.ok_or(ContainerError::InvalidTree)?;
+            let leaf = self.alloc(ContainerNode::leaf(window, 0.5));
+            let container = self.alloc(ContainerNode::container(
+                Layout::from_orientation(orientation),
+                vec![root, leaf],
+                1.0,
+            ));
+            self.node_mut(root)?.percent = 0.5;
+            self.root = Some(container);
+            self.focus_node(leaf)?;
+            return Ok(leaf);
+        };
+
+        self.split(focused, orientation)?;
+        self.open_window_unchecked(window, orientation)
+    }
+
     /// Open a client relative to the focused branch.
     ///
-    /// A focused container receives the client as a child. A focused leaf is
-    /// inserted next to that leaf in its parent. If the focused leaf is the
-    /// root, a new root container is created using `default_orientation`.
+    /// A focused container receives the client as a child. For a focused leaf,
+    /// the new client splits the focused branch's share in half. If the
+    /// requested orientation differs from the parent's axis, the focused
+    /// branch is wrapped in a new container with the requested axis instead.
+    ///
+    /// The insertion and a layout render are transactional: the live tree is
+    /// changed only when the resulting layout is valid and renderable.
     pub fn open_window(
+        &mut self,
+        window: WindowId,
+        default_orientation: Orientation,
+    ) -> Result<NodeId, ContainerError> {
+        let mut candidate = self.clone();
+        let leaf = candidate.open_window_unchecked(window, default_orientation)?;
+        candidate.render_screen()?;
+        candidate.check_invariants()?;
+        *self = candidate;
+        Ok(leaf)
+    }
+
+    fn open_window_unchecked(
         &mut self,
         window: WindowId,
         default_orientation: Orientation,
@@ -319,18 +392,39 @@ impl ContainerTree {
         }
 
         let focused = self.focused;
-        let insertion_parent = match focused {
-            Some(focused) => match self.node(focused) {
-                Some(model) if model.is_container() => Some(focused),
-                Some(_) => self.parent_of(focused),
-                None => return Err(ContainerError::InvalidTree),
-            },
-            None => self
-                .root
-                .filter(|root| self.node(*root).is_some_and(|node| node.is_container())),
+        let Some(focused_model) = focused.and_then(|focused| self.node(focused)) else {
+            // A valid tree normally has a focused leaf. If restoration or a
+            // floating transition left the focus empty, fall back to the root
+            // branch instead of rejecting an otherwise valid insertion.
+            let root = self.root.ok_or(ContainerError::InvalidTree)?;
+            if self.required_node(root)?.is_container() {
+                let reference = self.required_node(root)?.focus_order.first().copied();
+                return self.insert_child(root, window, reference, false);
+            }
+            let leaf = self.alloc(ContainerNode::leaf(window, 0.5));
+            let container = self.alloc(ContainerNode::container(
+                Layout::from_orientation(default_orientation),
+                vec![root, leaf],
+                1.0,
+            ));
+            self.node_mut(root)?.percent = 0.5;
+            self.root = Some(container);
+            self.focus_node(leaf)?;
+            return Ok(leaf);
         };
 
-        let Some(parent) = insertion_parent else {
+        // A container that was explicitly focused (for example by
+        // `split`) receives the new child directly. Its own layout determines
+        // the axis; the configured default is only a fallback for overlays.
+        if focused_model.is_container() {
+            let parent = focused.ok_or(ContainerError::InvalidTree)?;
+            let reference = self.required_node(parent)?.focus_order.first().copied();
+            return self.insert_child(parent, window, reference, false);
+        }
+
+        let focused = focused.ok_or(ContainerError::InvalidTree)?;
+        let parent = self.parent_of(focused);
+        let Some(parent) = parent else {
             // The focused node is the root leaf. Turn it into the first child
             // of a new root container.
             let root = self.root.ok_or(ContainerError::InvalidTree)?;
@@ -346,10 +440,38 @@ impl ContainerTree {
             return Ok(leaf);
         };
 
+        let parent_orientation = self.required_node(parent)?.layout.orientation();
+        if parent_orientation == Some(default_orientation) {
+            return self.insert_child(parent, window, Some(focused), true);
+        }
+
+        // The configured split axis changed. Keep the existing branch intact
+        // and wrap it together with the new client in a container using the
+        // requested axis. This mirrors the legacy engine's focused-leaf split
+        // while preserving the n-ary container model.
+        let old_percent = self.required_node(focused)?.percent;
+        let leaf = self.alloc(ContainerNode::leaf(window, 0.5));
+        let wrapper = self.alloc(ContainerNode::container(
+            Layout::from_orientation(default_orientation),
+            vec![focused, leaf],
+            old_percent,
+        ));
+        self.node_mut(focused)?.percent = 0.5;
+        self.replace_child(parent, focused, wrapper)?;
+        self.focus_node(leaf)?;
+        Ok(leaf)
+    }
+
+    fn insert_child(
+        &mut self,
+        parent: NodeId,
+        window: WindowId,
+        reference: Option<NodeId>,
+        insert_after_reference: bool,
+    ) -> Result<NodeId, ContainerError> {
         if self.node(parent).is_none_or(|model| !model.is_container()) {
             return Err(ContainerError::InvalidTree);
         }
-
         let old_count = self.required_node(parent)?.children.len();
         if old_count + 1 > MAX_CONTAINER_CHILDREN {
             return Err(ContainerError::TooManyChildren {
@@ -357,24 +479,28 @@ impl ContainerTree {
                 limit: MAX_CONTAINER_CHILDREN,
             });
         }
-        let insertion_index = focused
-            .filter(|focused| self.parent_of(*focused) == Some(parent))
-            .and_then(|focused| {
-                self.node(parent)?
-                    .children
-                    .iter()
-                    .position(|child| *child == focused)
-            })
-            .map(|index| index + 1)
-            .unwrap_or(old_count);
+        let insertion_index = if insert_after_reference {
+            reference
+                .filter(|reference| self.parent_of(*reference) == Some(parent))
+                .and_then(|reference| {
+                    self.node(parent)?
+                        .children
+                        .iter()
+                        .position(|child| *child == reference)
+                })
+                .map(|index| index + 1)
+                .unwrap_or(old_count)
+        } else {
+            old_count
+        };
 
         let leaf = self.alloc(ContainerNode::leaf(window, 0.0));
         {
             let model = self.node_mut(parent)?;
             model.children.insert(insertion_index, leaf);
             model.focus_order.insert(0, leaf);
-            self.redistribute_children(parent);
         }
+        self.redistribute_inserted_child(parent, leaf, reference)?;
         self.focus_node(leaf)?;
         Ok(leaf)
     }
@@ -451,6 +577,7 @@ impl ContainerTree {
     /// the movement axis, a new split container is introduced so the result
     /// remains a valid layout.
     pub fn move_node(&mut self, node: NodeId, direction: Direction) -> Result<(), ContainerError> {
+        let previous = self.clone();
         if self.node(node).is_none() {
             return Err(ContainerError::NodeNotFound(node));
         }
@@ -493,6 +620,10 @@ impl ContainerTree {
         }
 
         self.focus_node(node)?;
+        if let Err(error) = self.check_invariants() {
+            *self = previous;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -506,6 +637,63 @@ impl ContainerTree {
             .node_for_window(window)
             .ok_or(ContainerError::WindowNotFound(window))?;
         self.move_node(node, direction)
+    }
+
+    /// Resize the branch containing `node` in the requested direction.
+    ///
+    /// The nearest ancestor container with a matching split axis is selected:
+    /// horizontal for left/right and vertical for up/down. The child of that
+    /// ancestor on the path to `node` is the branch whose share changes.
+    /// Right and down grow that branch, while left and up shrink it. The
+    /// opposite change is distributed proportionally across all siblings.
+    ///
+    /// Overlay containers, unary containers and ancestors with the other axis
+    /// are skipped. If no matching split ancestor exists, the operation fails
+    /// without changing the tree. The candidate layout is rendered before it
+    /// is committed, so an error cannot leave an unrenderable nested tree.
+    pub fn resize_toward(
+        &mut self,
+        node: NodeId,
+        direction: Direction,
+        delta: f64,
+    ) -> Result<(), ContainerError> {
+        if !delta.is_finite() || delta < 0.0 {
+            return Err(ContainerError::InvalidTree);
+        }
+        self.required_node(node)?;
+
+        let requested_orientation = match direction {
+            Direction::Left | Direction::Right => Orientation::Horizontal,
+            Direction::Up | Direction::Down => Orientation::Vertical,
+        };
+        let signed_delta = match direction {
+            Direction::Right | Direction::Down => delta,
+            Direction::Left | Direction::Up => -delta,
+        };
+
+        // Walk from `node` towards the root. `branch` is the child of the
+        // current ancestor on the path to the requested node.
+        let mut branch = node;
+        let _split_parent = loop {
+            let parent = self.parent_of(branch).ok_or(ContainerError::NoParent)?;
+            let parent_model = self.required_node(parent)?;
+            if parent_model.layout.orientation() == Some(requested_orientation)
+                && parent_model.children.len() > 1
+            {
+                break parent;
+            }
+            branch = parent;
+        };
+
+        // Work on a clone so both percentage validation and the render probe
+        // are atomic with respect to the live tree.
+        let mut candidate = self.clone();
+        candidate.resize_node(branch, signed_delta)?;
+        candidate
+            .render_screen()
+            .map_err(|_| ContainerError::ShareTooSmall)?;
+        *self = candidate;
+        Ok(())
     }
 
     /// Grow or shrink a node's share of its parent.
@@ -832,6 +1020,64 @@ impl ContainerTree {
         }
     }
 
+    /// Give a newly inserted child a valid share.
+    ///
+    /// The normal case is an i3-style 50/50 split of the focused sibling's
+    /// share: the reference keeps one half, the new child receives the other
+    /// half and all other children keep their shares. If the reference is too
+    /// small to split, the new child receives the minimum share and the
+    /// existing shares are scaled proportionally while respecting the same
+    /// minimum.
+    fn redistribute_inserted_child(
+        &mut self,
+        parent: NodeId,
+        inserted: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<(), ContainerError> {
+        let children = self.required_node(parent)?.children.clone();
+        if !children.contains(&inserted) {
+            return Err(ContainerError::InvalidTree);
+        }
+        let existing: Vec<NodeId> = children
+            .iter()
+            .copied()
+            .filter(|child| *child != inserted)
+            .collect();
+        if existing.is_empty() {
+            self.node_mut(inserted)?.percent = 1.0;
+            return Ok(());
+        }
+
+        if let Some(reference) = reference
+            && existing.contains(&reference)
+        {
+            let reference_share = self.required_node(reference)?.percent;
+            let half = reference_share / 2.0;
+            if half >= MIN_CHILD_PERCENT - PERCENT_EPSILON {
+                self.node_mut(inserted)?.percent = half;
+                self.node_mut(reference)?.percent = reference_share - half;
+                return Ok(());
+            }
+        }
+
+        // The focused share cannot be halved without violating the minimum.
+        // Give the new child the minimum and redistribute the remainder among
+        // the existing children, proportionally and without starving any of
+        // them.
+        let weights: Vec<f64> = existing
+            .iter()
+            .map(|child| self.required_node(*child).map(|node| node.percent))
+            .collect::<Result<_, _>>()?;
+        let target = 1.0 - MIN_CHILD_PERCENT;
+        let shares = proportional_shares_with_floor(&weights, target, MIN_CHILD_PERCENT)
+            .ok_or(ContainerError::InsufficientShare { parent })?;
+        for (child, share) in existing.iter().zip(shares) {
+            self.node_mut(*child)?.percent = share;
+        }
+        self.node_mut(inserted)?.percent = MIN_CHILD_PERCENT;
+        Ok(())
+    }
+
     fn redistribute_children(&mut self, parent: NodeId) {
         let Some(model) = self.node(parent) else {
             return;
@@ -1139,5 +1385,65 @@ impl ContainerTree {
             }
         }
         self.redistribute_children(parent);
+    }
+}
+
+/// Distribute `target` proportionally among `weights` while keeping every
+/// share at least `floor`.
+///
+/// If proportional allocation would starve an entry, that entry is fixed at
+/// the floor and the remaining space is redistributed among the others. The
+/// function returns `None` when the requested total cannot satisfy all floors.
+fn proportional_shares_with_floor(weights: &[f64], target: f64, floor: f64) -> Option<Vec<f64>> {
+    if weights.is_empty() || !target.is_finite() || !floor.is_finite() || floor < 0.0 {
+        return None;
+    }
+    let count = weights.len();
+    if target < count as f64 * floor - PERCENT_EPSILON {
+        return None;
+    }
+
+    let mut result = vec![0.0; count];
+    let mut active = vec![true; count];
+    let mut remaining_target = target;
+    let mut remaining_weight: f64 = weights.iter().sum();
+    if remaining_weight <= 0.0 {
+        return None;
+    }
+
+    loop {
+        let active_indices: Vec<usize> = (0..count).filter(|index| active[*index]).collect();
+        if active_indices.is_empty() {
+            return (remaining_target.abs() <= PERCENT_EPSILON).then_some(result);
+        }
+        if remaining_target < active_indices.len() as f64 * floor - PERCENT_EPSILON {
+            return None;
+        }
+
+        let mut proposals = Vec::with_capacity(active_indices.len());
+        for index in &active_indices {
+            proposals.push((
+                weights[*index] / remaining_weight * remaining_target,
+                *index,
+            ));
+        }
+        let starved: Vec<usize> = proposals
+            .iter()
+            .filter(|(share, _)| *share < floor - PERCENT_EPSILON)
+            .map(|(_, index)| *index)
+            .collect();
+        if starved.is_empty() {
+            for (share, index) in proposals {
+                result[index] = share;
+            }
+            return Some(result);
+        }
+
+        for index in starved {
+            result[index] = floor;
+            active[index] = false;
+            remaining_target -= floor;
+            remaining_weight -= weights[index];
+        }
     }
 }

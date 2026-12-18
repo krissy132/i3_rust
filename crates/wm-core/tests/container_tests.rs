@@ -2,7 +2,7 @@
 
 use i3neu_wm_core::{
     ContainerError, ContainerTree, Direction, Layout, LayoutError, LayoutMetrics,
-    MIN_CHILD_PERCENT, NodeId, Orientation, Rect, WindowId,
+    MIN_CHILD_PERCENT, NodeId, Orientation, Rect, Tree, WindowId,
 };
 
 const SCREEN: Rect = Rect::new(0, 0, 1000, 800);
@@ -50,6 +50,109 @@ fn open_window_is_relative_to_the_focused_branch() {
     assert_eq!(tree.node(split).unwrap().focus_order, vec![second, first]);
     assert_eq!(tree.focused_node(), Some(second));
     tree.check_invariants().unwrap();
+}
+
+#[test]
+fn open_window_rolls_back_when_the_result_cannot_be_rendered() {
+    let mut tree = ContainerTree::with_screen(Rect::new(0, 0, 2, 1));
+    tree.open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    tree.open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let before = tree.container_snapshot();
+
+    assert_eq!(
+        tree.open_window(window(3), Orientation::Horizontal),
+        Err(ContainerError::Layout(LayoutError::AreaTooSmall))
+    );
+    assert_eq!(tree.container_snapshot(), before);
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn open_window_wraps_the_focused_branch_when_the_split_axis_changes() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    let third = tree.open_window(window(3), Orientation::Vertical).unwrap();
+
+    // The second leaf is replaced by a vertical wrapper in the horizontal
+    // root; the wrapper itself is the second root child.
+    assert_eq!(tree.node(root).unwrap().children.len(), 2);
+    let wrapper = tree.node(root).unwrap().children[1];
+    assert_ne!(wrapper, second);
+    assert_eq!(tree.node(root).unwrap().children[0], first);
+    assert_eq!(tree.node(wrapper).unwrap().children, vec![second, third]);
+    assert_eq!(tree.node(wrapper).unwrap().layout, Layout::SplitVertical);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(0, 0, 500, 800))
+    );
+    assert_eq!(
+        frame.window_rect(window(2)),
+        Some(Rect::new(500, 0, 500, 400))
+    );
+    assert_eq!(
+        frame.window_rect(window(3)),
+        Some(Rect::new(500, 400, 500, 400))
+    );
+}
+
+#[test]
+fn compatibility_insertion_matches_legacy_geometry_exactly() {
+    let mut container = tree();
+    let mut legacy = Tree::with_screen(SCREEN);
+
+    for id in 1..=4 {
+        container
+            .insert_window(window(id), Orientation::Horizontal)
+            .unwrap();
+        legacy
+            .insert_window(window(id), Orientation::Horizontal)
+            .unwrap();
+    }
+
+    let frame = container.render_screen().unwrap();
+    let legacy_rects = legacy.rects();
+    for id in 1..=4 {
+        assert_eq!(
+            frame.window_rect(window(id)),
+            legacy_rects
+                .iter()
+                .find(|(candidate, _)| *candidate == window(id))
+                .map(|(_, rect)| *rect),
+            "window {id} differs"
+        );
+    }
+    assert_eq!(container.focused_window(), legacy.focused_window());
+    container.check_invariants().unwrap();
+}
+
+#[test]
+fn compatibility_insertion_is_atomic_when_the_result_cannot_be_rendered() {
+    let mut container = ContainerTree::with_screen(Rect::new(0, 0, 2, 1));
+    container
+        .insert_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    container
+        .insert_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let before = container.container_snapshot();
+
+    assert_eq!(
+        container.insert_window(window(3), Orientation::Horizontal),
+        Err(ContainerError::Layout(LayoutError::AreaTooSmall))
+    );
+    assert_eq!(container.container_snapshot(), before);
+    container.check_invariants().unwrap();
 }
 
 #[test]
@@ -120,10 +223,10 @@ fn child_percentages_are_relative_to_their_parent() {
         .open_window(window(1), Orientation::Horizontal)
         .unwrap();
     let split = tree.split(first, Orientation::Horizontal).unwrap();
-    let _second = tree
+    let second = tree
         .open_window(window(2), Orientation::Horizontal)
         .unwrap();
-    let _third = tree
+    let third = tree
         .open_window(window(3), Orientation::Horizontal)
         .unwrap();
 
@@ -135,9 +238,12 @@ fn child_percentages_are_relative_to_their_parent() {
         .map(|child| tree.node(*child).unwrap().percent)
         .sum();
     assert!((total - 1.0).abs() < 1e-9);
-    for child in tree.node(split).unwrap().children.iter() {
-        assert!((tree.node(*child).unwrap().percent - 1.0 / 3.0).abs() < 1e-9);
-    }
+    // Each new window splits the focused sibling's share in half. The third
+    // insertion therefore produces 50/25/25, matching the legacy engine's
+    // visible geometry without requiring a nested binary tree.
+    assert!((tree.node(first).unwrap().percent - 0.5).abs() < 1e-9);
+    assert!((tree.node(second).unwrap().percent - 0.25).abs() < 1e-9);
+    assert!((tree.node(third).unwrap().percent - 0.25).abs() < 1e-9);
     assert!((tree.node(split).unwrap().percent - 1.0).abs() < 1e-9);
     tree.check_invariants().unwrap();
 }
@@ -300,9 +406,9 @@ fn split_layout_uses_all_available_pixels() {
         .map(|child| frame.node_rect(*child).unwrap())
         .collect();
 
-    assert_eq!(rects[0].width, 334);
-    assert_eq!(rects[1].width, 333);
-    assert_eq!(rects[2].width, 333);
+    assert_eq!(rects[0].width, 500);
+    assert_eq!(rects[1].width, 250);
+    assert_eq!(rects[2].width, 250);
     assert_eq!(rects[0].x + rects[0].width as i32, rects[1].x);
     assert_eq!(rects[1].x + rects[1].width as i32, rects[2].x);
     assert_eq!(rects[2].right_edge(), SCREEN.right_edge());
@@ -496,11 +602,11 @@ fn resize_distributes_the_opposite_delta_across_all_siblings() {
 
     tree.resize_node(first, 0.15).unwrap();
 
-    assert!((tree.node(first).unwrap().percent - (1.0 / 3.0 + 0.15)).abs() < 1e-9);
+    assert!((tree.node(first).unwrap().percent - 0.65).abs() < 1e-9);
     let second_share = tree.node(second).unwrap().percent;
     let third_share = tree.node(third).unwrap().percent;
     assert!((second_share - third_share).abs() < 1e-9);
-    assert!((second_share - (2.0 / 3.0 - 0.15) / 2.0).abs() < 1e-9);
+    assert!((second_share - 0.175).abs() < 1e-9);
     assert_valid_percentages(&tree, root);
 }
 
@@ -517,7 +623,7 @@ fn resize_honors_minimum_and_maximum_available_shares() {
         .unwrap();
 
     // Two siblings can just fit at the one-percent minimum.
-    tree.resize_node(first, 0.98 - 1.0 / 3.0).unwrap();
+    tree.resize_node(first, 0.48).unwrap();
     let shares = percentages(&tree, root);
     assert!((shares[0] - 0.98).abs() < 1e-9);
     assert!(
@@ -566,6 +672,176 @@ fn invalid_resize_operations_do_not_modify_the_tree() {
     let before = tree.container_snapshot();
     assert!(tree.resize_node(first, 0.1).is_err());
     assert_eq!(tree.container_snapshot(), before);
+}
+
+#[test]
+fn resize_toward_grows_right_and_down_and_shrinks_left_and_up() {
+    let mut horizontal = tree();
+    let first = horizontal
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let horizontal_root = horizontal.split(first, Orientation::Horizontal).unwrap();
+    let second = horizontal
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    horizontal
+        .resize_toward(first, Direction::Right, 0.1)
+        .unwrap();
+    assert!((horizontal.node(first).unwrap().percent - 0.6).abs() < 1e-9);
+    assert!((horizontal.node(second).unwrap().percent - 0.4).abs() < 1e-9);
+    assert_valid_percentages(&horizontal, horizontal_root);
+
+    horizontal
+        .resize_toward(first, Direction::Left, 0.1)
+        .unwrap();
+    assert!((horizontal.node(first).unwrap().percent - 0.5).abs() < 1e-9);
+    assert!((horizontal.node(second).unwrap().percent - 0.5).abs() < 1e-9);
+
+    let mut vertical = tree();
+    let first = vertical
+        .open_window(window(1), Orientation::Vertical)
+        .unwrap();
+    let vertical_root = vertical.split(first, Orientation::Vertical).unwrap();
+    let second = vertical
+        .open_window(window(2), Orientation::Vertical)
+        .unwrap();
+
+    vertical.resize_toward(first, Direction::Down, 0.1).unwrap();
+    assert!((vertical.node(first).unwrap().percent - 0.6).abs() < 1e-9);
+    assert!((vertical.node(second).unwrap().percent - 0.4).abs() < 1e-9);
+    assert_valid_percentages(&vertical, vertical_root);
+
+    vertical.resize_toward(first, Direction::Up, 0.1).unwrap();
+    assert!((vertical.node(first).unwrap().percent - 0.5).abs() < 1e-9);
+    assert!((vertical.node(second).unwrap().percent - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn resize_toward_uses_the_middle_child_and_balances_all_siblings() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    let third = tree
+        .open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+
+    tree.resize_toward(second, Direction::Right, 0.15).unwrap();
+
+    assert!((tree.node(second).unwrap().percent - 0.4).abs() < 1e-9);
+    let first_share = tree.node(first).unwrap().percent;
+    let third_share = tree.node(third).unwrap().percent;
+    assert!((first_share - 0.4).abs() < 1e-9);
+    assert!((third_share - 0.2).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+}
+
+#[test]
+fn resize_toward_uses_the_nearest_ancestor_with_the_requested_axis() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    tree.focus_node(first).unwrap();
+    let nested = tree.split(first, Orientation::Vertical).unwrap();
+    let third = tree.open_window(window(3), Orientation::Vertical).unwrap();
+    assert_eq!(tree.node(root).unwrap().children, vec![nested, second]);
+
+    // The nearest vertical ancestor changes the leaf inside the nested branch.
+    tree.resize_toward(first, Direction::Up, 0.1).unwrap();
+    assert!((tree.node(first).unwrap().percent - 0.4).abs() < 1e-9);
+    assert!((tree.node(third).unwrap().percent - 0.6).abs() < 1e-9);
+    assert!((tree.node(nested).unwrap().percent - 0.5).abs() < 1e-9);
+
+    // A horizontal resize skips that vertical branch and changes the branch's
+    // share in the horizontal root.
+    tree.resize_toward(first, Direction::Right, 0.1).unwrap();
+    assert!((tree.node(nested).unwrap().percent - 0.6).abs() < 1e-9);
+    assert!((tree.node(second).unwrap().percent - 0.4).abs() < 1e-9);
+    assert_valid_percentages(&tree, root);
+}
+
+#[test]
+fn resize_toward_without_a_matching_axis_is_rejected_atomically() {
+    let mut tree = tree();
+    let first = tree.open_window(window(1), Orientation::Vertical).unwrap();
+    let root = tree.split(first, Orientation::Vertical).unwrap();
+    let second = tree.open_window(window(2), Orientation::Vertical).unwrap();
+
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.resize_toward(first, Direction::Right, 0.1),
+        Err(ContainerError::NoParent)
+    );
+    assert_eq!(tree.container_snapshot(), before);
+
+    tree.set_layout(root, Layout::Stacked).unwrap();
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.resize_toward(second, Direction::Down, 0.1),
+        Err(ContainerError::NoParent)
+    );
+    assert_eq!(tree.container_snapshot(), before);
+}
+
+#[test]
+fn resize_toward_rejects_a_change_that_would_starve_a_sibling() {
+    let mut tree = tree();
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let _root = tree.split(first, Orientation::Horizontal).unwrap();
+    let _second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    tree.resize_node(first, 0.49).unwrap();
+
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.resize_toward(first, Direction::Right, 0.1),
+        Err(ContainerError::ShareTooSmall)
+    );
+    assert_eq!(tree.container_snapshot(), before);
+}
+
+#[test]
+fn resize_toward_keeps_a_nested_tree_renderable() {
+    let mut tree = ContainerTree::with_screen(Rect::new(0, 0, 10, 100));
+    let first = tree
+        .open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let root = tree.split(first, Orientation::Horizontal).unwrap();
+    let second = tree
+        .open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+
+    tree.focus_node(first).unwrap();
+    let nested = tree.split(first, Orientation::Horizontal).unwrap();
+    let third = tree
+        .open_window(window(3), Orientation::Horizontal)
+        .unwrap();
+    assert_eq!(tree.node(root).unwrap().children, vec![nested, second]);
+
+    // The nested horizontal split initially receives five pixels and renders.
+    tree.render_screen().unwrap();
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.resize_toward(nested, Direction::Left, 0.49),
+        Err(ContainerError::ShareTooSmall)
+    );
+    assert_eq!(tree.container_snapshot(), before);
+    assert!((tree.node(nested).unwrap().percent - 0.5).abs() < 1e-9);
+    assert!((tree.node(third).unwrap().percent - 0.5).abs() < 1e-9);
 }
 
 #[test]
@@ -684,9 +960,9 @@ fn tabbed_layout_positions_tabs_windows_and_focus_correctly() {
     for window in [window(1), window(2), window(3)] {
         assert_eq!(frame.window_rect(window), Some(client));
     }
-    assert_eq!(frame.decorations[&first].rect, Rect::new(0, 0, 300, 30));
-    assert_eq!(frame.decorations[&second].rect, Rect::new(300, 0, 300, 30));
-    assert_eq!(frame.decorations[&third].rect, Rect::new(600, 0, 300, 30));
+    assert_eq!(frame.decorations[&first].rect, Rect::new(0, 0, 450, 30));
+    assert_eq!(frame.decorations[&second].rect, Rect::new(450, 0, 225, 30));
+    assert_eq!(frame.decorations[&third].rect, Rect::new(675, 0, 225, 30));
     assert!(frame.decorations[&first].focused);
     assert!(!frame.decorations[&second].focused);
     assert!(!frame.decorations[&third].focused);
