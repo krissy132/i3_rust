@@ -5,6 +5,10 @@
 
 mod cli;
 
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,20 +40,31 @@ fn convert_bar_config(main_config: &i3neu_config::model::BarConfig) -> BarConfig
     serde_json::from_value(json).unwrap_or_default()
 }
 
+/// Running bar thread plus the write side used to interrupt its blocking wait.
+struct BarHandle {
+    thread: thread::JoinHandle<()>,
+    #[cfg(unix)]
+    wakeup: Option<UnixStream>,
+}
+
 /// Run the status bar in a separate thread.
-/// Returns a handle to stop the bar and the thread join handle.
 #[cfg(unix)]
 fn run_bar(
     display: Option<&str>,
     bar_config: BarConfig,
     shutdown: Arc<AtomicBool>,
-) -> Result<thread::JoinHandle<()>, String> {
+) -> Result<BarHandle, String> {
     if !bar_config.enabled {
         tracing::info!("status bar disabled in config");
-        return Ok(thread::spawn(|| {})); // dummy thread
+        return Ok(BarHandle {
+            thread: thread::spawn(|| {}),
+            wakeup: None,
+        });
     }
 
     let display_str = display.map(|s| s.to_string());
+    let (wakeup_reader, wakeup_writer) =
+        UnixStream::pair().map_err(|err| format!("failed to create bar shutdown wakeup: {err}"))?;
     let handle = thread::Builder::new()
         .name("i3neu-bar".to_owned())
         .spawn(move || {
@@ -64,8 +79,8 @@ fn run_bar(
 
             tracing::info!("starting status bar");
             match Bar::new(conn, 0, bar_config, Some(shutdown.clone())) {
-                Ok(bar) => {
-                    // Run the bar event loop
+                Ok(mut bar) => {
+                    bar.set_shutdown_wakeup(wakeup_reader);
                     if let Err(err) = bar.run() {
                         tracing::error!(%err, "bar event loop error");
                     }
@@ -73,13 +88,16 @@ fn run_bar(
                 Err(err) => {
                     tracing::error!(%err, "failed to create bar");
                 }
-            } // Close match
+            }
             // Signal shutdown complete
             shutdown.store(true, Ordering::Relaxed);
         })
         .map_err(|err| format!("failed to spawn bar thread: {err}"))?;
 
-    Ok(handle)
+    Ok(BarHandle {
+        thread: handle,
+        wakeup: Some(wakeup_writer),
+    })
 }
 
 #[cfg(not(unix))]
@@ -87,8 +105,10 @@ fn run_bar(
     _display: Option<&str>,
     _bar_config: BarConfig,
     _shutdown: Arc<AtomicBool>,
-) -> Result<(thread::JoinHandle<()>), String> {
-    Ok(thread::spawn(|| {}))
+) -> Result<BarHandle, String> {
+    Ok(BarHandle {
+        thread: thread::spawn(|| {}),
+    })
 }
 
 /// Send a request to the running WM, mapping client errors to plain strings.
@@ -168,7 +188,8 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // Log default keybindings on first run or when using built-in defaults
     if is_first_run || matches!(report.source, i3neu_config::ConfigSource::Builtin) {
         tracing::info!(
-            "default keybindings: Mod4+Return=Terminal({}), Mod4+d=Rofi, Mod4+q=Kill, Mod4+Arrows=Focus, Mod4+r=Reload",
+            "default keybindings: Mod4+Return=Terminal({}), Mod4+d=Rofi, Mod4+q=Kill, \
+             Mod4+Arrows=Focus, Mod4+Shift+c=ConfigGUI, Mod4+r=Reload",
             config.terminal.command
         );
     }
@@ -190,6 +211,7 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     let config_paths = ConfigPaths {
         path: config_path.clone(),
         backup: i3neu_config::backup_path(&config_path),
+        socket: socket_path.clone(),
     };
     backend.set_config(
         config.clone(),
@@ -260,9 +282,14 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .run()
         .map_err(|err| format!("X11 event loop: {err}"));
 
-    // Signal bar to stop and wait for it to finish
+    // Signal the bar and interrupt its blocking X11/deadline wait directly;
+    // no shutdown-polling helper thread is needed.
     bar_shutdown.store(true, Ordering::Relaxed);
-    let _ = bar_handle.join();
+    #[cfg(unix)]
+    if let Some(mut wakeup) = bar_handle.wakeup {
+        let _ = wakeup.write(&[1]);
+    }
+    let _ = bar_handle.thread.join();
 
     result
 }

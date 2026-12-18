@@ -90,7 +90,8 @@ pub struct WindowEntry {
     /// Aktueller Zustand
     pub state: WindowState,
     /// Geometrie bei Floating (Position + Größe in Screen-Koordinaten).
-    /// Nur gesetzt, wenn `state.base == Floating` und nicht Fullscreen.
+    /// Gesetzt, wenn `state.base == Floating`; ein Fullscreen-Overlay behält
+    /// diese Geometrie für die Rückkehr in den normalen Floating-Zustand.
     pub floating_geometry: Option<Rect>,
     /// Gespeicherte Geometrie vor Fullscreen (für Restoration).
     /// Nur gesetzt, wenn `state.fullscreen == true`.
@@ -195,30 +196,45 @@ impl WindowRegistry {
     }
 
     /// IDs aller Tiled-Fenster (für Tree-Sync).
+    ///
+    /// Fullscreen is only an overlay, so a tiled fullscreen window still
+    /// belongs to the tiling tree and is included here.
     pub fn tiled_ids(&self) -> Vec<u32> {
-        self.windows
+        let mut ids: Vec<_> = self
+            .windows
             .iter()
-            .filter(|(_, e)| e.state.is_tiled())
+            .filter(|(_, e)| e.state.base_state() == WindowBaseState::Tiled)
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// IDs aller Floating-Fenster.
+    ///
+    /// As with [`Self::tiled_ids`], the fullscreen overlay does not change the
+    /// window's base state.
     pub fn floating_ids(&self) -> Vec<u32> {
-        self.windows
+        let mut ids: Vec<_> = self
+            .windows
             .iter()
-            .filter(|(_, e)| e.state.is_floating())
+            .filter(|(_, e)| e.state.base_state() == WindowBaseState::Floating)
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// IDs aller Fullscreen-Fenster.
     pub fn fullscreen_ids(&self) -> Vec<u32> {
-        self.windows
+        let mut ids: Vec<_> = self
+            .windows
             .iter()
             .filter(|(_, e)| e.state.is_fullscreen())
             .map(|(id, _)| *id)
-            .collect()
+            .collect();
+        ids.sort();
+        ids
     }
 }
 
@@ -288,6 +304,24 @@ mod tests {
         // Disjunkt
         let intersection: Vec<_> = tiled.iter().filter(|id| floating.contains(id)).collect();
         assert!(intersection.is_empty());
+    }
+
+    #[test]
+    fn registry_base_state_ids_include_fullscreen_overlays() {
+        let mut reg = WindowRegistry::new();
+        reg.insert(WindowEntry::new_tiled(1, 1, "tiled".into()));
+        reg.insert(WindowEntry::new_floating(
+            2,
+            1,
+            "floating".into(),
+            Rect::new(0, 0, 100, 100),
+        ));
+        reg.get_mut(1).expect("tiled entry").state.fullscreen = true;
+        reg.get_mut(2).expect("floating entry").state.fullscreen = true;
+
+        assert_eq!(reg.tiled_ids(), vec![1]);
+        assert_eq!(reg.floating_ids(), vec![2]);
+        assert_eq!(reg.fullscreen_ids(), vec![1, 2]);
     }
 
     #[test]

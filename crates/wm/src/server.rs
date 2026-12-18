@@ -120,7 +120,7 @@ fn windows(state: &WmState, workspace: Option<&str>) -> Vec<WindowInfo> {
                     workspace: num.to_string(),
                     focused: focused == Some(id),
                     urgent: session.is_urgent(id),
-                    floating: false,
+                    floating: ws.is_floating(id),
                     rect: rect_info(&rect),
                 });
             }
@@ -344,6 +344,24 @@ mod tests {
                 );
             }
             other => panic!("expected Workspaces, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_backed_status_reports_floating_base_state() {
+        let session = Arc::new(Mutex::new(Session::new(Rect::new(0, 0, 1000, 800))));
+        session.lock().unwrap().manage(101, "floating").unwrap();
+        session.lock().unwrap().toggle_floating(101).unwrap();
+        session.lock().unwrap().set_fullscreen(101, true).unwrap();
+        let mut state = state().with_session(session);
+
+        match handle_request(&mut state, Request::GetWindows { workspace: None }) {
+            Reply::Windows { windows } => {
+                assert_eq!(windows.len(), 1);
+                assert!(windows[0].floating);
+                assert!(windows[0].focused);
+            }
+            other => panic!("expected Windows, got {other:?}"),
         }
     }
 

@@ -28,13 +28,16 @@
 //! - **Version 3** (unified registry): `workspaces: HashMap<u32, WorkspaceSnapshot>`,
 //!   where each `WorkspaceSnapshot` contains both the tree and the complete
 //!   window registry (all windows with their state, geometry, title).
+//! - **Version 4** (n-ary container tree): the same unified workspace schema,
+//!   with the legacy binary tree replaced by `ContainerTreeSnapshot`.
 //!
 //! Migration from version 1 to 2 wraps the single tree into workspace 1, sets
 //! `current_workspace = 1`, and copies `next_orientation` as the policy for
 //! workspace 1.
 //!
 //! Migration from version 2 to 3 reconstructs the unified registry from the
-//! separate tree + floating + fullscreen maps.
+//! separate tree + floating + fullscreen maps. Version 3 is then converted to
+//! the n-ary container schema used by version 4.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -45,10 +48,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use crate::registry::{LegacyWorkspaceSnapshot, WindowEntry, WorkspaceSnapshot};
+use crate::registry::{LegacyWorkspaceSnapshot, WindowBaseState, WindowEntry, WorkspaceSnapshot};
 use i3neu_wm_core::{
-    ContainerSnapshotError, Orientation, Rect, SnapshotError, SnapshotNode, TreeSnapshot,
-    container_snapshot_from_legacy,
+    ContainerSnapshotError, ContainerSnapshotNode, ContainerTreeSnapshot, Orientation, Rect,
+    SnapshotError, SnapshotNode, TreeSnapshot, container_snapshot_from_legacy,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -201,6 +204,11 @@ impl PersistedStateV3 {
         let mut workspaces = HashMap::new();
 
         for (ws_num, tree_snapshot) in v2.workspaces {
+            // Version 2 did not have a separate per-workspace focus field, but
+            // its tree snapshot already records the focused tiled window.
+            // Preserve that focus instead of dropping it during migration.
+            let tree_focus = tree_snapshot.focused.map(|window| window.0);
+
             // Extract tiled window IDs from tree snapshot
             let tiled_ids: HashSet<u32> = tree_snapshot
                 .nodes
@@ -263,7 +271,7 @@ impl PersistedStateV3 {
                     tree: tree_snapshot,
                     registry,
                     next_orientation: next_orient,
-                    focused: None, // v2 didn't persist per-workspace focus
+                    focused: tree_focus,
                 },
             );
         }
@@ -287,13 +295,30 @@ impl PersistedStateV4 {
                     "workspace {number} could not be migrated to the container format: {err}"
                 ))
             })?;
+
+            // Older formats did not always persist a per-workspace focus.
+            // Keep an explicit focus, but synthesize one when it is absent so
+            // the migrated workspace still has a usable, deterministic focus.
+            // A tiled branch wins; a floating-only workspace uses its lowest
+            // window id.
+            let focused = workspace.focused.or_else(|| {
+                container_focused_window(&tree).or_else(|| {
+                    workspace
+                        .registry
+                        .iter()
+                        .filter(|entry| entry.state.base_state() == WindowBaseState::Floating)
+                        .map(|entry| entry.id)
+                        .min()
+                })
+            });
+
             workspaces.insert(
                 number,
                 WorkspaceSnapshot {
                     tree,
                     registry: workspace.registry,
                     next_orientation: workspace.next_orientation,
-                    focused: workspace.focused,
+                    focused,
                 },
             );
         }
@@ -374,6 +399,9 @@ pub enum StateError {
     /// The embedded n-ary container snapshot is invalid.
     #[error("state container tree is invalid: {0}")]
     InvalidContainerTree(#[from] ContainerSnapshotError),
+    /// The state is structurally valid JSON but its cross-references are not.
+    #[error("state snapshot is inconsistent: {0}")]
+    InvalidState(String),
     /// The state path has no usable parent directory / file name.
     #[error("state path {} has no usable directory or file name", .0.display())]
     InvalidPath(PathBuf),
@@ -465,12 +493,15 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
 
     // Try the current format first. A syntactically valid v4 document with an
     // invalid or unsupported version is rejected immediately; it is never
-    // reinterpreted as an older format.
-    let v4_result = serde_json::from_slice::<PersistedStateV4>(&bytes);
-    if let Ok(state) = v4_result {
-        validate_state_v4(&state)?;
-        return Ok(state);
-    }
+    // reinterpreted as an older format. Keep the decode error around so the
+    // final diagnostic never has to unwrap a successfully decoded value.
+    let v4_error = match serde_json::from_slice::<PersistedStateV4>(&bytes) {
+        Ok(state) => {
+            validate_state_v4(&state)?;
+            return Ok(state);
+        }
+        Err(err) => err,
+    };
 
     // Version 3: migrate the binary tree to the n-ary container schema.
     let v3_result = serde_json::from_slice::<PersistedStateV3>(&bytes);
@@ -523,11 +554,15 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
     // Neither version worked - use the current-format error for diagnostics.
     Err(StateError::Json {
         path: path.to_path_buf(),
-        source: v4_result.unwrap_err(),
+        source: v4_error,
     })
 }
 
 /// Validate a version 4 decoded state independently of the file.
+///
+/// Besides validating each embedded tree, this checks the cross-references
+/// between the tree and registry. A state that passes this function can be
+/// restored without guessing which window is tiled, focused, or floating.
 pub fn validate_state_v4(state: &PersistedStateV4) -> Result<(), StateError> {
     if state.version != STATE_VERSION {
         return Err(StateError::UnsupportedVersion {
@@ -538,27 +573,210 @@ pub fn validate_state_v4(state: &PersistedStateV4) -> Result<(), StateError> {
     if state.session_token.trim().is_empty() {
         return Err(StateError::EmptyToken);
     }
-    if state.current_workspace == 0 || state.current_workspace > 99 {
-        return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+    if !(1..=99).contains(&state.current_workspace) {
+        return Err(StateError::InvalidState(format!(
+            "current workspace {} is outside the supported range 1..=99",
+            state.current_workspace
+        )));
     }
     for &num in state.workspaces.keys() {
-        if num == 0 || num > 99 {
-            return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+        if !(1..=99).contains(&num) {
+            return Err(StateError::InvalidState(format!(
+                "workspace number {num} is outside the supported range 1..=99"
+            )));
         }
     }
-    for snapshot in state.workspaces.values() {
-        snapshot.tree.validate()?;
+    if !state.workspaces.contains_key(&state.current_workspace) {
+        return Err(StateError::InvalidState(format!(
+            "current workspace {} does not exist in the persisted workspaces",
+            state.current_workspace
+        )));
     }
+
     // A window may belong to exactly one workspace.
-    let mut seen = std::collections::HashSet::new();
-    for snapshot in state.workspaces.values() {
+    let mut seen = HashSet::new();
+    for (number, snapshot) in &state.workspaces {
+        validate_workspace_snapshot(*number, snapshot)?;
+
         for entry in &snapshot.registry {
             if !seen.insert(entry.id) {
-                return Err(StateError::InvalidTree(SnapshotError::InvalidTree));
+                return Err(StateError::InvalidState(format!(
+                    "window {} occurs in more than one registry",
+                    entry.id
+                )));
             }
         }
     }
     Ok(())
+}
+
+/// Validate the tree/registry relationships of one workspace.
+fn validate_workspace_snapshot(
+    number: u32,
+    snapshot: &WorkspaceSnapshot,
+) -> Result<(), StateError> {
+    snapshot.tree.validate()?;
+
+    let tree_windows = container_leaf_windows(&snapshot.tree);
+    let mut registry_windows = HashSet::new();
+    let mut tiled_windows = HashSet::new();
+    let mut floating_windows = HashSet::new();
+
+    for entry in &snapshot.registry {
+        if entry.id == 0 {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} contains invalid window id 0"
+            )));
+        }
+        if entry.workspace != number {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} contains window {} whose registry workspace is {}",
+                entry.id, entry.workspace
+            )));
+        }
+        if !registry_windows.insert(entry.id) {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} contains window {} more than once",
+                entry.id
+            )));
+        }
+
+        match entry.state.base_state() {
+            WindowBaseState::Tiled => {
+                if entry.floating_geometry.is_some() {
+                    return Err(StateError::InvalidState(format!(
+                        "workspace {number} contains tiled window {} with floating geometry",
+                        entry.id
+                    )));
+                }
+                tiled_windows.insert(entry.id);
+            }
+            WindowBaseState::Floating => {
+                let Some(geometry) = entry.floating_geometry else {
+                    return Err(StateError::InvalidState(format!(
+                        "workspace {number} contains floating window {} without geometry",
+                        entry.id
+                    )));
+                };
+                if geometry.is_degenerate() {
+                    return Err(StateError::InvalidState(format!(
+                        "workspace {number} contains floating window {} with degenerate geometry",
+                        entry.id
+                    )));
+                }
+                floating_windows.insert(entry.id);
+            }
+        }
+        if entry
+            .fullscreen_saved_geometry
+            .is_some_and(|geometry| geometry.is_degenerate())
+        {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} contains window {} with degenerate fullscreen geometry",
+                entry.id
+            )));
+        }
+    }
+
+    if !floating_windows.is_disjoint(&tree_windows) {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} has floating windows in the tiling tree"
+        )));
+    }
+    if tree_windows != tiled_windows {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} tree/registry tiled windows differ: tree={tree_windows:?}, registry={tiled_windows:?}"
+        )));
+    }
+    if let Some(focused) = snapshot.focused
+        && !registry_windows.contains(&focused)
+    {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} focuses unregistered window {focused}"
+        )));
+    }
+    if registry_windows.is_empty() && snapshot.focused.is_some() {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} has a focus but no managed windows"
+        )));
+    }
+    if !registry_windows.is_empty() && snapshot.focused.is_none() {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} has managed windows but no focus"
+        )));
+    }
+
+    let tree_focused_window = if tree_windows.is_empty() {
+        if snapshot.tree.focused.is_some() {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} has an empty tree but a focused tree node"
+            )));
+        }
+        None
+    } else {
+        let Some(focused) = container_focused_window(&snapshot.tree) else {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} has tiled windows but no focused tree leaf"
+            )));
+        };
+        if !tree_windows.contains(&focused) {
+            return Err(StateError::InvalidState(format!(
+                "workspace {number} tree focus window {focused} is not a tree leaf"
+            )));
+        }
+        Some(focused)
+    };
+
+    // A tiled focus is also the tree's effective focused leaf. A floating
+    // focus is an overlay and may leave the last tiled leaf focused underneath
+    // it. Fullscreen is only an overlay as well: the base state still decides
+    // which branch owns the focus.
+    if let Some(focused) = snapshot.focused
+        && let Some(entry) = snapshot.registry.iter().find(|entry| entry.id == focused)
+        && entry.state.base_state() == WindowBaseState::Tiled
+        && tree_focused_window != Some(focused)
+    {
+        return Err(StateError::InvalidState(format!(
+            "workspace {number} focuses tiled window {focused}, but the tree focus is {tree_focused_window:?}"
+        )));
+    }
+
+    Ok(())
+}
+
+/// All client ids represented by leaves in a container snapshot.
+fn container_leaf_windows(tree: &ContainerTreeSnapshot) -> HashSet<u32> {
+    tree.nodes
+        .iter()
+        .filter_map(|node| match node {
+            ContainerSnapshotNode::Leaf { window, .. } => Some(window.0),
+            ContainerSnapshotNode::Container { .. } => None,
+        })
+        .collect()
+}
+
+/// The effective focused client below a container snapshot's focused node.
+///
+/// The snapshot schema permits a container to own the focus. Its MRU
+/// `focus_order` then selects the effective descendant, exactly as the live
+/// [`i3neu_wm_core::ContainerTree`] does. The snapshot has already been
+/// structurally validated when this helper is called; the visited set is a
+/// defensive guard for callers that use the helper independently.
+fn container_focused_window(tree: &ContainerTreeSnapshot) -> Option<u32> {
+    let mut current = tree.focused?;
+    let mut visited = HashSet::new();
+
+    loop {
+        if !visited.insert(current) {
+            return None;
+        }
+        match tree.nodes.get(current as usize)? {
+            ContainerSnapshotNode::Leaf { window, .. } => return Some(window.0),
+            ContainerSnapshotNode::Container { focus_order, .. } => {
+                current = *focus_order.first()?;
+            }
+        }
+    }
 }
 
 /// Validate a legacy version 3 decoded state before migrating it.
@@ -1136,6 +1354,7 @@ mod tests {
             .unwrap();
         tree.insert_window(WindowId(22), Orientation::Vertical)
             .unwrap();
+        tree.focus_window(WindowId(11)).unwrap();
 
         let registry = vec![
             WindowEntry::new_tiled(11, 1, "win11".into()),
@@ -1167,6 +1386,7 @@ mod tests {
             .unwrap();
         tree.insert_window(WindowId(22), Orientation::Vertical)
             .unwrap();
+        tree.focus_window(WindowId(11)).unwrap();
         let mut workspaces = HashMap::new();
         workspaces.insert(
             1,
@@ -1186,6 +1406,261 @@ mod tests {
             current_workspace: 1,
             workspaces,
         }
+    }
+
+    #[test]
+    fn v4_validation_rejects_cross_inconsistent_workspaces() {
+        fn assert_inconsistent(state: &PersistedStateV4) {
+            assert!(matches!(
+                validate_state_v4(state),
+                Err(StateError::InvalidState(_))
+            ));
+        }
+
+        let mut missing_current = sample_state("token", Orientation::Vertical);
+        missing_current.current_workspace = 2;
+        assert_inconsistent(&missing_current);
+
+        let mut wrong_registry_workspace = sample_state("token", Orientation::Vertical);
+        wrong_registry_workspace
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry[0]
+            .workspace = 2;
+        assert_inconsistent(&wrong_registry_workspace);
+
+        let mut missing_registry_leaf = sample_state("token", Orientation::Vertical);
+        missing_registry_leaf
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry
+            .retain(|entry| entry.id != 11);
+        assert_inconsistent(&missing_registry_leaf);
+
+        let mut unknown_tree_leaf = sample_state("token", Orientation::Vertical);
+        let tree = &mut unknown_tree_leaf
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .tree;
+        for node in &mut tree.nodes {
+            if let ContainerSnapshotNode::Leaf { window, .. } = node
+                && window.0 == 11
+            {
+                *window = WindowId(33);
+            }
+        }
+        assert_inconsistent(&unknown_tree_leaf);
+
+        let mut floating_in_tree = sample_state("token", Orientation::Vertical);
+        floating_in_tree
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry[0]
+            .state
+            .base = WindowBaseState::Floating;
+        assert_inconsistent(&floating_in_tree);
+
+        let mut unknown_registry_focus = sample_state("token", Orientation::Vertical);
+        unknown_registry_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .focused = Some(999);
+        assert_inconsistent(&unknown_registry_focus);
+
+        let mut mismatched_tree_focus = sample_state("token", Orientation::Vertical);
+        mismatched_tree_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .focused = Some(22);
+        assert_inconsistent(&mismatched_tree_focus);
+
+        let mut missing_registry_focus = sample_state("token", Orientation::Vertical);
+        missing_registry_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .focused = None;
+        assert_inconsistent(&missing_registry_focus);
+
+        let mut missing_tree_focus = sample_state("token", Orientation::Vertical);
+        missing_tree_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .tree
+            .focused = None;
+        assert_inconsistent(&missing_tree_focus);
+    }
+
+    #[test]
+    fn v4_validation_accepts_floating_focus_and_fullscreen_tiled_windows() {
+        let mut floating_focus = sample_state("token", Orientation::Vertical);
+        floating_focus.workspaces.insert(
+            1,
+            WorkspaceSnapshot {
+                tree: ContainerTreeSnapshot::empty(),
+                registry: vec![WindowEntry::new_floating(
+                    11,
+                    1,
+                    "floating".into(),
+                    Rect::new(10, 20, 300, 200),
+                )],
+                next_orientation: Orientation::Vertical,
+                focused: Some(11),
+            },
+        );
+        validate_state_v4(&floating_focus).expect("a floating managed window may be focused");
+
+        let mut fullscreen_tiled = sample_state("token", Orientation::Vertical);
+        fullscreen_tiled
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry[0]
+            .state
+            .fullscreen = true;
+        validate_state_v4(&fullscreen_tiled)
+            .expect("fullscreen is an overlay on a still-tiled registry entry");
+    }
+
+    #[test]
+    fn v4_validation_rejects_invalid_floating_geometry_and_duplicate_cross_workspace_ids() {
+        let mut floating_without_geometry = sample_state("token", Orientation::Vertical);
+        floating_without_geometry
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry[0]
+            .state
+            .base = WindowBaseState::Floating;
+        assert!(matches!(
+            validate_state_v4(&floating_without_geometry),
+            Err(StateError::InvalidState(_))
+        ));
+
+        let mut floating_with_degenerate_geometry = sample_state("token", Orientation::Vertical);
+        floating_with_degenerate_geometry.workspaces.insert(
+            1,
+            WorkspaceSnapshot {
+                tree: ContainerTreeSnapshot::empty(),
+                registry: vec![WindowEntry::new_floating(
+                    11,
+                    1,
+                    "degenerate floating".into(),
+                    Rect::new(10, 20, 0, 200),
+                )],
+                next_orientation: Orientation::Vertical,
+                focused: Some(11),
+            },
+        );
+        assert!(matches!(
+            validate_state_v4(&floating_with_degenerate_geometry),
+            Err(StateError::InvalidState(_))
+        ));
+
+        let mut tiled_with_geometry = sample_state("token", Orientation::Vertical);
+        tiled_with_geometry
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry[0]
+            .floating_geometry = Some(Rect::new(10, 20, 300, 200));
+        assert!(matches!(
+            validate_state_v4(&tiled_with_geometry),
+            Err(StateError::InvalidState(_))
+        ));
+
+        let mut duplicate_across_workspaces = sample_state("token", Orientation::Vertical);
+        let second = duplicate_across_workspaces
+            .workspaces
+            .get(&1)
+            .expect("workspace 1")
+            .clone();
+        let mut second = second;
+        for entry in &mut second.registry {
+            entry.workspace = 2;
+        }
+        duplicate_across_workspaces.workspaces.insert(2, second);
+        assert!(matches!(
+            validate_state_v4(&duplicate_across_workspaces),
+            Err(StateError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn v4_validation_accepts_container_focus_and_floating_overlay_focus() {
+        let mut container_focus = sample_state("token", Orientation::Vertical);
+        {
+            let tree = &mut container_focus
+                .workspaces
+                .get_mut(&1)
+                .expect("workspace 1")
+                .tree;
+            let container = tree
+                .nodes
+                .iter()
+                .position(|node| matches!(node, ContainerSnapshotNode::Container { .. }))
+                .expect("sample tree has a container");
+            tree.focused = Some(container as u32);
+            let effective = container_focused_window(tree).expect("container has a focused leaf");
+            container_focus
+                .workspaces
+                .get_mut(&1)
+                .expect("workspace 1")
+                .focused = Some(effective);
+        }
+        validate_state_v4(&container_focus).expect("a container focus may own the registry focus");
+
+        let mut floating_overlay_focus = sample_state("token", Orientation::Vertical);
+        floating_overlay_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .registry
+            .push(WindowEntry::new_floating(
+                33,
+                1,
+                "floating overlay".into(),
+                Rect::new(10, 20, 300, 200),
+            ));
+        floating_overlay_focus
+            .workspaces
+            .get_mut(&1)
+            .expect("workspace 1")
+            .focused = Some(33);
+        validate_state_v4(&floating_overlay_focus)
+            .expect("a floating overlay may focus above the last tiled leaf");
+    }
+
+    #[test]
+    fn invalid_v4_is_rejected_without_panicking_or_being_written() {
+        let dir = TempDir::new("invalid-v4-cross-check");
+        let path = dir.join("state.json");
+        let mut state = sample_state("token", Orientation::Vertical);
+        state.current_workspace = 2;
+
+        let error = load_state(&path).expect_err("missing file must be an error");
+        assert!(matches!(error, StateError::NotFound(_)));
+
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let error = load_state(&path).expect_err("inconsistent v4 must be rejected");
+        assert!(
+            matches!(error, StateError::InvalidState(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            write_state(&path, &state).is_err(),
+            "an inconsistent state must never be written"
+        );
+
+        assert!(load_or_quarantine(&path).is_none());
+        assert!(dir.join("state.json.corrupt").exists());
     }
 
     #[test]
@@ -1359,6 +1834,7 @@ mod tests {
             .unwrap();
         tree.insert_window(WindowId(2), Orientation::Vertical)
             .unwrap();
+        tree.focus_window(WindowId(1)).unwrap();
 
         let v2 = PersistedStateV2 {
             version: 2,
@@ -1418,6 +1894,8 @@ mod tests {
 
         // Check registry has all three windows
         let ws = &loaded.workspaces[&1];
+        assert_eq!(ws.focused, Some(1));
+        assert_eq!(container_focused_window(&ws.tree), Some(1));
         let ids: std::collections::HashSet<_> = ws.registry.iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 2, 3].into_iter().collect());
 
@@ -1441,6 +1919,31 @@ mod tests {
         assert_eq!(e3.floating_geometry, Some(Rect::new(100, 100, 200, 150)));
 
         validate_state_v4(&loaded).expect("migrated state should be valid");
+    }
+
+    #[test]
+    fn version_2_floating_only_workspace_gets_a_deterministic_focus() {
+        let tree = Tree::with_screen(Rect::new(0, 0, 800, 600));
+        let mut floating = HashMap::new();
+        floating.insert(7, Rect::new(70, 70, 200, 150));
+        floating.insert(4, Rect::new(40, 40, 200, 150));
+        let mut workspace_floating = HashMap::new();
+        workspace_floating.insert(1, WorkspaceFloatingState { windows: floating });
+
+        let v2 = PersistedStateV2 {
+            version: 2,
+            session_token: "floating-only-v2".to_owned(),
+            current_workspace: 1,
+            workspaces: HashMap::from([(1, tree.snapshot())]),
+            workspace_policies: HashMap::new(),
+            workspace_floating,
+            workspace_fullscreen: HashMap::new(),
+        };
+
+        let migrated = PersistedStateV3::migrate_from_v2(v2).expect("migrate v2");
+        let v4 = PersistedStateV4::migrate_from_v3(migrated).expect("migrate v3");
+        assert_eq!(v4.workspaces[&1].focused, Some(4));
+        validate_state_v4(&v4).expect("the synthesized focus makes the state valid");
     }
 
     #[test]

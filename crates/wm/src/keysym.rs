@@ -75,26 +75,20 @@ pub fn modifier_slot_mask(index: usize) -> u16 {
     if index < 8 { 1 << index } else { 0 }
 }
 
-/// Resolve a key name from the config to an X11 keysym; `None` when unknown.
+/// Resolve a key name from the config to a bindable X11 keysym.
 ///
 /// Delegates the whole name → keysym step to the X11-free table of the config
 /// crate (see [`i3neu_config::keysym::lookup`] for the resolution order:
 /// named keys, then a single Latin-1 character, case preserved).
 ///
-/// One rule is added *on top* of it, and it is this crate's: a **modifier key**
-/// is not accepted as the key of a combination. `Super_L`, `Alt_L`, `Ctrl`,
-/// `Caps_Lock`, `Num_Lock`, … all bound would grab combinations nobody can
-/// meaningfully press, so they are reported as an unknown key name instead —
-/// the same reporting a typo gets, which keeps the behavior in one place.
+/// The complete name-to-keysym step and the modifier/lock-key rule live in
+/// the config crate's single key-name table, so `config --check`, the GUI,
+/// and the WM grab path share one validity rule.
 ///
 /// An unknown name is *not* an error for the caller: the backend logs a
 /// warning, skips that one binding, and keeps every other binding working.
 pub fn keysym_from_name(name: &str) -> Option<Keysym> {
-    let keysym = i3neu_config::lookup_keysym(name)?;
-    if xkeysym::Keysym::from(keysym).is_modifier_key() || is_lock_keysym(keysym) {
-        return None;
-    }
-    Some(keysym)
+    i3neu_config::lookup_bindable(name)
 }
 
 /// Whether this keysym denotes a *lock* modifier key (Caps/Num/Scroll/Shift

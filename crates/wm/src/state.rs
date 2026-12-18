@@ -124,7 +124,11 @@ pub fn reload_from_disk(
     signal: &ReloadSignal,
 ) -> Result<i3neu_config::LoadReport, i3neu_config::ConfigError> {
     match i3neu_config::parse::load(config_path) {
-        Ok(config) => {
+        Ok(mut config) => {
+            // In-memory migration, identical to the startup path in
+            // `load_with_fallback`: an existing config may predate the
+            // built-in default keybindings.
+            i3neu_config::ensure_default_keybindings(&mut config);
             signal.publish(config);
             Ok(i3neu_config::LoadReport {
                 source: i3neu_config::ConfigSource::Primary,
@@ -268,13 +272,16 @@ impl WmState {
     }
 }
 
-/// Resolve the config path to use: explicit CLI arg → XDG default.
+/// Resolve the config path to use: explicit CLI arg → `$I3NEU_CONFIG_PATH` →
+/// XDG default.
+///
+/// This is the shared resolver of the config crate, so the CLI, the `config`
+/// editor and the GUI all open the *same* file: pointing either process at a
+/// config file points both at it.
 ///
 /// Returns `None` only if no XDG config directory exists on this platform.
 pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
-    explicit
-        .map(Path::to_path_buf)
-        .or_else(i3neu_config::default_config_path)
+    i3neu_config::fallback::resolve_config_path(explicit)
 }
 
 /// Resolve the IPC socket path: explicit CLI arg → `$I3NEU_IPC_SOCKET` env
@@ -289,15 +296,7 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
 /// Only meaningful on Unix: the IPC layer itself is Unix-only.
 #[cfg(unix)]
 pub fn resolve_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(path.to_path_buf());
-    }
-    if let Ok(from_env) = std::env::var(i3neu_protocol::SOCKET_ENV_VAR)
-        && !from_env.is_empty()
-    {
-        return Some(PathBuf::from(from_env));
-    }
-    i3neu_protocol::default_socket_path()
+    i3neu_protocol::socket::resolve_socket_path(explicit)
 }
 
 #[cfg(test)]
