@@ -3,6 +3,7 @@
 use anyhow::Result;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -22,6 +23,15 @@ pub struct BatteryModule {
     low_threshold: u8,
     critical_threshold: u8,
     bat_path: Option<String>,
+    /// Discovered batteries and their stable full-capacity values. Discovery
+    /// happens once, not on every 200 ms dynamic-state refresh.
+    batteries: OnceLock<Vec<CachedBattery>>,
+}
+
+struct CachedBattery {
+    path: String,
+    energy_full: Option<u64>,
+    charge_full: Option<u64>,
 }
 
 impl BatteryModule {
@@ -58,6 +68,7 @@ impl BatteryModule {
             low_threshold,
             critical_threshold,
             bat_path,
+            batteries: OnceLock::new(),
         }
     }
 
@@ -97,9 +108,28 @@ impl BatteryModule {
             .map(|s| s.trim().to_string())
     }
 
+    /// Discover batteries and read their full capacities once. Current charge,
+    /// status, and the capacity-file fallback remain dynamic on every update.
+    fn batteries(&self) -> &[CachedBattery] {
+        self.batteries.get_or_init(|| {
+            self.find_batteries()
+                .into_iter()
+                .map(|path| CachedBattery {
+                    energy_full: self
+                        .read_battery_file(&path, "energy_full")
+                        .and_then(|value| value.parse().ok()),
+                    charge_full: self
+                        .read_battery_file(&path, "charge_full")
+                        .and_then(|value| value.parse().ok()),
+                    path,
+                })
+                .collect()
+        })
+    }
+
     /// Get battery info aggregated across all batteries.
     fn get_battery_info(&self) -> Option<BatteryInfo> {
-        let batteries = self.find_batteries();
+        let batteries = self.batteries();
         if batteries.is_empty() {
             return None;
         }
@@ -114,34 +144,33 @@ impl BatteryModule {
         let mut any_charging = false;
         let mut any_discharging = false;
 
-        for bat in &batteries {
-            // Try energy values first (preferred)
+        for bat in batteries {
+            // Try energy values first (preferred). Only the current value is
+            // dynamic; the full value belongs to the discovery-time snapshot.
             if let (Some(energy_now), Some(energy_full)) = (
-                self.read_battery_file(bat, "energy_now"),
-                self.read_battery_file(bat, "energy_full"),
+                self.read_battery_file(&bat.path, "energy_now"),
+                bat.energy_full,
             ) {
-                if let (Ok(now), Ok(full)) = (energy_now.parse::<u64>(), energy_full.parse::<u64>())
-                {
+                if let Ok(now) = energy_now.parse::<u64>() {
                     total_energy_now += now;
-                    total_energy_full += full;
+                    total_energy_full += energy_full;
                     has_energy = true;
                 }
             }
             // Fallback to charge values
             else if let (Some(charge_now), Some(charge_full)) = (
-                self.read_battery_file(bat, "charge_now"),
-                self.read_battery_file(bat, "charge_full"),
+                self.read_battery_file(&bat.path, "charge_now"),
+                bat.charge_full,
             ) {
-                if let (Ok(now), Ok(full)) = (charge_now.parse::<u64>(), charge_full.parse::<u64>())
-                {
+                if let Ok(now) = charge_now.parse::<u64>() {
                     total_charge_now += now;
-                    total_charge_full += full;
+                    total_charge_full += charge_full;
                     has_charge = true;
                 }
             }
 
             // Read status
-            if let Some(s) = self.read_battery_file(bat, "status") {
+            if let Some(s) = self.read_battery_file(&bat.path, "status") {
                 match s.as_str() {
                     "Charging" => any_charging = true,
                     "Discharging" => any_discharging = true,
@@ -169,8 +198,8 @@ impl BatteryModule {
             // Fallback: try capacity file
             let mut total_capacity = 0u8;
             let mut count = 0;
-            for bat in &batteries {
-                if let Some(cap) = self.read_battery_file(bat, "capacity") {
+            for bat in batteries {
+                if let Some(cap) = self.read_battery_file(&bat.path, "capacity") {
                     if let Ok(c) = cap.parse::<u8>() {
                         total_capacity += c;
                         count += 1;
@@ -315,6 +344,58 @@ mod tests {
             .expect("battery fixture must remain readable");
         assert_eq!(discharging.status, "Discharging");
         assert!(!discharging.charging);
+
+        fs::write(path.join("capacity"), "84\n").expect("update battery capacity");
+        let updated = module
+            .get_battery_info()
+            .expect("battery capacity must remain readable");
+        assert_eq!(updated.percentage, 84);
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn full_energy_is_cached_while_current_energy_is_dynamic() {
+        let path = fixture();
+        fs::write(path.join("energy_now"), "50\n").expect("write current energy");
+        fs::write(path.join("energy_full"), "100\n").expect("write full energy");
+
+        let module = module(&path);
+        let initial = module
+            .get_battery_info()
+            .expect("energy files must be readable");
+        assert_eq!(initial.percentage, 50);
+
+        // A later rewrite of the stable full value must not be observed on the
+        // 200 ms path, while the current value still is.
+        fs::write(path.join("energy_full"), "200\n").expect("rewrite full energy");
+        fs::write(path.join("energy_now"), "75\n").expect("update current energy");
+        let updated = module
+            .get_battery_info()
+            .expect("energy files must remain readable");
+        assert_eq!(updated.percentage, 75);
+
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn full_charge_is_cached_while_current_charge_is_dynamic() {
+        let path = fixture();
+        fs::write(path.join("charge_now"), "25\n").expect("write current charge");
+        fs::write(path.join("charge_full"), "50\n").expect("write full charge");
+
+        let module = module(&path);
+        let initial = module
+            .get_battery_info()
+            .expect("charge files must be readable");
+        assert_eq!(initial.percentage, 50);
+
+        fs::write(path.join("charge_full"), "100\n").expect("rewrite full charge");
+        fs::write(path.join("charge_now"), "40\n").expect("update current charge");
+        let updated = module
+            .get_battery_info()
+            .expect("charge files must remain readable");
+        assert_eq!(updated.percentage, 80);
 
         let _ = fs::remove_dir_all(path);
     }

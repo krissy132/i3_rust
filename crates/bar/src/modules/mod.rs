@@ -16,7 +16,7 @@ pub struct ModuleContext<'a> {
 }
 
 /// Output from a module.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleOutput {
     /// Text to display.
     pub text: String,

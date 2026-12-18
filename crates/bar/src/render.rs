@@ -39,8 +39,8 @@ struct GlyphCache {
     bearing_y: i32,
     /// Glyph advance width (distance to next glyph's pen position).
     advance: i32,
-    /// Baseline offset for the font that produced this glyph.
-    baseline: i32,
+    /// Height-independent metrics for the font that produced this glyph.
+    line_metrics: Option<LineMetrics>,
     /// Glyph bitmap data (alpha values, 8 bits per pixel), top-to-bottom, left-to-right.
     bitmap: Vec<u8>,
 }
@@ -343,8 +343,6 @@ impl BarRenderer {
         let line_metrics = font_match
             .font
             .horizontal_line_metrics(self.font_size as f32);
-        let baseline =
-            Self::calculate_baseline(self.height, &self.config.padding, line_metrics.as_ref());
 
         // fontdue metrics:
         // - xmin: left bearing (distance from pen to left edge of glyph)
@@ -362,7 +360,7 @@ impl BarRenderer {
             bearing_x: metrics.xmin as i32,
             bearing_y: metrics.ymin as i32,
             advance: metrics.advance_width as i32,
-            baseline,
+            line_metrics,
             bitmap,
         };
 
@@ -410,7 +408,14 @@ impl BarRenderer {
             // We want the baseline to be at baseline_y, so the top of the glyph (ymax)
             // should be at baseline_y - ymax = baseline_y - (ymin + height).
             let glyph_x = cursor_x + glyph.bearing_x;
-            let glyph_y = glyph.baseline - (glyph.bearing_y + glyph.height as i32);
+            // Baselines depend on the current bar height, not on the height at
+            // which the glyph bitmap happened to enter the cache.
+            let glyph_baseline = Self::calculate_baseline(
+                self.height,
+                &self.config.padding,
+                glyph.line_metrics.as_ref(),
+            );
+            let glyph_y = glyph_baseline - (glyph.bearing_y + glyph.height as i32);
 
             trace!(
                 "Rendering '{}' at ({}, {}): bearing=({},{}), height={}, advance={}",
@@ -634,27 +639,29 @@ impl BarRenderer {
         // Upload buffer to pixmap and copy to window
         self.upload_and_present()?;
 
-        let changed_pixels = self
-            .image_buffer
-            .iter()
-            .filter(|&&pixel| pixel != self.bg_rgb)
-            .count();
-        let min_pixel = self
-            .image_buffer
-            .iter()
-            .copied()
-            .min()
-            .unwrap_or(self.bg_rgb);
-        let max_pixel = self
-            .image_buffer
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(self.bg_rgb);
-        debug!(
-            "Render summary: max_alpha={}, non_empty_glyphs={}, changed_pixels={}, min_pixel={:#010x}, max_pixel={:#010x}",
-            stats.max_alpha, stats.non_empty_glyphs, changed_pixels, min_pixel, max_pixel
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let changed_pixels = self
+                .image_buffer
+                .iter()
+                .filter(|&&pixel| pixel != self.bg_rgb)
+                .count();
+            let min_pixel = self
+                .image_buffer
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(self.bg_rgb);
+            let max_pixel = self
+                .image_buffer
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(self.bg_rgb);
+            debug!(
+                "Render summary: max_alpha={}, non_empty_glyphs={}, changed_pixels={}, min_pixel={:#010x}, max_pixel={:#010x}",
+                stats.max_alpha, stats.non_empty_glyphs, changed_pixels, min_pixel, max_pixel
+            );
+        }
 
         Ok(())
     }

@@ -26,8 +26,8 @@ use i3neu_bar::render::BarRenderer;
 use x11rb::connection::Connection;
 #[cfg(not(target_os = "windows"))]
 use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt, CreateWindowAux, EventMask, ImageFormat, ImageOrder, MapState, Window,
-    WindowClass,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, ImageFormat,
+    ImageOrder, MapState, Window, WindowClass,
 };
 #[cfg(not(target_os = "windows"))]
 use x11rb::rust_connection::RustConnection;
@@ -182,6 +182,110 @@ fn renderer_uploads_masked_text_pixels_to_the_window() {
     assert!(
         foreground_pixels > 0,
         "the rendered window must contain foreground-colored pixels"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn cached_glyphs_follow_the_baseline_after_height_resize() {
+    let display = TestDisplay::start();
+    let (conn, screen_num) = connect_with_retry(&display.name);
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let root_depth = screen.root_depth;
+    let root_visual = screen.root_visual;
+    let default_colormap = screen.default_colormap;
+    let window = conn.generate_id().expect("must generate a window id");
+    conn.create_window(
+        root_depth,
+        window,
+        root,
+        0,
+        0,
+        WIDTH,
+        HEIGHT,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        root_visual,
+        &CreateWindowAux::new().override_redirect(1),
+    )
+    .expect("must create the resize test window")
+    .check()
+    .expect("must create the resize test window");
+    conn.map_window(window)
+        .expect("must map the resize test window")
+        .check()
+        .expect("must map the resize test window");
+
+    let config = BarConfig {
+        background: "#000000".to_string(),
+        foreground: "#ffffff".to_string(),
+        font_size: 14,
+        font_family: "DejaVuSans".to_string(),
+        modules: vec![ModuleConfig {
+            name: "test".to_string(),
+            enabled: true,
+            config: HashMap::new(),
+        }],
+        ..BarConfig::default()
+    };
+    let conn = Arc::new(conn);
+    let mut renderer = BarRenderer::new(
+        conn.clone(),
+        window,
+        default_colormap,
+        root_visual,
+        root_depth,
+        config,
+        u32::from(WIDTH),
+        u32::from(HEIGHT),
+        screen_num,
+    )
+    .expect("must create the resize renderer");
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "test".to_string(),
+        ModuleOutput {
+            text: "A".to_string(),
+            ..ModuleOutput::default()
+        },
+    );
+
+    renderer
+        .render(&outputs)
+        .expect("must render at the initial height");
+    let initial = changed_row_bounds(&conn, screen_num, window, WIDTH, HEIGHT)
+        .expect("the initial glyph must have visible pixels");
+
+    let resized_height = HEIGHT * 2;
+    renderer
+        .resize(u32::from(WIDTH), u32::from(resized_height))
+        .expect("must resize the renderer");
+    conn.configure_window(
+        window,
+        &ConfigureWindowAux::new()
+            .width(u32::from(WIDTH))
+            .height(u32::from(resized_height)),
+    )
+    .expect("must resize the test window")
+    .check()
+    .expect("must resize the test window");
+    renderer
+        .render(&outputs)
+        .expect("must render the cached glyph at the new height");
+    let resized = changed_row_bounds(&conn, screen_num, window, WIDTH, resized_height)
+        .expect("the resized glyph must have visible pixels");
+
+    let expected_shift = usize::from(HEIGHT) / 2;
+    assert_eq!(
+        resized.0 - initial.0,
+        expected_shift,
+        "the cached glyph top must follow the resized baseline"
+    );
+    assert_eq!(
+        resized.1 - initial.1,
+        expected_shift,
+        "the cached glyph bottom must follow the resized baseline"
     );
 }
 
@@ -485,6 +589,13 @@ fn renderer_uploads_masked_text_pixels_to_the_window() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn cached_glyphs_follow_the_baseline_after_height_resize() {
+    // no-assert-ok: X11 is unsupported on this platform
+    eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn workspace_occupancy_uses_only_the_ewmh_client_list() {
     // no-assert-ok: X11 is unsupported on this platform
     eprintln!("X11-TESTS-SKIPPED: X11 is unsupported on this platform (no X server)");
@@ -639,6 +750,57 @@ fn set_atom_list(conn: &RustConnection, window: Window, property_name: &str, ato
     .check()
     .expect("must set an atom-list property");
     conn.flush().expect("must flush atom-list property changes");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn changed_row_bounds(
+    conn: &RustConnection,
+    screen_num: usize,
+    window: Window,
+    width: u16,
+    height: u16,
+) -> Option<(usize, usize)> {
+    let setup = conn.setup();
+    let screen = &setup.roots[screen_num];
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|depth| &depth.visuals)
+        .find(|visual| visual.visual_id == screen.root_visual)
+        .expect("root visual must be present");
+    let format = setup
+        .pixmap_formats
+        .iter()
+        .find(|format| format.depth == screen.root_depth)
+        .expect("root depth must have a pixmap format");
+    let mask = visual.red_mask | visual.green_mask | visual.blue_mask;
+    let image = conn
+        .get_image(ImageFormat::Z_PIXMAP, window, 0, 0, width, height, u32::MAX)
+        .expect("must capture resized text")
+        .reply()
+        .expect("must receive resized text");
+
+    let mut top = None;
+    let mut bottom = None;
+    for row in 0..usize::from(height) {
+        let row_changed = (0..usize::from(width)).any(|column| {
+            decode_pixel(
+                &image.data,
+                row,
+                column,
+                usize::from(width),
+                usize::from(format.bits_per_pixel),
+                usize::from(format.scanline_pad),
+                setup.image_byte_order,
+            ) & mask
+                != 0
+        });
+        if row_changed {
+            top.get_or_insert(row);
+            bottom = Some(row);
+        }
+    }
+    top.map(|top| (top, bottom.unwrap_or(top)))
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -20,6 +20,13 @@ pub mod render;
 pub mod strut;
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -108,7 +115,11 @@ pub struct Bar {
     /// Root property atom for EWMH's current workspace number.
     current_desktop_atom: u32,
     running: Arc<Mutex<bool>>,
-    shutdown_signal: Option<Arc<std::sync::atomic::AtomicBool>>,
+    shutdown_signal: Option<Arc<AtomicBool>>,
+    /// Read side of the WM's shutdown wakeup socket. No helper thread or
+    /// periodic atomic polling is needed when this is installed.
+    #[cfg(unix)]
+    shutdown_wakeup: Option<UnixStream>,
 }
 
 impl Bar {
@@ -250,6 +261,8 @@ impl Bar {
             current_desktop_atom,
             running: Arc::new(Mutex::new(true)),
             shutdown_signal,
+            #[cfg(unix)]
+            shutdown_wakeup: None,
         })
     }
 
@@ -323,6 +336,13 @@ impl Bar {
         modules
     }
 
+    /// Install the read side of a socket pair used to interrupt the event loop
+    /// immediately when the WM shuts down. The caller keeps the write side.
+    #[cfg(unix)]
+    pub fn set_shutdown_wakeup(&mut self, wakeup: UnixStream) {
+        self.shutdown_wakeup = Some(wakeup);
+    }
+
     /// Map the bar window and start the event loop.
     pub fn run(mut self) -> Result<()> {
         // Map the window
@@ -337,6 +357,12 @@ impl Bar {
         // Event loop
         let mut last_update = Instant::now();
         let update_interval = Duration::from_millis(self.config.update_interval_ms);
+        #[cfg(unix)]
+        if let Some(wakeup) = &self.shutdown_wakeup {
+            wakeup
+                .set_nonblocking(true)
+                .context("configure bar shutdown wakeup")?;
+        }
 
         loop {
             // Check if we should stop (internal flag or external shutdown signal)
@@ -344,64 +370,59 @@ impl Bar {
                 break;
             }
             if let Some(signal) = &self.shutdown_signal {
-                if signal.load(std::sync::atomic::Ordering::Relaxed) {
+                if signal.load(Ordering::Relaxed) {
                     break;
                 }
             }
 
-            // Process X11 events
-            while let Ok(Some(event)) = self.conn.poll_for_event() {
-                self.handle_event(&event)?;
+            // Coalesce every event and every deadline reached in this
+            // iteration into one presentation. Expose/configure/RandR events
+            // request a redraw even when the module values are unchanged.
+            let mut needs_render = false;
+            while let Some(event) = self.conn.poll_for_event()? {
+                needs_render |= self.handle_event(&event)?;
             }
 
             // Update modules that follow the bar's global cadence. Modules
             // with a dedicated cadence are handled independently below.
             if last_update.elapsed() >= update_interval {
-                self.update_global_modules()?;
-                self.renderer.render(&self.module_outputs)?;
-                self.conn.flush()?;
+                needs_render |= self.update_global_modules()?;
                 last_update = Instant::now();
             }
 
             // Update modules with a dedicated cadence, such as the battery's
             // sub-250-ms charge/charging-state check.
-            if self.update_scheduled_modules()? {
+            needs_render |= self.update_scheduled_modules()?;
+
+            if needs_render {
                 self.renderer.render(&self.module_outputs)?;
                 self.conn.flush()?;
             }
 
-            // Small sleep to avoid a busy loop. When a module-specific
-            // deadline is closer, sleep only until that deadline so scheduler
-            // jitter does not consume the battery detection margin.
-            self.sleep_until_next_update();
+            let next_update = self.next_update_deadline(last_update, update_interval);
+            #[cfg(unix)]
+            self.wait_for_update(next_update, self.shutdown_wakeup.as_ref())?;
+            #[cfg(not(unix))]
+            self.wait_for_update_fallback(next_update);
         }
 
         Ok(())
     }
 
-    /// Handle X11 events.
-    fn handle_event(&mut self, event: &x11rb::protocol::Event) -> Result<()> {
+    /// Handle one X11 event and return whether this iteration must render.
+    fn handle_event(&mut self, event: &x11rb::protocol::Event) -> Result<bool> {
         use x11rb::protocol::Event;
         match event {
-            Event::Expose(ev) => {
-                if ev.window == self.window {
-                    self.renderer.render(&self.module_outputs)?;
-                    self.conn.flush()?;
-                }
+            Event::Expose(ev) if ev.window == self.window => Ok(true),
+            Event::ConfigureNotify(ev) if ev.window == self.window => {
+                // Window was resized/moved, re-render even if its module output
+                // did not change. resize() itself ignores identical dimensions.
+                self.renderer.handle_configure(ev)?;
+                Ok(true)
             }
-            Event::ConfigureNotify(ev) => {
-                if ev.window == self.window {
-                    // Window was resized/moved, re-render
-                    self.renderer.handle_configure(ev)?;
-                    self.renderer.render(&self.module_outputs)?;
-                    self.conn.flush()?;
-                }
-            }
-            Event::ClientMessage(ev) => {
-                // Handle workspace switch clicks, etc.
-                if ev.window == self.window && ev.format == 32 {
-                    // Could handle button clicks on modules here
-                }
+            Event::ClientMessage(_ev) => {
+                // Could handle button clicks on modules here.
+                Ok(false)
             }
             Event::PropertyNotify(ev)
                 if ev.window == self.root
@@ -411,90 +432,93 @@ impl Bar {
                 // The WM changed the active workspace. Refresh only the
                 // workspace module immediately; independently scheduled
                 // modules keep their own cadence.
-                if self.update_named_module("workspaces")? {
-                    self.renderer.render(&self.module_outputs)?;
-                    self.conn.flush()?;
-                }
+                self.update_named_module("workspaces")
             }
             Event::RandrScreenChangeNotify(ev) if ev.root == self.root => {
                 self.refresh_geometry()?;
                 self.update_modules()?;
-                self.renderer.render(&self.module_outputs)?;
-                self.conn.flush()?;
+                // Geometry and server-side contents may have changed even when
+                // every module produced exactly the same value as before.
+                Ok(true)
             }
-            _ => {}
+            _ => Ok(false),
         }
-        Ok(())
+    }
+
+    /// Store an output and report whether it differs from the previous value.
+    fn store_module_output(
+        outputs: &mut HashMap<String, ModuleOutput>,
+        name: String,
+        output: ModuleOutput,
+    ) -> bool {
+        if outputs.get(&name) == Some(&output) {
+            return false;
+        }
+        outputs.insert(name, output);
+        true
     }
 
     /// Update all modules and collect their outputs.
-    fn update_modules(&mut self) -> Result<()> {
+    fn update_modules(&mut self) -> Result<bool> {
         let ctx = ModuleContext {
             conn: &self.conn,
             root: self.root,
             screen_num: self.screen_num,
         };
+        let mut changed = false;
 
         for module in &mut self.modules {
-            match module.update(&ctx) {
-                Ok(output) => {
-                    self.module_outputs
-                        .insert(module.name().to_string(), output);
-                }
+            let name = module.name().to_string();
+            let output = match module.update(&ctx) {
+                Ok(output) => output,
                 Err(e) => {
-                    tracing::warn!("Module {} update failed: {}", module.name(), e);
-                    // Keep previous output or show error
-                    self.module_outputs.insert(
-                        module.name().to_string(),
-                        ModuleOutput {
-                            text: format!("⚠ {}", module.name()),
-                            ..Default::default()
-                        },
-                    );
+                    tracing::warn!("Module {name} update failed: {e}");
+                    ModuleOutput {
+                        text: format!("⚠ {name}"),
+                        ..Default::default()
+                    }
                 }
-            }
+            };
+            changed |= Self::store_module_output(&mut self.module_outputs, name, output);
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Update modules that follow the bar's global refresh cadence.
     ///
     /// Modules with a dedicated cadence are deliberately skipped here; they
     /// are refreshed by [`Self::update_scheduled_modules`].
-    fn update_global_modules(&mut self) -> Result<()> {
+    fn update_global_modules(&mut self) -> Result<bool> {
         let ctx = ModuleContext {
             conn: &self.conn,
             root: self.root,
             screen_num: self.screen_num,
         };
+        let mut changed = false;
 
         for module in &mut self.modules {
             if module.refresh_interval().is_some() {
                 continue;
             }
-            match module.update(&ctx) {
-                Ok(output) => {
-                    self.module_outputs
-                        .insert(module.name().to_string(), output);
-                }
+            let name = module.name().to_string();
+            let output = match module.update(&ctx) {
+                Ok(output) => output,
                 Err(e) => {
-                    tracing::warn!("Module {} update failed: {}", module.name(), e);
-                    self.module_outputs.insert(
-                        module.name().to_string(),
-                        ModuleOutput {
-                            text: format!("⚠ {}", module.name()),
-                            ..Default::default()
-                        },
-                    );
+                    tracing::warn!("Module {name} update failed: {e}");
+                    ModuleOutput {
+                        text: format!("⚠ {name}"),
+                        ..Default::default()
+                    }
                 }
-            }
+            };
+            changed |= Self::store_module_output(&mut self.module_outputs, name, output);
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Refresh modules that have their own cadence.
     ///
-    /// Returns whether at least one module was refreshed.
+    /// Returns whether at least one module's output actually changed.
     fn update_scheduled_modules(&mut self) -> Result<bool> {
         let ctx = ModuleContext {
             conn: &self.conn,
@@ -514,21 +538,17 @@ impl Bar {
                 continue;
             }
 
-            match module.update(&ctx) {
-                Ok(output) => {
-                    self.module_outputs.insert(name.clone(), output);
-                }
+            let output = match module.update(&ctx) {
+                Ok(output) => output,
                 Err(e) => {
                     tracing::warn!("Module {name} update failed: {e}");
-                    self.module_outputs.insert(
-                        name.clone(),
-                        ModuleOutput {
-                            text: format!("⚠ {name}"),
-                            ..Default::default()
-                        },
-                    );
+                    ModuleOutput {
+                        text: format!("⚠ {name}"),
+                        ..Default::default()
+                    }
                 }
-            }
+            };
+            updated |= Self::store_module_output(&mut self.module_outputs, name.clone(), output);
 
             // Anchor the next deadline to the previous one instead of the
             // completion time. Update and render latency therefore does not
@@ -542,33 +562,150 @@ impl Bar {
                 _ => finished.checked_add(interval).unwrap_or(finished),
             };
             self.module_next_updates.insert(name, next);
-            updated = true;
         }
 
         Ok(updated)
     }
 
-    /// Sleep until the next module deadline, capped at the normal poll delay.
-    fn sleep_until_next_update(&self) {
-        const MAX_SLEEP: Duration = Duration::from_millis(10);
+    /// Return the earliest global or module-specific refresh deadline.
+    fn next_update_deadline(
+        &self,
+        last_global_update: Instant,
+        global_interval: Duration,
+    ) -> Option<Instant> {
+        last_global_update
+            .checked_add(global_interval)
+            .into_iter()
+            .chain(self.module_next_updates.values().copied())
+            .min()
+    }
 
-        let now = Instant::now();
-        let until_deadline = self
-            .module_next_updates
-            .values()
-            .filter(|deadline| **deadline > now)
-            .map(|deadline| deadline.saturating_duration_since(now))
-            .min();
-        let sleep_for = until_deadline
-            .unwrap_or(MAX_SLEEP)
-            .min(MAX_SLEEP)
-            .max(Duration::from_millis(1));
+    /// Wait for X11/shutdown readiness or the earliest refresh deadline.
+    #[cfg(unix)]
+    fn wait_for_update(
+        &self,
+        deadline: Option<Instant>,
+        wakeup: Option<&UnixStream>,
+    ) -> Result<()> {
+        let wakeup_fd = wakeup.map_or(-1, AsRawFd::as_raw_fd);
+        let mut fds = [
+            libc::pollfd {
+                fd: self.conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wakeup_fd,
+                events: if wakeup_fd < 0 { 0 } else { libc::POLLIN },
+                revents: 0,
+            },
+        ];
+
+        loop {
+            for fd in &mut fds {
+                fd.revents = 0;
+            }
+            let mut timeout = Self::poll_timeout(deadline);
+            if wakeup.is_none() {
+                // External callers that only provide the legacy AtomicBool
+                // still stop promptly without an extra polling thread. The WM
+                // installs a real wakeup and never uses this fallback.
+                const SHUTDOWN_FALLBACK_MS: libc::c_int = 100;
+                timeout = if timeout < 0 {
+                    SHUTDOWN_FALLBACK_MS
+                } else {
+                    timeout.min(SHUTDOWN_FALLBACK_MS)
+                };
+            }
+            // SAFETY: `fds` is a live, exclusively borrowed array for the whole
+            // call, its length is exact, and none of the file descriptors are
+            // closed while poll borrows them.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error).context("wait for bar X11 events");
+            }
+            if ready == 0 {
+                return Ok(());
+            }
+
+            let x11_errors = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+            if fds[0].revents & x11_errors != 0 {
+                anyhow::bail!("X11 connection failed while waiting for bar events");
+            }
+            if fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                anyhow::bail!("bar shutdown wakeup failed while waiting");
+            }
+            if fds[1].revents & libc::POLLHUP != 0 {
+                *self
+                    .running
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                return Ok(());
+            }
+            if fds[1].revents & libc::POLLIN != 0
+                && let Some(wakeup) = wakeup
+            {
+                Self::drain_wakeup(wakeup)?;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Convert a deadline to poll's millisecond timeout without truncating a
+    /// positive sub-millisecond remainder to a busy zero-timeout wait.
+    #[cfg(unix)]
+    fn poll_timeout(deadline: Option<Instant>) -> libc::c_int {
+        let Some(deadline) = deadline else {
+            return -1;
+        };
+        Self::duration_to_poll_timeout(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    #[cfg(unix)]
+    fn duration_to_poll_timeout(remaining: Duration) -> libc::c_int {
+        if remaining.is_zero() {
+            return 0;
+        }
+        let millis = remaining.as_nanos().saturating_add(999_999) / 1_000_000;
+        millis.min(libc::c_int::MAX as u128) as libc::c_int
+    }
+
+    #[cfg(unix)]
+    fn drain_wakeup(wakeup: &UnixStream) -> Result<()> {
+        let mut reader = wakeup;
+        let mut buffer = [0_u8; 64];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).context("drain bar shutdown wakeup"),
+            }
+        }
+    }
+
+    /// X11 file-descriptor waiting is Unix-specific. Keep the old small sleep
+    /// only as a fallback on unsupported platforms.
+    #[cfg(not(unix))]
+    fn wait_for_update_fallback(&self, deadline: Option<Instant>) {
+        const FALLBACK_SHUTDOWN_CHECK: Duration = Duration::from_millis(10);
+        let mut sleep_for = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(FALLBACK_SHUTDOWN_CHECK);
+        if self.shutdown_signal.is_some() {
+            sleep_for = sleep_for.min(FALLBACK_SHUTDOWN_CHECK);
+        }
         thread::sleep(sleep_for);
     }
 
     /// Refresh one named module immediately.
     ///
-    /// Returns whether a module with that name exists.
+    /// Returns whether that module exists and produced a changed output.
     fn update_named_module(&mut self, name: &str) -> Result<bool> {
         let Some(index) = self.modules.iter().position(|module| module.name() == name) else {
             return Ok(false);
@@ -580,22 +717,21 @@ impl Bar {
         };
         let module = &mut self.modules[index];
         let module_name = module.name().to_string();
-        match module.update(&ctx) {
-            Ok(output) => {
-                self.module_outputs.insert(module_name, output);
-            }
+        let output = match module.update(&ctx) {
+            Ok(output) => output,
             Err(e) => {
                 tracing::warn!("Module {module_name} update failed: {e}");
-                self.module_outputs.insert(
-                    module_name.clone(),
-                    ModuleOutput {
-                        text: format!("⚠ {module_name}"),
-                        ..Default::default()
-                    },
-                );
+                ModuleOutput {
+                    text: format!("⚠ {module_name}"),
+                    ..Default::default()
+                }
             }
-        }
-        Ok(true)
+        };
+        Ok(Self::store_module_output(
+            &mut self.module_outputs,
+            module_name,
+            output,
+        ))
     }
 
     /// Signal the bar to stop running.
@@ -616,6 +752,43 @@ impl Drop for Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_module_output_does_not_request_a_render() {
+        let mut outputs = HashMap::new();
+        let output = ModuleOutput {
+            text: "42%".to_string(),
+            ..ModuleOutput::default()
+        };
+        assert!(Bar::store_module_output(
+            &mut outputs,
+            "battery".to_string(),
+            output.clone()
+        ));
+        assert!(!Bar::store_module_output(
+            &mut outputs,
+            "battery".to_string(),
+            output.clone()
+        ));
+
+        let changed = ModuleOutput {
+            urgent: true,
+            ..output
+        };
+        assert!(Bar::store_module_output(
+            &mut outputs,
+            "battery".to_string(),
+            changed
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_timeout_does_not_truncate_positive_durations_to_zero() {
+        assert_eq!(Bar::duration_to_poll_timeout(Duration::ZERO), 0);
+        assert_eq!(Bar::duration_to_poll_timeout(Duration::from_nanos(1)), 1);
+        assert_eq!(Bar::poll_timeout(None), -1);
+    }
 
     #[test]
     fn bar_geometry_rejects_oversized_height() {
