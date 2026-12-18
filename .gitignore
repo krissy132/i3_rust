@@ -10,6 +10,12 @@
 /*.md
 !/README.md
 /.github/
-/scripts/
 /.opencode/
 /.gitattributes
+
+# The project scripts are versioned (install.sh, check.sh, check_tests.sh).
+# Only scratch files stay ignored.
+/scripts/*.log
+/scripts/*.tmp
+/scripts/*.pid
+/scripts/*.out
