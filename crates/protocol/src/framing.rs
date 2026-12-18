@@ -14,22 +14,51 @@ use std::io::{self, BufRead, Write};
 /// memory use from a hostile peer.
 pub fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     const MAX_LINE_BYTES: usize = 1024 * 1024;
-    let mut line = String::new();
-    let bytes = reader.read_line(&mut line)?;
-    if bytes > MAX_LINE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("IPC line exceeds {MAX_LINE_BYTES} bytes"),
-        ));
+    let mut line = Vec::new();
+    let mut found_newline = false;
+
+    loop {
+        let (consumed, newline) = {
+            // Retry interrupted reads, matching `BufRead::read_line`. Most
+            // importantly, inspect at most one byte beyond the limit instead
+            // of allocating until a peer chooses to send a newline or EOF.
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if available.is_empty() {
+                break;
+            }
+            let remaining = MAX_LINE_BYTES + 1 - line.len();
+            let inspected = &available[..available.len().min(remaining)];
+            let newline = inspected.iter().position(|byte| *byte == b'\n');
+            let consumed = newline.map_or(inspected.len(), |index| index + 1);
+            line.extend_from_slice(&inspected[..consumed]);
+            (consumed, newline.is_some())
+        };
+        reader.consume(consumed);
+        found_newline = newline;
+        if line.len() > MAX_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC line exceeds {MAX_LINE_BYTES} bytes"),
+            ));
+        }
+        if found_newline {
+            break;
+        }
     }
-    if bytes == 0 {
-        // EOF with no data at all.
+
+    if line.is_empty() {
         return Ok(None);
     }
-    if line.ends_with('\n') {
+    if found_newline {
         line.pop();
     }
-    Ok(Some(line))
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 /// Write one line (with trailing newline) to the stream.
@@ -70,6 +99,41 @@ mod tests {
         let mut reader = Cursor::new(big.into_bytes());
         let err = read_line(&mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_rejects_an_unterminated_stream_without_waiting_for_eof() {
+        struct Endless;
+        impl std::io::Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+        impl std::io::BufRead for Endless {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Ok(&[b'x'; 64])
+            }
+            fn consume(&mut self, _amount: usize) {}
+        }
+
+        let err = read_line(&mut Endless).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_accepts_the_exact_limit() {
+        let mut without_newline = Cursor::new(vec![b'x'; 1024 * 1024]);
+        assert_eq!(
+            read_line(&mut without_newline).unwrap().unwrap().len(),
+            1024 * 1024
+        );
+
+        let mut with_newline = Cursor::new([vec![b'x'; 1024 * 1024 - 1], vec![b'\n']].concat());
+        assert_eq!(
+            read_line(&mut with_newline).unwrap().unwrap().len(),
+            1024 * 1024 - 1
+        );
     }
 
     #[test]

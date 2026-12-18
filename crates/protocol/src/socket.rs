@@ -21,6 +21,29 @@ pub fn default_socket_path() -> Option<PathBuf> {
     Some(PathBuf::from(runtime).join("i3neu").join("ipc.sock"))
 }
 
+/// Resolve the IPC socket path: explicit argument → environment → XDG default.
+///
+/// The server and every client use this resolver, which keeps
+/// `I3NEU_IPC_SOCKET` meaningful for the WM, CLI, and GUI alike.
+pub fn resolve_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_socket_path_from(
+        explicit,
+        std::env::var_os(crate::SOCKET_ENV_VAR).map(PathBuf::from),
+        default_socket_path(),
+    )
+}
+
+fn resolve_socket_path_from(
+    explicit: Option<&Path>,
+    environment: Option<PathBuf>,
+    default: Option<PathBuf>,
+) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| environment.filter(|path| !path.as_os_str().is_empty()))
+        .or(default)
+}
+
 /// One connected peer (client-side or server-side): a buffered stream that
 /// speaks the framed line protocol.
 pub struct Conn {
@@ -42,6 +65,17 @@ impl Conn {
     /// Write one framed line.
     pub fn write_line(&mut self, line: &str) -> io::Result<()> {
         write_line(self.reader.get_mut(), line)
+    }
+
+    /// Bound subsequent reads. `None` restores the platform default of waiting
+    /// indefinitely; callers handling UI requests should choose a finite value.
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)
+    }
+
+    /// Bound subsequent writes and their flushes.
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.reader.get_ref().set_write_timeout(timeout)
     }
 }
 
@@ -416,6 +450,31 @@ mod tests {
             let path = default_socket_path().unwrap();
             assert!(path.ends_with("i3neu/ipc.sock"));
         }
+    }
+
+    #[test]
+    fn socket_path_resolution_prefers_explicit_then_environment_then_default() {
+        let explicit = PathBuf::from("/tmp/explicit.sock");
+        let environment = PathBuf::from("/tmp/environment.sock");
+        let default = PathBuf::from("/tmp/default.sock");
+
+        assert_eq!(
+            resolve_socket_path_from(
+                Some(&explicit),
+                Some(environment.clone()),
+                Some(default.clone())
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            resolve_socket_path_from(None, Some(environment.clone()), Some(default.clone())),
+            Some(environment)
+        );
+        assert_eq!(
+            resolve_socket_path_from(None, Some(PathBuf::new()), Some(default.clone())),
+            Some(default)
+        );
+        assert_eq!(resolve_socket_path_from(None, None, None), None);
     }
 
     #[test]

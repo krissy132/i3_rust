@@ -20,7 +20,7 @@ pub mod socket;
 pub use framing::{read_line, write_line};
 
 #[cfg(unix)]
-pub use socket::{Conn, Server, connect, default_socket_path};
+pub use socket::{Conn, Server, connect, default_socket_path, resolve_socket_path};
 
 use serde::{Deserialize, Serialize};
 
