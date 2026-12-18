@@ -16,15 +16,18 @@ pub mod validate;
 
 pub use error::{ConfigError, ConfigSource, LoadReport};
 pub use fallback::{
-    BACKUP_SUFFIX, backup_path, create_first_run_config, default_config, default_config_path,
-    load_with_fallback, save_atomic,
+    BACKUP_SUFFIX, CONFIG_PATH_ENV_VAR, GUI_SHORTCUT_KEYS, backup_path, create_first_run_config,
+    default_config, default_config_path, ensure_default_keybindings, load_with_fallback,
+    resolve_config_path, save_atomic,
 };
 pub use keys::KeyCombination;
 pub use keysym::lookup as lookup_keysym;
-pub use keysym::{UnresolvableKey, unresolvable_keys};
+pub use keysym::{UnresolvableKey, lookup_bindable, unresolvable_keys};
 pub use model::{
     Action, Config, Direction, Keybinding, LayoutConfig, Modifier, MovementAxes, SplitMode,
     Terminal,
 };
 pub use parse::{load, load_str};
-pub use validate::{MAX_BAR_HEIGHT, MAX_WORKSPACE, validate, validate_with_key_names};
+pub use validate::{
+    MAX_BAR_FONT_SIZE, MAX_BAR_HEIGHT, MAX_WORKSPACE, validate, validate_with_key_names,
+};

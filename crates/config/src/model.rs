@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 /// Whole config file, deserialized directly from TOML.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Default terminal emulator settings.
     #[serde(default)]
@@ -39,6 +40,7 @@ pub struct Config {
 
 /// Settings for the terminal emulator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Terminal {
     /// Command that starts the terminal, e.g. `alacritty`.
     pub command: String,
@@ -99,6 +101,7 @@ impl MovementAxes {
 
 /// A single keybinding: keys string + action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Keybinding {
     /// Key combination, e.g. `Mod4+Return` or `Mod4+Shift+q`.
     ///
@@ -137,7 +140,7 @@ pub enum Modifier {
 ///
 /// Serialized as an internally tagged table: `{ type = "spawn", command = "…" }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// Start an application (e.g. a terminal).
     Spawn { command: String },
@@ -165,7 +168,7 @@ pub enum Action {
 
 /// Status bar configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
     /// Whether the bar is enabled.
     pub enabled: bool,
@@ -262,7 +265,7 @@ impl Default for BarConfig {
 
 /// Padding configuration for the bar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BarPadding {
     pub left: u32,
     pub right: u32,
@@ -283,6 +286,7 @@ impl Default for BarPadding {
 
 /// Configuration for a single bar module.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BarModuleConfig {
     /// Module name (e.g., "clock", "workspaces", "battery").
     pub name: String,
@@ -301,6 +305,7 @@ pub struct BarModuleConfig {
 /// itself, because that would start from `Default` (with `Some(...)` colors)
 /// and merge, leaving no way to express "not configured".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppearanceConfig {
     /// Border color of the focused window (hex, e.g. `"#78a9ff"`).
     pub focus_border_color: Option<String>,
@@ -312,6 +317,8 @@ pub struct AppearanceConfig {
     pub background_image: Option<String>,
     /// Optional path to a PNG image used as the mouse cursor.
     pub cursor_image: Option<String>,
+    /// Cursor size in pixels. `None` means the WM default size.
+    pub cursor_size: Option<u32>,
 }
 
 /// Default appearance values, matching the WM's current hard-coded fallbacks.
@@ -323,6 +330,7 @@ impl Default for AppearanceConfig {
             background_color: Some("#1e1e2e".to_string()),
             background_image: None,
             cursor_image: None,
+            cursor_size: None,
         }
     }
 }
@@ -331,6 +339,7 @@ impl Default for AppearanceConfig {
 ///
 /// Deserialized from `[[monitor]]` array-of-tables in TOML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Monitor {
     /// Output name as reported by RandR, e.g. `"DP-1"` or `"eDP-1"`.
     pub name: String,
@@ -350,6 +359,7 @@ pub struct Monitor {
 /// No `#[serde(default)]` on the struct itself, to avoid starting from
 /// `Default` (with `Some(...)` values) and merging.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PowerConfig {
     /// Whether DPMS (display power management signaling) is enabled.
     pub dpms: Option<bool>,
@@ -422,6 +432,137 @@ action = { type = "kill" }
             }
         );
         assert_eq!(config.keybindings[1].action, Action::Kill);
+    }
+
+    #[test]
+    fn unknown_top_level_fields_are_rejected_instead_of_silently_dropped() {
+        let error = Config::from_toml_str("future_setting = true\n")
+            .expect_err("an unknown top-level field must be rejected");
+        assert!(error.to_string().contains("future_setting"), "{error}");
+    }
+
+    #[test]
+    fn appearance_rejects_unknown_fields_after_deserializing_known_fields() {
+        let valid = r##"
+[appearance]
+focus_border_color = "#ff0000"
+unfocused_border_color = "#00ff00"
+background_color = "#0000ff"
+background_image = "/tmp/background.png"
+cursor_image = "/tmp/cursor.png"
+"##;
+        let config = Config::from_toml_str(valid).expect("valid appearance section");
+        let appearance = config.appearance.expect("appearance section present");
+        assert_eq!(appearance.focus_border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(
+            appearance.unfocused_border_color.as_deref(),
+            Some("#00ff00")
+        );
+        assert_eq!(appearance.background_color.as_deref(), Some("#0000ff"));
+        assert_eq!(
+            appearance.background_image.as_deref(),
+            Some("/tmp/background.png")
+        );
+        assert_eq!(appearance.cursor_image.as_deref(), Some("/tmp/cursor.png"));
+
+        let invalid = r##"
+[appearance]
+focus_border_color = "#ff0000"
+future_setting = true
+"##;
+        let error = Config::from_toml_str(invalid)
+            .expect_err("an unknown appearance field must be rejected");
+        assert!(error.to_string().contains("future_setting"), "{error}");
+    }
+
+    #[test]
+    fn monitor_rejects_unknown_fields_after_deserializing_known_fields() {
+        let valid = r#"
+[[monitor]]
+name = "DP-1"
+primary = true
+x = 1920
+y = -100
+scale = 1.5
+"#;
+        let config = Config::from_toml_str(valid).expect("valid monitor section");
+        let monitors = config.monitors.expect("monitor section present");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name, "DP-1");
+        assert_eq!(monitors[0].primary, Some(true));
+        assert_eq!(monitors[0].x, Some(1920));
+        assert_eq!(monitors[0].y, Some(-100));
+        assert_eq!(monitors[0].scale, Some(1.5));
+
+        let invalid = r#"
+[[monitor]]
+name = "DP-1"
+future_setting = true
+"#;
+        let error =
+            Config::from_toml_str(invalid).expect_err("an unknown monitor field must be rejected");
+        assert!(error.to_string().contains("future_setting"), "{error}");
+    }
+
+    #[test]
+    fn power_rejects_unknown_fields_after_deserializing_known_fields() {
+        let valid = r#"
+[power]
+dpms = true
+standby_after = 300
+suspend_after = 600
+off_after = 900
+"#;
+        let config = Config::from_toml_str(valid).expect("valid power section");
+        let power = config.power.expect("power section present");
+        assert_eq!(power.dpms, Some(true));
+        assert_eq!(power.standby_after, Some(300));
+        assert_eq!(power.suspend_after, Some(600));
+        assert_eq!(power.off_after, Some(900));
+
+        let invalid = r#"
+[power]
+dpms = true
+future_setting = true
+"#;
+        let error =
+            Config::from_toml_str(invalid).expect_err("an unknown power field must be rejected");
+        assert!(error.to_string().contains("future_setting"), "{error}");
+    }
+
+    #[test]
+    fn bar_module_rejects_unknown_fields_after_deserializing_known_fields() {
+        let valid = r#"
+[bar]
+enabled = false
+
+[[bar.modules]]
+name = "clock"
+enabled = true
+
+[bar.modules.config]
+format = "%H:%M"
+"#;
+        let config = Config::from_toml_str(valid).expect("valid bar module section");
+        let bar = config.bar.expect("bar section present");
+        assert!(!bar.enabled);
+        assert_eq!(bar.modules.len(), 1);
+        assert_eq!(bar.modules[0].name, "clock");
+        assert!(bar.modules[0].enabled);
+        assert_eq!(
+            bar.modules[0].config.get("format"),
+            Some(&toml::Value::String("%H:%M".to_string()))
+        );
+
+        let invalid = r#"
+[[bar.modules]]
+name = "clock"
+enabled = true
+future_setting = true
+"#;
+        let error = Config::from_toml_str(invalid)
+            .expect_err("an unknown bar-module field must be rejected");
+        assert!(error.to_string().contains("future_setting"), "{error}");
     }
 
     #[test]
@@ -652,6 +793,7 @@ off_after = 900
                 background_color: Some("#0000ff".to_string()),
                 background_image: Some("/bg.png".to_string()),
                 cursor_image: Some("/cursor.png".to_string()),
+                cursor_size: Some(24),
             }),
             monitors: Some(vec![Monitor {
                 name: "DP-1".to_string(),

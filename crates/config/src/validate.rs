@@ -27,6 +27,13 @@ pub const MAX_WORKSPACE: u32 = 99;
 /// safe as well.
 pub const MAX_BAR_HEIGHT: u32 = 1024;
 
+/// Largest supported bar font size in pixels.
+///
+/// The renderer treats this value as a rasterization size. Bounding it in the
+/// pure config layer prevents an accidental multi-gigabyte font size from
+/// reaching the glyph allocator in the bar thread.
+pub const MAX_BAR_FONT_SIZE: u32 = 256;
+
 /// Validate a config; returns the first error found (with full context).
 ///
 /// Key *names* are only checked for syntax here (see
@@ -179,10 +186,19 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
         });
     }
 
-    // Validate font size
-    if bar.font_size == 0 {
+    // Validate font size. The upper bound is enforced before the font
+    // rasterizer can allocate a glyph bitmap for an unreasonable value.
+    if bar.font_size == 0 || bar.font_size > MAX_BAR_FONT_SIZE {
         return Err(ConfigError::Bar {
-            message: "bar font_size must be greater than 0".to_string(),
+            message: format!(
+                "bar font_size must be between 1 and {MAX_BAR_FONT_SIZE} pixels, got {}",
+                bar.font_size
+            ),
+        });
+    }
+    if bar.font_family.trim().is_empty() {
+        return Err(ConfigError::Bar {
+            message: "bar font_family must not be empty".to_string(),
         });
     }
 
@@ -376,6 +392,16 @@ fn validate_monitor_config(config: &Config) -> Result<(), ConfigError> {
         if !seen_names.insert(monitor.name.as_str()) {
             return Err(ConfigError::Monitor {
                 message: format!("duplicate monitor name '{}'", monitor.name),
+            });
+        }
+        if let Some(scale) = monitor.scale
+            && (!scale.is_finite() || scale <= 0.0)
+        {
+            return Err(ConfigError::Monitor {
+                message: format!(
+                    "monitor '{}' scale must be a finite value greater than 0, got {scale}",
+                    monitor.name
+                ),
             });
         }
     }
@@ -685,6 +711,32 @@ mod tests {
     }
 
     #[test]
+    fn bar_font_size_and_family_are_bounded() {
+        let mut config = config_with(vec![]);
+
+        config.bar = Some(BarConfig {
+            font_size: MAX_BAR_FONT_SIZE + 1,
+            ..BarConfig::default()
+        });
+        let err = validate(&config).unwrap_err();
+        assert!(err.to_string().contains("font_size"));
+
+        config.bar = Some(BarConfig {
+            font_family: "   ".to_string(),
+            ..BarConfig::default()
+        });
+        let err = validate(&config).unwrap_err();
+        assert!(err.to_string().contains("font_family"));
+
+        config.bar = Some(BarConfig {
+            font_size: MAX_BAR_FONT_SIZE,
+            font_family: "monospace".to_string(),
+            ..BarConfig::default()
+        });
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
     fn appearance_invalid_hex_color_is_rejected() {
         let mut config = config_with(vec![]);
         config.appearance = Some(crate::model::AppearanceConfig {
@@ -757,6 +809,33 @@ mod tests {
                 scale: Some(1.0),
             },
         ]);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn monitor_scale_must_be_finite_and_positive() {
+        let mut config = config_with(vec![]);
+
+        for scale in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            config.monitors = Some(vec![crate::model::Monitor {
+                name: "DP-1".to_string(),
+                primary: Some(true),
+                x: Some(0),
+                y: Some(0),
+                scale: Some(scale),
+            }]);
+            let err = validate(&config).unwrap_err();
+            assert!(matches!(err, ConfigError::Monitor { .. }));
+            assert!(err.to_string().contains("scale"));
+        }
+
+        config.monitors = Some(vec![crate::model::Monitor {
+            name: "DP-1".to_string(),
+            primary: Some(true),
+            x: Some(0),
+            y: Some(0),
+            scale: Some(1.5),
+        }]);
         assert!(validate(&config).is_ok());
     }
 

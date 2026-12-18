@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{ConfigError, ConfigSource, LoadReport};
+use crate::keys::KeyCombination;
 use crate::model::{
     Action, AppearanceConfig, BarConfig, Config, Direction, Keybinding, PowerConfig, Terminal,
 };
@@ -18,12 +19,38 @@ use crate::{parse, validate};
 /// (`config.toml` → `config.toml.bak`).
 pub const BACKUP_SUFFIX: &str = "bak";
 
+/// Environment variable that selects the config file for both the WM and GUI.
+pub const CONFIG_PATH_ENV_VAR: &str = "I3NEU_CONFIG_PATH";
+
 /// Default config file path via XDG (`~/.config/i3neu/config.toml` on Linux).
 ///
 /// Returns `None` if no platform-appropriate config directory exists.
 pub fn default_config_path() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "i3neu")
         .map(|dirs| dirs.config_dir().join("config.toml"))
+}
+
+/// Resolve the config path: explicit argument → environment → XDG default.
+///
+/// The WM and the GUI call this same resolver, so setting
+/// `I3NEU_CONFIG_PATH` makes both processes edit and reload the same file.
+pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_config_path_from(
+        explicit,
+        std::env::var_os(CONFIG_PATH_ENV_VAR).map(PathBuf::from),
+        default_config_path(),
+    )
+}
+
+fn resolve_config_path_from(
+    explicit: Option<&Path>,
+    environment: Option<PathBuf>,
+    default: Option<PathBuf>,
+) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| environment.filter(|path| !path.as_os_str().is_empty()))
+        .or(default)
 }
 
 /// Detect an available terminal emulator by checking common ones in priority order.
@@ -129,6 +156,16 @@ pub fn default_config() -> Config {
                         direction: Direction::Down,
                     },
                 },
+                // The configuration editor. The command is the installed
+                // `config` binary (see crates/gui), which starts the same
+                // `i3neu-gui` application the user gets from a terminal, so
+                // both entry points are one program and one config file.
+                Keybinding {
+                    keys: "Mod4+Shift+c".to_string(),
+                    action: Action::Spawn {
+                        command: "config".to_string(),
+                    },
+                },
             ];
             // Add workspace switch keybindings (Mod4+1..9)
             for i in 1..=9 {
@@ -158,6 +195,71 @@ pub fn backup_path(config_path: &Path) -> PathBuf {
     PathBuf::from(backup)
 }
 
+/// The key string of the built-in configuration-editor shortcut.
+///
+/// `Mod4+Shift+c` is `Super+Shift+C`. The default config binds it to the
+/// `config` command, so the shortcut and the terminal command open the same
+/// editor.
+pub const GUI_SHORTCUT_KEYS: &str = "Mod4+Shift+c";
+
+/// The built-in binding for the configuration-editor shortcut.
+fn gui_shortcut_binding() -> Keybinding {
+    Keybinding {
+        keys: GUI_SHORTCUT_KEYS.to_string(),
+        action: Action::Spawn {
+            command: "config".to_string(),
+        },
+    }
+}
+
+/// The built-in keybindings that an existing config may still be missing.
+///
+/// The first-run config contains the full default set; this list holds the
+/// bindings that were added to the defaults after older config files were
+/// written.
+fn default_keybindings_to_merge() -> Vec<Keybinding> {
+    vec![gui_shortcut_binding()]
+}
+
+/// Compare the effective key combination of two bindings.
+///
+/// Bindings are duplicates when their parsed combinations are equal (the
+/// same rule config validation uses). If a `keys` string does not parse,
+/// fall back to the raw string comparison.
+fn same_combination(a: &Keybinding, b: &Keybinding) -> bool {
+    match (
+        KeyCombination::parse(&a.keys),
+        KeyCombination::parse(&b.keys),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.keys == b.keys,
+    }
+}
+
+/// Add the built-in default keybindings that an existing config may lack.
+///
+/// This is an in-memory migration: the config file is never rewritten, so a
+/// broken config on disk is never overwritten by a partial write.
+///
+/// Conflict policy (documented in the README):
+/// - If a binding for the same effective combination already exists, nothing
+///   is added and nothing is changed. The user's binding wins, even when it
+///   uses the combination for a different action.
+/// - Otherwise the built-in binding is appended, after the user's bindings.
+/// - The function is idempotent: loading the same config again does not add
+///   another copy.
+pub fn ensure_default_keybindings(config: &mut Config) {
+    for binding in default_keybindings_to_merge() {
+        if !config
+            .keybindings
+            .iter()
+            .any(|existing| same_combination(existing, &binding))
+        {
+            config.keybindings.push(binding);
+        }
+    }
+}
+
 /// Load a config with the full fallback chain.
 ///
 /// Never fails: on total failure the built-in default is returned. The
@@ -167,7 +269,10 @@ pub fn load_with_fallback(primary: &Path, backup: Option<&Path>) -> (Config, Loa
     let primary_result = parse::load(primary);
     let primary_error = primary_result.as_ref().err().map(|e| e.to_string());
 
-    if let Ok(config) = primary_result {
+    if let Ok(mut config) = primary_result {
+        // In-memory migration: an existing config may predate the built-in
+        // default keybindings. The file is not rewritten.
+        ensure_default_keybindings(&mut config);
         return (
             config,
             LoadReport {
@@ -180,7 +285,9 @@ pub fn load_with_fallback(primary: &Path, backup: Option<&Path>) -> (Config, Loa
 
     if let Some(backup_path) = backup {
         match parse::load(backup_path) {
-            Ok(config) => {
+            Ok(mut config) => {
+                // In-memory migration, same as for the primary config.
+                ensure_default_keybindings(&mut config);
                 return (
                     config,
                     LoadReport {
@@ -234,8 +341,12 @@ pub fn save_atomic(config: &Config, path: &Path, backup: Option<&Path>) -> Resul
         })?;
     }
 
-    // Backup the current good version before overwriting.
-    if let (Some(backup_path), true) = (backup, path.exists()) {
+    // Backup the current good version before overwriting. A malformed or
+    // otherwise invalid primary must never replace a known-good backup with
+    // unusable data.
+    if let (Some(backup_path), true) = (backup, path.exists())
+        && crate::parse::load(path).is_ok()
+    {
         std::fs::copy(path, backup_path).map_err(|source| ConfigError::Backup {
             path: backup_path.to_path_buf(),
             source,
@@ -306,6 +417,7 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 # Mod4+q               → Close focused window
 # Mod4+←/→/↑/↓         → Move focus left/right/up/down
 # Mod4+Shift+←/→/↑/↓   → Move window left/right/up/down
+# Mod4+Shift+c         → Open the configuration GUI (same as `config`)
 # Mod4+r               → Reload configuration
 # ────────────────────────────────────────────────────────────────
 "#;
@@ -355,6 +467,7 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::KeyCombination;
     use crate::model::{MovementAxes, SplitMode};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -362,6 +475,170 @@ mod tests {
             std::env::temp_dir().join(format!("i3neu-config-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// Write a minimal valid config file and return its path.
+    fn write_minimal_config(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("write config file");
+        path
+    }
+
+    fn count_shortcut_bindings(config: &Config) -> usize {
+        config
+            .keybindings
+            .iter()
+            .filter(|b| b.keys == GUI_SHORTCUT_KEYS)
+            .count()
+    }
+
+    #[test]
+    fn an_old_config_without_the_shortcut_gets_it() {
+        // A config file from before the GUI shortcut was added.
+        let dir = temp_dir("migrate-shortcut-missing");
+        let primary =
+            write_minimal_config(&dir, "config.toml", "[terminal]\ncommand = \"alacritty\"\n");
+
+        let (config, report) = load_with_fallback(&primary, None);
+        assert_eq!(report.source, ConfigSource::Primary);
+        assert_eq!(count_shortcut_bindings(&config), 1);
+        let binding = config
+            .keybindings
+            .iter()
+            .find(|b| b.keys == GUI_SHORTCUT_KEYS)
+            .expect("the shortcut must be added");
+        assert_eq!(
+            binding.action,
+            Action::Spawn {
+                command: "config".to_string()
+            }
+        );
+        // The merged config must still be valid.
+        assert!(validate::validate(&config).is_ok());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_config_gets_the_shortcut() {
+        // A first-run style config that already contains the full default
+        // set must not gain a second copy.
+        let dir = temp_dir("migrate-shortcut-present");
+        let config = default_config();
+        let path = dir.join("config.toml");
+        save_atomic(&config, &path, None).expect("save default config");
+
+        let (loaded, report) = load_with_fallback(&path, None);
+        assert_eq!(report.source, ConfigSource::Primary);
+        assert_eq!(count_shortcut_bindings(&loaded), 1);
+        assert_eq!(loaded.keybindings.len(), config.keybindings.len());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_existing_shortcut_is_not_duplicated() {
+        let dir = temp_dir("migrate-shortcut-existing");
+        let primary = write_minimal_config(
+            &dir,
+            "config.toml",
+            "[terminal]\ncommand = \"alacritty\"\n\n[[keybinding]]\nkeys = \"Mod4+Shift+c\"\naction = { type = \"spawn\", command = \"config\" }\n",
+        );
+
+        let (config, _) = load_with_fallback(&primary, None);
+        assert_eq!(count_shortcut_bindings(&config), 1);
+        assert_eq!(config.keybindings.len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_user_binding_for_the_shortcut_is_kept() {
+        // The user uses Super+Shift+C for their own action: the built-in
+        // binding must not replace it.
+        let dir = temp_dir("migrate-shortcut-owned");
+        let primary = write_minimal_config(
+            &dir,
+            "config.toml",
+            "[terminal]\ncommand = \"alacritty\"\n\n[[keybinding]]\nkeys = \"Mod4+Shift+c\"\naction = { type = \"kill\" }\n",
+        );
+
+        let (config, _) = load_with_fallback(&primary, None);
+        let shortcuts: Vec<&Keybinding> = config
+            .keybindings
+            .iter()
+            .filter(|b| b.keys == GUI_SHORTCUT_KEYS)
+            .collect();
+        assert_eq!(shortcuts.len(), 1, "no duplicate may appear");
+        assert_eq!(
+            shortcuts[0].action,
+            Action::Kill,
+            "the user's own action must win"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repeated_loading_is_idempotent() {
+        let dir = temp_dir("migrate-shortcut-idempotent");
+        let primary =
+            write_minimal_config(&dir, "config.toml", "[terminal]\ncommand = \"alacritty\"\n");
+
+        for _ in 0..3 {
+            let (config, _) = load_with_fallback(&primary, None);
+            assert_eq!(count_shortcut_bindings(&config), 1);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn other_user_keybindings_are_unchanged() {
+        let dir = temp_dir("migrate-shortcut-other-bindings");
+        let primary = write_minimal_config(
+            &dir,
+            "config.toml",
+            "[terminal]\ncommand = \"alacritty\"\n\n[[keybinding]]\nkeys = \"Mod4+q\"\naction = { type = \"kill\" }\n\n[[keybinding]]\nkeys = \"Mod4+Shift+c\"\naction = { type = \"exec\", command = \"my-editor\" }\n",
+        );
+
+        let (config, _) = load_with_fallback(&primary, None);
+        let keys: Vec<&str> = config.keybindings.iter().map(|b| b.keys.as_str()).collect();
+        assert!(keys.contains(&"Mod4+q"));
+        assert_eq!(keys.iter().filter(|k| **k == GUI_SHORTCUT_KEYS).count(), 1);
+        let shortcut = config
+            .keybindings
+            .iter()
+            .find(|b| b.keys == GUI_SHORTCUT_KEYS)
+            .expect("shortcut present");
+        assert_eq!(
+            shortcut.action,
+            Action::Exec {
+                command: "my-editor".to_string()
+            }
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_broken_config_is_not_overwritten() {
+        let dir = temp_dir("migrate-shortcut-broken");
+        let primary = dir.join("config.toml");
+        std::fs::write(&primary, "!!! not toml").expect("write broken primary");
+        let before = std::fs::read_to_string(&primary).expect("read broken");
+
+        let (config, report) = load_with_fallback(&primary, None);
+        assert_eq!(report.source, ConfigSource::Builtin);
+        assert_eq!(
+            std::fs::read_to_string(&primary).expect("still broken"),
+            before,
+            "the broken config file must not be rewritten"
+        );
+        // The built-in default (which already contains the shortcut) is used.
+        assert!(count_shortcut_bindings(&config) >= 1);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -418,6 +695,31 @@ mod tests {
     }
 
     #[test]
+    fn config_path_resolution_prefers_explicit_then_environment_then_default() {
+        let explicit = PathBuf::from("/tmp/explicit.toml");
+        let environment = PathBuf::from("/tmp/environment.toml");
+        let default = PathBuf::from("/tmp/default.toml");
+
+        assert_eq!(
+            resolve_config_path_from(
+                Some(&explicit),
+                Some(environment.clone()),
+                Some(default.clone())
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            resolve_config_path_from(None, Some(environment.clone()), Some(default.clone())),
+            Some(environment)
+        );
+        assert_eq!(
+            resolve_config_path_from(None, Some(PathBuf::new()), Some(default.clone())),
+            Some(default)
+        );
+        assert_eq!(resolve_config_path_from(None, None, None), None);
+    }
+
+    #[test]
     fn default_config_is_valid() {
         let config = default_config();
         assert!(validate::validate(&config).is_ok());
@@ -465,6 +767,26 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_primary_never_replaces_a_valid_backup() {
+        let dir = temp_dir("save-invalid-primary");
+        let path = dir.join("config.toml");
+        let backup = backup_path(&path);
+        std::fs::write(&backup, "[terminal]\ncommand = \"kitty\"\n").expect("write valid backup");
+        std::fs::write(&path, "!!! not toml").expect("write invalid primary");
+
+        let mut replacement = default_config();
+        replacement.terminal.command = "foot".to_string();
+        save_atomic(&replacement, &path, Some(&backup)).expect("save valid replacement");
+
+        let backed_up = parse::load(&backup).expect("the known-good backup must survive");
+        assert_eq!(backed_up.terminal.command, "kitty");
+        let primary = parse::load(&path).expect("the replacement must be valid");
+        assert_eq!(primary.terminal.command, "foot");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn save_atomic_rejects_invalid_config() {
         let dir = temp_dir("save-invalid");
         let path = dir.join("config.toml");
@@ -487,8 +809,8 @@ mod tests {
     #[test]
     fn default_config_has_expected_keybindings() {
         let config = default_config();
-        // 12 base + 9 workspace switch + 9 move-to-workspace = 30 keybindings
-        assert_eq!(config.keybindings.len(), 30);
+        // 13 base + 9 workspace switch + 9 move-to-workspace = 31 keybindings
+        assert_eq!(config.keybindings.len(), 31);
         let keys: Vec<&str> = config.keybindings.iter().map(|k| k.keys.as_str()).collect();
         // Base bindings
         assert!(keys.contains(&"Mod4+Return"));
@@ -503,6 +825,7 @@ mod tests {
         assert!(keys.contains(&"Mod4+Shift+Right"));
         assert!(keys.contains(&"Mod4+Shift+Up"));
         assert!(keys.contains(&"Mod4+Shift+Down"));
+        assert!(keys.contains(&"Mod4+Shift+c"));
         // Workspace switch bindings
         for i in 1..=9 {
             assert!(keys.contains(&format!("Mod4+{i}").as_str()));
@@ -511,6 +834,62 @@ mod tests {
         for i in 1..=9 {
             assert!(keys.contains(&format!("Mod4+Shift+{i}").as_str()));
         }
+    }
+
+    #[test]
+    fn the_config_gui_shortcut_is_bound_by_default() {
+        let config = default_config();
+        let binding = config
+            .keybindings
+            .iter()
+            .find(|binding| binding.keys == "Mod4+Shift+c")
+            .expect("the default config must bind Mod4+Shift+c");
+        assert_eq!(
+            binding.action,
+            Action::Spawn {
+                command: "config".to_string()
+            },
+            "the shortcut must start the installed `config` terminal command, \
+             which launches the same GUI as `i3neu-gui`"
+        );
+    }
+
+    #[test]
+    fn no_default_keybinding_collides_with_the_gui_shortcut() {
+        // `Super+Shift+C` must stay free in the built-in defaults: a collision
+        // would be resolved by "first binding wins", silently dropping the GUI
+        // shortcut for the users who never touched their config.
+        let config = default_config();
+        let shortcut = KeyCombination::parse("Mod4+Shift+c").expect("valid combination");
+        let mut collisions = config
+            .keybindings
+            .iter()
+            .filter(|binding| KeyCombination::parse(&binding.keys).as_ref() == Ok(&shortcut))
+            .map(|binding| binding.keys.clone());
+        assert_eq!(collisions.next().as_deref(), Some("Mod4+Shift+c"));
+        assert_eq!(
+            collisions.next(),
+            None,
+            "another default binding uses the same effective combination"
+        );
+    }
+
+    #[test]
+    fn every_default_keybinding_is_a_distinct_combination() {
+        // The whole default set is conflict-free, not just the GUI shortcut.
+        let config = default_config();
+        let mut seen: Vec<KeyCombination> = Vec::new();
+        for binding in &config.keybindings {
+            let combination = KeyCombination::parse(&binding.keys)
+                .unwrap_or_else(|err| panic!("{} is not bindable: {err}", binding.keys));
+            assert!(
+                !seen.contains(&combination),
+                "{} is bound more than once in the default config",
+                binding.keys
+            );
+            seen.push(combination);
+        }
+        assert_eq!(seen.len(), config.keybindings.len());
     }
 
     #[test]
@@ -581,7 +960,7 @@ mod tests {
         let (config, report) = load_with_fallback(&path, None);
         assert_eq!(report.source, ConfigSource::Primary);
         assert!(validate::validate(&config).is_ok());
-        assert_eq!(config.keybindings.len(), 30);
+        assert_eq!(config.keybindings.len(), 31);
 
         std::fs::remove_dir_all(&dir).ok();
     }

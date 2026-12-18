@@ -309,6 +309,33 @@ pub fn lookup(name: &str) -> Option<u32> {
     None
 }
 
+/// Whether a keysym denotes a modifier or lock key.
+///
+/// These keys change modifier state instead of producing an ordinary key
+/// event, so they cannot be the key part of a useful binding. The numeric
+/// ranges are the frozen `keysymdef.h` families used by X11's modifier-key
+/// classification; keeping the check beside the name table lets every
+/// consumer (the WM grab path, `config --check`, and the GUI) apply exactly
+/// the same rule without a second name table.
+pub fn is_modifier_keysym(keysym: u32) -> bool {
+    matches!(
+        keysym,
+        0xfe01..=0xfe13 // ISO lock/level family
+            | 0xff14 // Scroll_Lock
+            | 0xff7e..=0xff7f // Mode_switch, Num_Lock
+            | 0xffe1..=0xffee // Shift/Control/Caps/Alt/Super/Meta/Hyper
+    )
+}
+
+/// Resolve a key name to a keysym that may be used as a binding's key.
+///
+/// This is [`lookup`] plus the modifier/lock-key rule. Modifier keys are
+/// syntactically valid X11 keysyms but are not meaningful as the non-modifier
+/// part of a key combination.
+pub fn lookup_bindable(name: &str) -> Option<u32> {
+    lookup(name).filter(|keysym| !is_modifier_keysym(*keysym))
+}
+
 /// The keysym of a *single-character* key name, or `None` for anything else.
 ///
 /// The supported range is Latin-1: `keysymdef.h` defines the keysyms 0x20-0x7e
@@ -468,6 +495,33 @@ mod tests {
         assert_eq!(lookup("return"), lookup("Return"));
         assert_eq!(lookup("RETURN"), lookup("Return"));
         assert_eq!(lookup("XF86AUDIOMUTE"), lookup("XF86AudioMute"));
+    }
+
+    #[test]
+    fn bindable_lookup_rejects_modifier_and_lock_keys() {
+        assert_eq!(lookup_bindable("Return"), Some(0xff0d));
+        assert_eq!(lookup_bindable("q"), Some(0x71));
+
+        for name in [
+            "Shift_L",
+            "Control_L",
+            "Alt_L",
+            "Super_L",
+            "Meta_L",
+            "Hyper_L",
+            "Caps_Lock",
+            "Shift_Lock",
+            "Num_Lock",
+            "Scroll_Lock",
+            "ISO_Lock",
+            "Mode_switch",
+        ] {
+            assert_eq!(
+                lookup_bindable(name),
+                None,
+                "'{name}' is not a bindable key"
+            );
+        }
     }
 
     #[test]
