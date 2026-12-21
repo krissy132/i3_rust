@@ -5,7 +5,6 @@ members = [
     "crates/wm-core",
     "crates/protocol",
     "crates/wm",
-    "crates/gui",
     "crates/bar",
 ]
 
@@ -42,30 +41,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 directories = "6.0.0"
 proptest = "1.12.0"
 libc = "0.2.191"
-# GUI stack (egui/eframe) — pinned per AGENTS.md dependency table.
-# `default-features = false` keeps the wgpu stack out of the build. Wayland
-# support still enters through accessibility/clipboard and the native rfd
-# dialog; those are functional dependencies, not part of the WM graph.
-# The features below restore what the app actually uses. Without
-# `default_fonts` no font is embedded at all and every glyph renders as a
-# hollow box; `monochrome_emoji_fonts` embeds the emoji fallback fonts so
-# icon glyphs render instead of tofu. `links` makes `ui.hyperlink` open a
-# browser, `clipboard` enables copy/paste in text fields, `accesskit` keeps
-# screen-reader support.
-egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
-eframe = { version = "0.38.0", default-features = false, features = [
-    "x11",
-    "glow",
-    "default_fonts",
-    "links",
-    "clipboard",
-    "accesskit",
-] }
 # PNG image decoding for WM cursor assets. Other codecs (including the large
 # AVIF encoder stack) are not part of the documented cursor interface.
 image = { version = "0.25.3", default-features = false, features = ["png"] }
-# Native file dialog for selecting cursor/background images in the GUI.
-rfd = "0.15.0"
 
 [profile.release]
 lto = true

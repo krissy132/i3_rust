@@ -17,7 +17,7 @@ pub mod validate;
 
 pub use error::{ConfigError, ConfigSource, LoadReport};
 pub use fallback::{
-    BACKUP_SUFFIX, CONFIG_PATH_ENV_VAR, GUI_SHORTCUT_KEYS, backup_path, create_first_run_config,
+    BACKUP_SUFFIX, CONFIG_PATH_ENV_VAR, backup_path, create_first_run_config,
     default_config, default_config_path, ensure_default_keybindings, load_with_fallback,
     resolve_config_path, save_atomic,
 };

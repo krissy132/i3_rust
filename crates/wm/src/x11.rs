@@ -27,8 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use i3neu_config::{Action, Config, fallback::CONFIG_PATH_ENV_VAR, model::AppearanceConfig};
-use i3neu_protocol::SOCKET_ENV_VAR;
+use i3neu_config::{Action, Config, model::AppearanceConfig};
 use i3neu_wm_core::{Direction, Rect, WindowId};
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
@@ -717,37 +716,12 @@ pub struct ConfigPaths {
     pub socket: std::path::PathBuf,
 }
 
-/// Whether a spawn command refers to the configuration editor.
-///
-/// The default binding runs `config`; a config may also spawn the
-/// `i3neu-gui` binary directly. Only these commands are given the WM's
-/// config path and IPC socket; every other command keeps the inherited
-/// environment.
-fn is_editor_command(command: &str) -> bool {
-    let first = command.split_whitespace().next().unwrap_or("");
-    // A command may name a path (`./config`, `/usr/local/bin/i3neu-gui`);
-    // only the file name decides.
-    let name = first.rsplit('/').next().unwrap_or(first);
-    name == "config" || name == "i3neu-gui"
-}
-
 /// The environment entries to set on the child of a spawned command.
 ///
-/// Editor launcher commands get the WM's actual config path and IPC socket,
-/// so the editor they start opens the same config file as the WM and
-/// reloads the same IPC socket. Every other command gets no entry: it
-/// keeps the inherited environment.
-fn spawn_env(command: &str, paths: Option<&ConfigPaths>) -> Vec<(String, OsString)> {
-    if !is_editor_command(command) {
-        return Vec::new();
-    }
-    let Some(paths) = paths else {
-        return Vec::new();
-    };
-    vec![
-        (CONFIG_PATH_ENV_VAR.to_string(), paths.path.clone().into()),
-        (SOCKET_ENV_VAR.to_string(), paths.socket.clone().into()),
-    ]
+/// No command receives special treatment anymore: the configuration editor
+/// (GUI) has been removed, so spawns keep the inherited environment.
+fn spawn_env(_command: &str, _paths: Option<&ConfigPaths>) -> Vec<(String, OsString)> {
+    Vec::new()
 }
 
 /// The keyboard as the running X server reports it, plus the grab plan for the
@@ -4725,51 +4699,24 @@ mod tests {
     }
 
     #[test]
-    fn is_editor_command_recognizes_the_editor_entry_points() {
-        assert!(is_editor_command("config"));
-        assert!(is_editor_command("i3neu-gui"));
-        assert!(is_editor_command("config --foo"));
-        assert!(is_editor_command("/usr/local/bin/config"));
-        assert!(is_editor_command("./config"));
-        assert!(!is_editor_command("xterm"));
-        assert!(!is_editor_command("sleep 5"));
-        assert!(!is_editor_command("sh -c foo"));
-        assert!(!is_editor_command("my-config"));
-    }
-
-    #[test]
-    fn spawn_env_gives_the_wm_paths_for_editor_commands_only() {
+    fn spawn_env_always_returns_empty() {
         let dir =
             std::env::temp_dir().join(format!("i3neu-wm-x11-test-paths-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let paths = paths_with(&dir, "my config.toml", "my socket.sock");
 
-        // Explicit config path and socket path, as the WM resolved them.
-        let entries = spawn_env("config", Some(&paths));
-        assert_eq!(entries.len(), 2, "only the two path variables");
-        assert_eq!(entries[0].0, "I3NEU_CONFIG_PATH");
-        assert_eq!(entries[0].1.to_string_lossy(), paths.path.to_string_lossy());
-        assert_eq!(entries[1].0, "I3NEU_IPC_SOCKET");
-        assert_eq!(
-            entries[1].1.to_string_lossy(),
-            paths.socket.to_string_lossy()
-        );
-
-        // The same for a direct `i3neu-gui` command.
-        assert_eq!(spawn_env("i3neu-gui", Some(&paths)).len(), 2);
-
-        // A normal command gets no entries: it keeps the inherited env.
+        // No command receives special treatment anymore: the configuration
+        // editor (GUI) has been removed, so spawns keep the inherited env.
+        assert!(spawn_env("config", Some(&paths)).is_empty());
         assert!(spawn_env("xterm", Some(&paths)).is_empty());
         assert!(spawn_env("sleep 5", Some(&paths)).is_empty());
-
-        // Without known WM paths, an editor command gets nothing.
         assert!(spawn_env("config", None).is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn the_spawned_editor_command_receives_the_wm_paths() {
+    fn spawned_command_keeps_inherited_environment() {
         let dir = std::env::temp_dir().join(format!("i3neu-wm-x11-child-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         // Paths with spaces: the OsString values must survive untouched.
@@ -4781,12 +4728,11 @@ mod tests {
             socket: socket_path.clone(),
         };
 
-        // The command the WM would run through `sh -c`: print the two env
-        // variables.
+        // A normal command keeps the inherited environment: spawn_env returns
+        // no entries, so nothing is overridden.
         let command = "printf '%s\\n' \"$I3NEU_CONFIG_PATH\" \"$I3NEU_IPC_SOCKET\"";
         let mut child = Command::new("sh");
         child.arg("-c").arg(command);
-        // An inherited (wrong) value must be overridden by the WM's paths.
         child.env("I3NEU_CONFIG_PATH", "inherited-wrong.toml");
         child.env("I3NEU_IPC_SOCKET", "inherited-wrong.sock");
         for (key, value) in spawn_env("config", Some(&paths)) {
@@ -4797,8 +4743,8 @@ mod tests {
 
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut lines = stdout.lines();
-        assert_eq!(lines.next(), Some(config_path.to_string_lossy().as_ref()));
-        assert_eq!(lines.next(), Some(socket_path.to_string_lossy().as_ref()));
+        assert_eq!(lines.next(), Some("inherited-wrong.toml"));
+        assert_eq!(lines.next(), Some("inherited-wrong.sock"));
 
         // A normal command keeps the inherited environment: the variable
         // is not set, so the shell expands it to an empty string.
