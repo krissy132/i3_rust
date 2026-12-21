@@ -11,6 +11,10 @@ use std::collections::HashMap;
 pub const MAX_BAR_HEIGHT: u32 = 1024;
 
 /// Complete bar configuration.
+///
+/// Colors follow the same conventions as `[appearance]`: hex strings such as
+/// `"#1e1e2e"`. The default palette matches the appearance defaults so the bar
+/// blends into the desktop without a separate theme.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
@@ -24,6 +28,10 @@ pub struct BarConfig {
     pub background: String,
     /// Foreground/text color (hex string).
     pub foreground: String,
+    /// Accent color for highlights (hex string).
+    pub accent: String,
+    /// Whether the bar window can be dragged with the mouse (button 1).
+    pub draggable: bool,
     /// Font size in points.
     pub font_size: u32,
     /// Font family name.
@@ -44,6 +52,8 @@ impl Default for BarConfig {
             height: 28,
             background: "#1e1e2e".to_string(),
             foreground: "#cdd6f4".to_string(),
+            accent: "#78a9ff".to_string(),
+            draggable: true,
             font_size: 11,
             font_family: "monospace".to_string(),
             padding: BarPadding::default(),
@@ -61,6 +71,21 @@ impl Default for BarConfig {
                 },
                 ModuleConfig {
                     name: "battery".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
+                },
+                ModuleConfig {
+                    name: "cpu".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
+                },
+                ModuleConfig {
+                    name: "ram".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
+                },
+                ModuleConfig {
+                    name: "network".to_string(),
                     enabled: true,
                     config: HashMap::new(),
                 },

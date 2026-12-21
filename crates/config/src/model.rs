@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 
 /// Whole config file, deserialized directly from TOML.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -110,6 +111,22 @@ pub struct Keybinding {
     pub keys: String,
     /// What happens when the combination is pressed.
     pub action: Action,
+    /// Whether this keybinding is fixed/protected in the GUI: it cannot be
+    /// edited or removed by the user. Built-in default keybindings are
+    /// protected; user-added bindings are not.
+    #[serde(default)]
+    pub protected: bool,
+}
+
+impl Keybinding {
+    /// Create a new, user-editable keybinding (`protected: false`).
+    pub fn new(keys: impl Into<String>, action: Action) -> Self {
+        Self {
+            keys: keys.into(),
+            action,
+            protected: false,
+        }
+    }
 }
 
 /// Direction for focus/move/resize actions.
@@ -134,6 +151,19 @@ pub enum Modifier {
     Mod4,
     Control,
     Shift,
+}
+
+impl fmt::Display for Modifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Modifier::Mod1 => write!(f, "Mod1"),
+            Modifier::Mod2 => write!(f, "Mod2"),
+            Modifier::Mod3 => write!(f, "Mod3"),
+            Modifier::Mod4 => write!(f, "Mod4"),
+            Modifier::Control => write!(f, "Control"),
+            Modifier::Shift => write!(f, "Shift"),
+        }
+    }
 }
 
 /// What a keybinding does.
@@ -167,6 +197,10 @@ pub enum Action {
 }
 
 /// Status bar configuration.
+///
+/// Colors follow the same conventions as `[appearance]`: hex strings such as
+/// `"#1e1e2e"`. The default palette matches the appearance defaults so the bar
+/// blends into the desktop without a separate theme.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BarConfig {
@@ -182,6 +216,8 @@ pub struct BarConfig {
     pub foreground: String,
     /// Accent color for highlights (hex string).
     pub accent: String,
+    /// Whether the bar window can be dragged with the mouse (button 1).
+    pub draggable: bool,
     /// Font size in points.
     pub font_size: u32,
     /// Font family name.
@@ -203,6 +239,7 @@ impl Default for BarConfig {
             background: "#1e1e2e".to_string(),
             foreground: "#cdd6f4".to_string(),
             accent: "#78a9ff".to_string(),
+            draggable: true,
             font_size: 11,
             font_family: "monospace".to_string(),
             padding: BarPadding::default(),
@@ -257,6 +294,21 @@ impl Default for BarConfig {
                         map.insert("critical_threshold".to_string(), toml::Value::Integer(10));
                         map
                     },
+                },
+                BarModuleConfig {
+                    name: "cpu".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
+                },
+                BarModuleConfig {
+                    name: "ram".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
+                },
+                BarModuleConfig {
+                    name: "network".to_string(),
+                    enabled: true,
+                    config: HashMap::new(),
                 },
             ],
         }
@@ -335,6 +387,31 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// How a newly connected monitor is combined with the existing setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorMode {
+    /// Extend the desktop onto the new monitor.
+    Extend,
+    /// Mirror the primary monitor onto the new monitor.
+    Mirror,
+    /// Automatically decide (extend for a second screen, mirror for e.g. a projector).
+    #[default]
+    Auto,
+}
+
+impl MirrorMode {
+    pub const ALL: [Self; 3] = [Self::Extend, Self::Mirror, Self::Auto];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Extend => "Extend",
+            Self::Mirror => "Mirror",
+            Self::Auto => "Automatic",
+        }
+    }
+}
+
 /// A single monitor.
 ///
 /// Deserialized from `[[monitor]]` array-of-tables in TOML.
@@ -349,8 +426,14 @@ pub struct Monitor {
     pub x: Option<i32>,
     /// Vertical position in pixels (top edge).
     pub y: Option<i32>,
+    /// Horizontal resolution in pixels.
+    pub width: Option<u32>,
+    /// Vertical resolution in pixels.
+    pub height: Option<u32>,
     /// Scaling factor (1.0 = native resolution).
     pub scale: Option<f64>,
+    /// How a newly connected monitor is combined with the existing setup.
+    pub mirror_mode: Option<MirrorMode>,
 }
 
 /// Power / energy management settings.
@@ -572,10 +655,7 @@ future_setting = true
                 command: "kitty".to_string(),
             },
             layout: LayoutConfig::default(),
-            keybindings: vec![Keybinding {
-                keys: "Mod4+Shift+space".to_string(),
-                action: Action::ToggleFloat,
-            }],
+            keybindings: vec![Keybinding::new("Mod4+Shift+space", Action::ToggleFloat)],
             bar: Some(BarConfig::default()),
             appearance: None,
             monitors: None,
@@ -800,7 +880,10 @@ off_after = 900
                 primary: Some(true),
                 x: Some(0),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(1.0),
+                mirror_mode: None,
             }]),
             power: Some(PowerConfig {
                 dpms: Some(true),

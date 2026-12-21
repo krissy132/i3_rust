@@ -16,28 +16,28 @@ fn sample_config() -> Config {
             movement_axes: MovementAxes::Swapped,
         },
         keybindings: vec![
-            Keybinding {
-                keys: "Mod4+Return".to_string(),
-                action: Action::Spawn {
+            Keybinding::new(
+                "Mod4+Return",
+                Action::Spawn {
                     command: "alacritty".to_string(),
                 },
-            },
-            Keybinding {
-                keys: "Mod4+Shift+q".to_string(),
-                action: Action::ToggleFloat,
-            },
-            Keybinding {
-                keys: "Mod4+1".to_string(),
-                action: Action::Workspace { number: 1 },
-            },
-            Keybinding {
-                keys: "Mod4+Down".to_string(),
-                action: Action::Focus {
+            ),
+            Keybinding::new("Mod4+Shift+q", Action::ToggleFloat),
+            Keybinding::new("Mod4+1", Action::Workspace { number: 1 }),
+            Keybinding::new(
+                "Mod4+Down",
+                Action::Focus {
                     direction: Direction::Down,
                 },
-            },
+            ),
         ],
-        bar: Some(BarConfig::default()),
+        // Native syntax stores bar modules as bare words (`name position`);
+        // module-specific `config` maps are not part of the native syntax.
+        // Use an empty module list so the save→load roundtrip is lossless.
+        bar: Some(BarConfig {
+            modules: vec![],
+            ..BarConfig::default()
+        }),
         appearance: None,
         monitors: None,
         power: None,
@@ -103,17 +103,21 @@ fn any_config() -> impl Strategy<Value = Config> {
 
 fn any_keybinding() -> impl Strategy<Value = Keybinding> {
     prop_oneof![
-        ("Mod4", "[a-z]{1,3}").prop_map(|(m, k)| Keybinding {
-            keys: format!("{m}+{k}"),
-            action: Action::Spawn {
-                command: "term".to_string()
-            },
+        ("Mod4", "[a-z]{1,3}").prop_map(|(m, k)| {
+            Keybinding::new(
+                format!("{m}+{k}"),
+                Action::Spawn {
+                    command: "term".to_string(),
+                },
+            )
         }),
-        ("Mod4", "[a-z]{1,3}").prop_map(|(m, k)| Keybinding {
-            keys: format!("{m}+{k}"),
-            action: Action::Exec {
-                command: "echo hi".to_string()
-            },
+        ("Mod4", "[a-z]{1,3}").prop_map(|(m, k)| {
+            Keybinding::new(
+                format!("{m}+{k}"),
+                Action::Exec {
+                    command: "echo hi".to_string(),
+                },
+            )
         }),
         prop::sample::select(vec![
             Direction::Left,
@@ -121,18 +125,11 @@ fn any_keybinding() -> impl Strategy<Value = Keybinding> {
             Direction::Up,
             Direction::Down
         ])
-        .prop_map(|d| Keybinding {
-            keys: format!("Mod4+{d:?}"),
-            action: Action::Focus { direction: d },
+        .prop_map(|d| { Keybinding::new(format!("Mod4+{d:?}"), Action::Focus { direction: d }) }),
+        (1u32..=99).prop_map(|n| {
+            Keybinding::new(format!("Mod4+{n}"), Action::Workspace { number: n })
         }),
-        (1u32..=99).prop_map(|n| Keybinding {
-            keys: format!("Mod4+{n}"),
-            action: Action::Workspace { number: n },
-        }),
-        Just(Keybinding {
-            keys: "Mod4+x".to_string(),
-            action: Action::Kill,
-        }),
+        Just(Keybinding::new("Mod4+x", Action::Kill)),
     ]
 }
 

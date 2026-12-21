@@ -67,6 +67,10 @@ pub enum ConfigError {
     #[error("bar configuration error: {message}")]
     Bar { message: String },
 
+    /// The native config syntax is invalid.
+    #[error("config syntax error at line {line}: {message}")]
+    Syntax { line: usize, message: String },
+
     /// Appearance configuration is invalid.
     #[error("appearance configuration error: {message}")]
     Appearance { message: String },

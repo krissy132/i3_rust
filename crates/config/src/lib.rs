@@ -12,6 +12,7 @@ pub mod keys;
 pub mod keysym;
 pub mod model;
 pub mod parse;
+pub mod syntax;
 pub mod validate;
 
 pub use error::{ConfigError, ConfigSource, LoadReport};
@@ -28,6 +29,7 @@ pub use model::{
     Terminal,
 };
 pub use parse::{load, load_str};
+pub use syntax::parse_str;
 pub use validate::{
     MAX_BAR_FONT_SIZE, MAX_BAR_HEIGHT, MAX_WORKSPACE, validate, validate_with_key_names,
 };

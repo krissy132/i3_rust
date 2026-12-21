@@ -12,6 +12,10 @@ pub struct StrutManager {
     window: Window,
     position: String,
     height: u32,
+    /// Optional manual override of the strut edges, used while the bar is
+    /// being dragged to a new position. When `None` the strut is derived from
+    /// [`position`].
+    manual_strut: Option<(u32, u32, u32, u32)>,
 }
 
 impl StrutManager {
@@ -22,6 +26,7 @@ impl StrutManager {
             window,
             position,
             height,
+            manual_strut: None,
         }
     }
 
@@ -30,20 +35,36 @@ impl StrutManager {
         self.height = height;
     }
 
+    /// Override the strut edges directly (left, right, top, bottom in pixels).
+    /// Call [`clear_manual_strut`] to return to position-derived struts.
+    pub fn set_manual_strut(&mut self, left: u32, right: u32, top: u32, bottom: u32) {
+        self.manual_strut = Some((left, right, top, bottom));
+    }
+
+    /// Clear the manual strut override so the position-derived strut applies
+    /// again.
+    pub fn clear_manual_strut(&mut self) {
+        self.manual_strut = None;
+    }
+
     /// Apply struts to reserve screen space.
     ///
-    /// `screen_width` is the live root-window width. The dimensions stored in
-    /// the X11 connection setup are immutable and become stale after a RandR
-    /// resolution change.
-    pub fn apply(&self, screen_width: u32) -> Result<()> {
+    /// `screen_width` and `screen_height` are the live root-window dimensions.
+    /// The dimensions stored in the X11 connection setup are immutable and
+    /// become stale after a RandR resolution change.
+    pub fn apply(&self, screen_width: u32, screen_height: u32) -> Result<()> {
         // Calculate strut values
-        let (left, right, top, bottom) = match self.position.as_str() {
-            "top" => (0, 0, self.height, 0),
-            "bottom" => (0, 0, 0, self.height),
-            _ => (0, 0, self.height, 0),
-        };
+        let bar_width = self.height;
+        let (left, right, top, bottom) =
+            self.manual_strut.unwrap_or(match self.position.as_str() {
+                "top" => (0, 0, self.height, 0),
+                "bottom" => (0, 0, 0, self.height),
+                "left" => (self.height, 0, 0, 0),
+                "right" => (0, self.height, 0, 0),
+                _ => (0, 0, self.height, 0),
+            });
 
-        // Partial struts: for top/bottom, span the full width
+        // Partial struts describe the exact screen area reserved on each edge.
         let (
             left_start_y,
             left_end_y,
@@ -54,7 +75,19 @@ impl StrutManager {
             bottom_start_x,
             bottom_end_x,
         ) = match self.position.as_str() {
-            "top" | "bottom" => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
+            "top" => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
+            "bottom" => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
+            "left" => (0, screen_height, 0, 0, 0, bar_width, 0, bar_width),
+            "right" => (
+                0,
+                0,
+                0,
+                screen_height,
+                screen_width.saturating_sub(bar_width),
+                screen_width,
+                screen_width.saturating_sub(bar_width),
+                screen_width,
+            ),
             _ => (0, 0, 0, 0, 0, screen_width, 0, screen_width),
         };
 

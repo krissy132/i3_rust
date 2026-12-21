@@ -38,6 +38,17 @@ fn temp_dir(name: &str) -> PathBuf {
     path
 }
 
+/// Removes a temporary directory when it goes out of scope — even on panic.
+/// The installer tests copy hundreds of megabytes of binaries per prefix;
+/// without this, repeated test runs would fill the temporary filesystem.
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run `scripts/install.sh` with the given arguments.
 fn installer(arguments: &[&str]) -> std::process::Output {
     let script = repo_root().join("scripts").join("install.sh");
@@ -64,6 +75,7 @@ fn wait_for(path: &Path, timeout: Duration) -> bool {
 #[test]
 fn the_installer_puts_the_terminal_command_next_to_the_editor() {
     let prefix = temp_dir("prefix");
+    let _cleanup = Cleanup(prefix.clone());
     let output = installer(&["--prefix", prefix.to_str().expect("a usable prefix path")]);
 
     assert!(
@@ -104,6 +116,7 @@ fn an_installed_command_finds_the_editor_installed_next_to_it() {
     // its sibling. Copying the two into one fresh directory proves the
     // resolution rule works with an installed (not cargo-built) pair.
     let prefix = temp_dir("sibling");
+    let _cleanup = Cleanup(prefix.clone());
     let output = installer(&["--prefix", prefix.to_str().expect("a usable prefix path")]);
     assert!(
         output.status.success(),
@@ -112,6 +125,7 @@ fn an_installed_command_finds_the_editor_installed_next_to_it() {
     );
 
     let layout = temp_dir("sibling-layout");
+    let _cleanup = Cleanup(layout.clone());
     fs::copy(prefix.join("bin").join("config"), layout.join("config"))
         .expect("copy the installed command");
     fs::copy(
@@ -177,6 +191,7 @@ fn a_foreign_config_binary_blocks_the_install() {
     // `config` is a common short name: an existing binary of that name must stop
     // the install instead of being replaced without the user's say-so.
     let prefix = temp_dir("foreign");
+    let _cleanup = Cleanup(prefix.clone());
     let foreign = prefix.join("bin").join("config");
     fs::create_dir_all(foreign.parent().expect("the bin dir has a parent"))
         .expect("create the foreign bin directory");
@@ -225,6 +240,7 @@ fn the_installer_rejects_a_bad_profile_and_names_the_build() {
     // the accepted values are — and the missing-build path of the same option
     // handling tells the user how to produce the binaries.
     let prefix = temp_dir("no-build");
+    let _cleanup = Cleanup(prefix.clone());
     let output = Command::new(repo_root().join("scripts").join("install.sh"))
         .arg("--profile")
         .arg("a-profile-that-does-not-exist")
@@ -266,9 +282,11 @@ fn a_missing_release_binary_is_reported() {
     // Copy the installer into an isolated directory: its ROOT then has no
     // target/debug binaries, so the missing-binary check must fire.
     let isolated = temp_dir("isolated");
+    let _cleanup = Cleanup(isolated.clone());
     let script = isolated.join("install.sh");
     fs::copy(repo_root().join("scripts").join("install.sh"), &script).expect("copy the installer");
     let prefix = temp_dir("missing-bin");
+    let _cleanup = Cleanup(prefix.clone());
 
     // Run the copy through `sh`: the isolated copy must be executable in
     // principle, but spawning a shell script directly is more robust here.
@@ -301,6 +319,7 @@ fn an_existing_i3neu_binary_is_updated() {
     // Installing again over an existing (different) i3neu binary updates it;
     // only a foreign `config` is protected.
     let prefix = temp_dir("update");
+    let _cleanup = Cleanup(prefix.clone());
     let output = installer(&["--prefix", prefix.to_str().expect("a usable prefix path")]);
     assert!(
         output.status.success(),
@@ -328,6 +347,7 @@ fn an_existing_i3neu_binary_is_updated() {
 fn an_invalid_prefix_is_refused() {
     // A prefix that is an existing file is not a directory.
     let base = temp_dir("invalid-prefix");
+    let _cleanup = Cleanup(base.clone());
     let file = base.join("not-a-dir");
     fs::write(&file, b"x").expect("write a file");
     let output = installer(&["--prefix", file.to_str().expect("a usable path")]);
@@ -352,6 +372,7 @@ fn an_invalid_prefix_is_refused() {
 fn a_read_only_prefix_is_refused() {
     // A prefix without write permission cannot receive the binaries.
     let base = temp_dir("readonly-prefix");
+    let _cleanup = Cleanup(base.clone());
     let dir = base.join("ro");
     fs::create_dir_all(&dir).expect("create the read-only prefix");
     let mut permissions = fs::metadata(&dir).expect("stat the prefix").permissions();
@@ -377,6 +398,7 @@ fn a_read_only_prefix_is_refused() {
 #[test]
 fn a_test_installation_provides_the_terminal_command() {
     let prefix = temp_dir("terminal-command");
+    let _cleanup = Cleanup(prefix.clone());
     let output = installer(&["--prefix", prefix.to_str().expect("a usable prefix path")]);
     assert!(
         output.status.success(),

@@ -414,10 +414,7 @@ mod tests {
             layout: Default::default(),
             keybindings: keys
                 .iter()
-                .map(|keys| Keybinding {
-                    keys: (*keys).to_string(),
-                    action: Action::Kill,
-                })
+                .map(|keys| Keybinding::new(*keys, Action::Kill))
                 .collect(),
             bar: Some(BarConfig::default()),
             appearance: None,

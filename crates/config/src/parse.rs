@@ -1,16 +1,57 @@
 //! Loading and parsing of config files.
+//!
+//! Two formats are supported: TOML (the historical format) and the native
+//! i3neu syntax (see [`crate::syntax`]). The format is detected automatically
+//! by looking at the first non-empty, non-comment line: if it starts with `[`
+//! it is TOML, otherwise it is the native syntax.
 
 use std::path::Path;
 
 use crate::error::ConfigError;
 use crate::model::Config;
+use crate::syntax;
 use crate::validate;
 
-/// Parse a config from a TOML string and validate it.
+/// Parse a config from a string and validate it.
+///
+/// The format is detected automatically:
+/// - TOML: first non-empty, non-comment line starts with `[`.
+/// - Native syntax: anything else (see [`crate::syntax::parse_str`]).
 pub fn load_str(text: &str) -> Result<Config, ConfigError> {
-    let config = Config::from_toml_str(text)?;
+    if looks_like_toml(text) {
+        let config = Config::from_toml_str(text)?;
+        validate::validate(&config)?;
+        return Ok(config);
+    }
+
+    let config = syntax::parse_str(text)?;
     validate::validate(&config)?;
     Ok(config)
+}
+
+/// Detect whether `text` looks like a TOML file.
+///
+/// Heuristic: the first non-empty line that is not a comment (`# ...`) or a
+/// native-syntax section header (`## ...`) decides:
+/// - starts with `[` → TOML
+/// - anything else → native syntax
+/// - only comments/empty lines → default to TOML (empty config is valid TOML)
+fn looks_like_toml(text: &str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("##") {
+            return false; // native syntax section header
+        }
+        if trimmed.starts_with('#') {
+            continue; // comment
+        }
+        return trimmed.starts_with('[');
+    }
+    // Empty or comment-only file: default to TOML.
+    true
 }
 
 /// Load a config from a file: read, parse, validate.
@@ -49,9 +90,21 @@ action = { type = "spawn", command = "alacritty" }
 
     #[test]
     fn load_str_reports_parse_errors() {
-        let err = load_str("this is not toml = =").unwrap_err();
+        // Input that looks like TOML (starts with `[`) but is invalid TOML.
+        let err = load_str("[broken toml = =").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("TOML parse error"));
+    }
+
+    #[test]
+    fn load_str_detects_native_syntax() {
+        // Native syntax (starts with `##`) is parsed as native, not TOML.
+        let config = load_str("## appearance\nfocus_border_color = #78a9ff\n-----\n")
+            .expect("native syntax should parse");
+        assert_eq!(
+            config.appearance.expect("app").focus_border_color.as_deref(),
+            Some("#78a9ff")
+        );
     }
 
     #[test]

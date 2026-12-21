@@ -36,8 +36,9 @@ use i3neu_wm_core::Rect;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt, CreateWindowAux, EventMask, Gravity, PropMode, Property, StackMode, Window,
+    AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux, ClientMessageData,
+    ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, Cursor, EventMask,
+    GrabMode, GrabStatus, Gravity, MotionNotifyEvent, PropMode, Property, StackMode, Time, Window,
     WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
@@ -79,23 +80,46 @@ impl BarGeometry {
             anyhow::bail!("bar cannot be created on an empty screen");
         }
 
-        let height = configured_height.min(u32::from(screen_height));
-        let y = match position {
-            "top" => 0i32,
-            "bottom" => i32::from(screen_height) - height as i32,
+        let bar_thickness = configured_height.min(u32::from(screen_height));
+        let (x, y, width, height) = match position {
+            "top" => (0i32, 0i32, u32::from(screen_width), bar_thickness),
+            "bottom" => (
+                0i32,
+                i32::from(screen_height) - bar_thickness as i32,
+                u32::from(screen_width),
+                bar_thickness,
+            ),
+            "left" => (0i32, 0i32, bar_thickness, u32::from(screen_height)),
+            "right" => (
+                i32::from(screen_width) - bar_thickness as i32,
+                0i32,
+                bar_thickness,
+                u32::from(screen_height),
+            ),
             other => anyhow::bail!("unsupported bar position: {other}"),
         };
-        let x = 0i16;
-        let y = i16::try_from(y).context("bar y coordinate does not fit into X11")?;
-        let height = u16::try_from(height).context("bar height does not fit into X11")?;
 
         Ok(Self {
-            x,
-            y,
-            width: screen_width,
-            height,
+            x: i16::try_from(x).context("bar x coordinate does not fit into X11")?,
+            y: i16::try_from(y).context("bar y coordinate does not fit into X11")?,
+            width: u16::try_from(width).context("bar width does not fit into X11")?,
+            height: u16::try_from(height).context("bar height does not fit into X11")?,
         })
     }
+}
+
+/// State of an in-progress mouse drag of the bar window.
+#[derive(Clone, Copy, Debug, Default)]
+struct DragState {
+    active: bool,
+    /// Bar window x when the drag started.
+    start_x: i16,
+    /// Bar window y when the drag started.
+    start_y: i16,
+    /// Root-window x of the pointer when the drag started.
+    start_root_x: i16,
+    /// Root-window y of the pointer when the drag started.
+    start_root_y: i16,
 }
 
 /// The main status bar struct.
@@ -116,6 +140,8 @@ pub struct Bar {
     current_desktop_atom: u32,
     running: Arc<Mutex<bool>>,
     shutdown_signal: Option<Arc<AtomicBool>>,
+    /// Active pointer grab for dragging the bar window (`None` when idle).
+    drag: Option<DragState>,
     /// Read side of the WM's shutdown wakeup socket. No helper thread or
     /// periodic atomic polling is needed when this is installed.
     #[cfg(unix)]
@@ -169,10 +195,17 @@ impl Bar {
         let geometry =
             BarGeometry::new(&config.position, screen_width, screen_height, config.height)?;
 
-        // Create window as override-redirect dock
+        // Select exposure, structure notify and pointer events on the bar
+        // window so it can be dragged with button 1.
         let aux = CreateWindowAux::new()
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION,
+            )
             .background_pixel(0); // Will be set by renderer
 
         conn.create_window(
@@ -217,7 +250,24 @@ impl Bar {
             config.position.clone(),
             u32::from(geometry.height),
         );
-        strut_manager.apply(u32::from(geometry.width))?;
+        strut_manager.apply(u32::from(geometry.width), u32::from(screen_height))?;
+
+        // Grab button 1 on the bar window so it can be dragged with the mouse.
+        // `owner_events = false` keeps pointer events flowing normally while the
+        // button is held; the grab confines motion tracking to this window.
+        if config.draggable {
+            // Grab button 1 on the bar window so it can be dragged with the mouse.
+            let _ = conn.grab_pointer(
+                false,
+                window,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                window,
+                Cursor::from(0u32), // no visible cursor change during the grab
+                Time::CURRENT_TIME,
+            );
+        }
 
         // Create renderer with initial geometry (window is created with known size)
         let initial_width = u32::from(geometry.width);
@@ -261,6 +311,7 @@ impl Bar {
             current_desktop_atom,
             running: Arc::new(Mutex::new(true)),
             shutdown_signal,
+            drag: None,
             #[cfg(unix)]
             shutdown_wakeup: None,
         })
@@ -307,7 +358,8 @@ impl Bar {
         // height, so refresh them even when the window geometry did not move.
         self.strut_manager
             .set_height(u32::from(self.geometry.height));
-        self.strut_manager.apply(u32::from(self.geometry.width))?;
+        self.strut_manager
+            .apply(u32::from(self.geometry.width), u32::from(screen_height))?;
         self.conn.flush()?;
         Ok(())
     }
@@ -326,6 +378,12 @@ impl Bar {
                     module_config,
                 ))),
                 "battery" => modules.push(Box::new(modules::battery::BatteryModule::new(
+                    module_config,
+                ))),
+                "cpu" => modules.push(Box::new(modules::cpu::CpuModule::new(module_config))),
+                "ram" => modules.push(Box::new(modules::ram::RamModule::new(module_config))),
+                "gpu" => modules.push(Box::new(modules::gpu::GpuModule::new(module_config))),
+                "network" => modules.push(Box::new(modules::network::NetworkModule::new(
                     module_config,
                 ))),
                 _ => {
@@ -419,6 +477,166 @@ impl Bar {
                 // did not change. resize() itself ignores identical dimensions.
                 self.renderer.handle_configure(ev)?;
                 Ok(true)
+            }
+            Event::ButtonPress(ev)
+                if ev.event == self.window && ev.detail == 1 && self.config.draggable =>
+            {
+                // Start dragging the bar window. A pointer grab keeps motion
+                // events flowing even if the cursor briefly leaves the bar.
+                let _ = self.conn.grab_pointer(
+                    false,
+                    self.window,
+                    EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    self.window,
+                    Cursor::from(0u32), // no visible cursor change during the grab
+                    ev.time,
+                );
+                self.drag = Some(DragState {
+                    active: true,
+                    start_x: self.geometry.x,
+                    start_y: self.geometry.y,
+                    start_root_x: ev.root_x,
+                    start_root_y: ev.root_y,
+                });
+                Ok(false)
+            }
+            Event::MotionNotify(ev) if self.drag.is_some() => {
+                // Drag the bar window to follow the pointer and update the
+                // strut so the WM keeps reserving the right screen area.
+                let Some(drag) = self.drag else {
+                    return Ok(false);
+                };
+                let (screen_width, screen_height) = Self::root_size(&self.conn, self.root)?;
+                let dx = i32::from(ev.root_x) - i32::from(drag.start_root_x);
+                let dy = i32::from(ev.root_y) - i32::from(drag.start_root_y);
+                let new_x = (i32::from(drag.start_x) + dx).clamp(
+                    0,
+                    i32::from(screen_width).saturating_sub(i32::from(self.geometry.width)),
+                ) as i16;
+                let new_y = (i32::from(drag.start_y) + dy).clamp(
+                    0,
+                    i32::from(screen_height).saturating_sub(i32::from(self.geometry.height)),
+                ) as i16;
+
+                if new_x != self.geometry.x || new_y != self.geometry.y {
+                    self.conn
+                        .configure_window(
+                            self.window,
+                            &ConfigureWindowAux::new()
+                                .x(i32::from(new_x))
+                                .y(i32::from(new_y)),
+                        )?
+                        .check()?;
+
+                    // Recompute the strut from the dragged position so the WM
+                    // reserves space at the new screen edge.
+                    let bar_thickness = u32::from(self.geometry.height);
+                    let (left, right, top, bottom) = if new_y < screen_height as i16 / 3 {
+                        (0, 0, bar_thickness, 0)
+                    } else if new_y > (screen_height as i16 * 2) / 3 {
+                        (0, 0, 0, bar_thickness)
+                    } else if new_x < screen_width as i16 / 3 {
+                        (bar_thickness, 0, 0, 0)
+                    } else if new_x > (screen_width as i16 * 2) / 3 {
+                        (0, bar_thickness, 0, 0)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    self.strut_manager
+                        .set_manual_strut(left, right, top, bottom);
+                    self.strut_manager
+                        .apply(u32::from(screen_width), u32::from(screen_height))?;
+                    self.geometry.x = new_x;
+                    self.geometry.y = new_y;
+                }
+                Ok(true)
+            }
+            Event::ButtonRelease(ev)
+                if ev.event == self.window && ev.detail == 1 && self.drag.is_some() =>
+            {
+                self.drag = None;
+                let _ = self.conn.ungrab_pointer(self.window);
+
+                // Dock the bar to the nearest screen edge and remember the
+                // chosen position in the config, so it survives a reload.
+                let (screen_width, screen_height) = Self::root_size(&self.conn, self.root)?;
+                let bar_thickness = u32::from(self.geometry.height);
+                let cx = i32::from(self.geometry.x) + i32::from(self.geometry.width) / 2;
+                let cy = i32::from(self.geometry.y) + i32::from(self.geometry.height) / 2;
+                let sw = i32::from(screen_width);
+                let sh = i32::from(screen_height);
+
+                let (new_position, new_x, new_y) = if cx < sw / 4 {
+                    // Left edge
+                    ("left", 0, cy.clamp(0, sh - bar_thickness as i32))
+                } else if cx > sw * 3 / 4 {
+                    // Right edge
+                    (
+                        "right",
+                        sw - bar_thickness as i32,
+                        cy.clamp(0, sh - bar_thickness as i32),
+                    )
+                } else if cy < sh / 4 {
+                    // Top edge
+                    ("top", cx.clamp(0, sw - bar_thickness as i32), 0)
+                } else if cy > sh * 3 / 4 {
+                    // Bottom edge
+                    (
+                        "bottom",
+                        cx.clamp(0, sw - bar_thickness as i32),
+                        sh - bar_thickness as i32,
+                    )
+                } else {
+                    // Closest edge by distance
+                    let dist_left = cx as u32;
+                    let dist_right = (sw - cx) as u32;
+                    let dist_top = cy as u32;
+                    let dist_bottom = (sh - cy) as u32;
+                    let min = dist_left.min(dist_right).min(dist_top).min(dist_bottom);
+                    if min == dist_left {
+                        ("left", 0, cy.clamp(0, sh - bar_thickness as i32))
+                    } else if min == dist_right {
+                        (
+                            "right",
+                            sw - bar_thickness as i32,
+                            cy.clamp(0, sh - bar_thickness as i32),
+                        )
+                    } else if min == dist_top {
+                        ("top", cx.clamp(0, sw - bar_thickness as i32), 0)
+                    } else {
+                        (
+                            "bottom",
+                            cx.clamp(0, sw - bar_thickness as i32),
+                            sh - bar_thickness as i32,
+                        )
+                    }
+                };
+
+                if new_position != self.config.position {
+                    self.config.position = new_position.to_string();
+                }
+                let new_x = i16::try_from(new_x).unwrap_or(0);
+                let new_y = i16::try_from(new_y).unwrap_or(0);
+                if new_x != self.geometry.x || new_y != self.geometry.y {
+                    self.conn
+                        .configure_window(
+                            self.window,
+                            &ConfigureWindowAux::new()
+                                .x(i32::from(new_x))
+                                .y(i32::from(new_y)),
+                        )?
+                        .check()?;
+                    self.geometry.x = new_x;
+                    self.geometry.y = new_y;
+                }
+
+                // Return to the position-derived strut now that the drag ended.
+                self.strut_manager.clear_manual_strut();
+                self.strut_manager
+                    .apply(u32::from(self.geometry.width), u32::from(screen_height))?;
+                Ok(false)
             }
             Event::ClientMessage(_ev) => {
                 // Could handle button clicks on modules here.
@@ -810,5 +1028,29 @@ mod tests {
         assert_eq!(geometry.x, 0);
         assert_eq!(geometry.y, 1052);
         assert_eq!(geometry.height, 28);
+    }
+
+    #[test]
+    fn left_bar_geometry_uses_screen_coordinates() {
+        let geometry = BarGeometry::new("left", 1920, 1080, 28).unwrap();
+        assert_eq!(geometry.x, 0);
+        assert_eq!(geometry.y, 0);
+        assert_eq!(geometry.width, 28);
+        assert_eq!(geometry.height, 1080);
+    }
+
+    #[test]
+    fn right_bar_geometry_uses_screen_coordinates() {
+        let geometry = BarGeometry::new("right", 1920, 1080, 28).unwrap();
+        assert_eq!(geometry.x, 1892);
+        assert_eq!(geometry.y, 0);
+        assert_eq!(geometry.width, 28);
+        assert_eq!(geometry.height, 1080);
+    }
+
+    #[test]
+    fn unsupported_bar_position_is_rejected() {
+        let err = BarGeometry::new("center", 1920, 1080, 28).unwrap_err();
+        assert!(err.to_string().contains("unsupported bar position"));
     }
 }

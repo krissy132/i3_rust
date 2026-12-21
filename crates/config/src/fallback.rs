@@ -93,68 +93,80 @@ pub fn default_config() -> Config {
                     action: Action::Spawn {
                         command: terminal.command.clone(),
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+d".to_string(),
                     action: Action::Exec {
                         command: "rofi -show drun".to_string(),
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+q".to_string(),
                     action: Action::Kill,
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Left".to_string(),
                     action: Action::Focus {
                         direction: Direction::Left,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Right".to_string(),
                     action: Action::Focus {
                         direction: Direction::Right,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Up".to_string(),
                     action: Action::Focus {
                         direction: Direction::Up,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Down".to_string(),
                     action: Action::Focus {
                         direction: Direction::Down,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+r".to_string(),
                     action: Action::Reload,
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Shift+Left".to_string(),
                     action: Action::Move {
                         direction: Direction::Left,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Shift+Right".to_string(),
                     action: Action::Move {
                         direction: Direction::Right,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Shift+Up".to_string(),
                     action: Action::Move {
                         direction: Direction::Up,
                     },
+                    protected: true,
                 },
                 Keybinding {
                     keys: "Mod4+Shift+Down".to_string(),
                     action: Action::Move {
                         direction: Direction::Down,
                     },
+                    protected: true,
                 },
                 // The configuration editor. The command is the installed
                 // `config` binary (see crates/gui), which starts the same
@@ -165,6 +177,7 @@ pub fn default_config() -> Config {
                     action: Action::Spawn {
                         command: "config".to_string(),
                     },
+                    protected: true,
                 },
             ];
             // Add workspace switch keybindings (Mod4+1..9)
@@ -172,10 +185,12 @@ pub fn default_config() -> Config {
                 bindings.push(Keybinding {
                     keys: format!("Mod4+{i}"),
                     action: Action::Workspace { number: i },
+                    protected: true,
                 });
                 bindings.push(Keybinding {
                     keys: format!("Mod4+Shift+{i}"),
                     action: Action::MoveToWorkspace { number: i },
+                    protected: true,
                 });
             }
             bindings
@@ -209,6 +224,7 @@ fn gui_shortcut_binding() -> Keybinding {
         action: Action::Spawn {
             command: "config".to_string(),
         },
+        protected: true,
     }
 }
 
@@ -322,15 +338,18 @@ pub fn load_with_fallback(primary: &Path, backup: Option<&Path>) -> (Config, Loa
 
 /// Save a config atomically, keeping a backup of the previous version.
 ///
+/// The config is serialized to the native i3neu syntax (see [`crate::syntax`])
+/// so that changes take effect immediately without a restart.
+///
 /// Steps:
 /// 1. validate the config (never write an invalid config)
-/// 2. serialize to TOML
+/// 2. serialize to native syntax
 /// 3. copy the existing file to the backup path (if a primary exists)
 /// 4. write the new content to a temporary file in the same directory
 /// 5. move the temporary file over the target (atomic on Unix)
 pub fn save_atomic(config: &Config, path: &Path, backup: Option<&Path>) -> Result<(), ConfigError> {
     validate::validate(config)?;
-    let text = config.to_toml_string()?;
+    let text = crate::syntax::to_native_string(config)?;
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -390,40 +409,26 @@ pub fn save_atomic(config: &Config, path: &Path, backup: Option<&Path>) -> Resul
 /// Create a first-run config file at the given path with commented defaults.
 ///
 /// This is called when no config file exists on startup. The file contains
-/// the full default configuration with comments explaining each keybinding.
+/// the full default configuration in the native i3neu syntax, with comments
+/// explaining each section.
 /// Returns `Ok(())` on success, or an error if the file could not be written.
 pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
     let config = default_config();
-    let mut text = config.to_toml_string()?;
+    let text = crate::syntax::to_native_string(&config)?;
 
     // Prepend a header comment explaining the first-run config.
     let header = r#"# i3neu — first-run configuration
 # This file was created automatically on first start.
-# Edit it to customize your keybindings, terminal, etc.
+# Edit it to customize your keybindings, terminal, bar, etc.
+# Lines starting with '#' are comments.
+# `## name` opens a section; `-----` separates sections.
+# `key = value` sets a setting; `mod + key => action` binds a key.
 # Run `i3neu config check` to validate changes.
 # See https://github.com/krissy132/i3_rust for documentation.
 
 "#;
-    text = header.to_string() + &text;
+    let text = header.to_string() + &text;
 
-    // Add inline comments for keybindings (append after each action line).
-    // Since we can't easily modify TOML structure, we'll add a footer with a cheatsheet.
-    let footer = r#"
-
-# ─── Keybinding Cheatsheet ──────────────────────────────────────
-# Mod4 = Super/Windows key
-# Mod4+Return          → Open terminal (default: auto-detected)
-# Mod4+d               → Open application launcher (rofi -show drun)
-# Mod4+q               → Close focused window
-# Mod4+←/→/↑/↓         → Move focus left/right/up/down
-# Mod4+Shift+←/→/↑/↓   → Move window left/right/up/down
-# Mod4+Shift+c         → Open the configuration GUI (same as `config`)
-# Mod4+r               → Reload configuration
-# ────────────────────────────────────────────────────────────────
-"#;
-    text.push_str(footer);
-
-    // Write atomically (reuse save_atomic logic but without validation since we just generated it)
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -951,10 +956,11 @@ mod tests {
         assert!(path.exists());
         let content = std::fs::read_to_string(&path).expect("read config");
         assert!(content.contains("# i3neu — first-run configuration"));
-        assert!(content.contains("Mod4+Return"));
-        assert!(content.contains("Mod4+d"));
-        assert!(content.contains("rofi -show drun"));
-        assert!(content.contains("# ─── Keybinding Cheatsheet"));
+        assert!(content.contains("## appearance"));
+        assert!(content.contains("## keybinds"));
+        assert!(content.contains("Mod4+Return => spawn"));
+        assert!(content.contains("Mod4+q => kill"));
+        assert!(content.contains("-----"));
 
         // Verify it parses and validates
         let (config, report) = load_with_fallback(&path, None);

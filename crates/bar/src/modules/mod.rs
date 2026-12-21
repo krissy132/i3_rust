@@ -61,4 +61,8 @@ pub trait Module: Send + Sync {
 
 pub mod battery;
 pub mod clock;
+pub mod cpu;
+pub mod gpu;
+pub mod network;
+pub mod ram;
 pub mod workspaces;

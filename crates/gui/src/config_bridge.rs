@@ -388,7 +388,10 @@ mod tests {
             primary: Some(true),
             x: Some(1920),
             y: Some(-100),
+            width: None,
+            height: None,
             scale: Some(1.5),
+            mirror_mode: None,
         }]);
         config.power = Some(i3neu_config::model::PowerConfig {
             dpms: Some(false),

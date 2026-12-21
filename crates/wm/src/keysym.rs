@@ -663,14 +663,8 @@ mod tests {
             terminal: Default::default(),
             layout: Default::default(),
             keybindings: vec![
-                Keybinding {
-                    keys: "Mod4+q".to_owned(),
-                    action: Action::Kill,
-                },
-                Keybinding {
-                    keys: "Mod4+Nope".to_owned(),
-                    action: Action::Kill,
-                },
+                Keybinding::new("Mod4+q", Action::Kill),
+                Keybinding::new("Mod4+Nope", Action::Kill),
             ],
             bar: Some(BarConfig::default()),
             appearance: None,

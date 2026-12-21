@@ -137,9 +137,12 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
     };
 
     // Validate bar position
-    if bar.position != "top" && bar.position != "bottom" {
+    if !matches!(bar.position.as_str(), "top" | "bottom" | "left" | "right") {
         return Err(ConfigError::Bar {
-            message: "bar position must be 'top' or 'bottom'".to_string(),
+            message: format!(
+                "bar position must be 'top', 'bottom', 'left' or 'right', got '{}'",
+                bar.position
+            ),
         });
     }
 
@@ -210,7 +213,15 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
     }
 
     // Validate modules
-    let known_modules = ["clock", "workspaces", "battery"];
+    let known_modules = [
+        "clock",
+        "workspaces",
+        "battery",
+        "cpu",
+        "ram",
+        "gpu",
+        "network",
+    ];
     for (idx, module) in bar.modules.iter().enumerate() {
         if !known_modules.contains(&module.name.as_str()) {
             return Err(ConfigError::Bar {
@@ -332,6 +343,53 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
                     });
                 }
             }
+            "cpu" => {
+                if let Some(path) = module.config.get("stat_path")
+                    && !path.is_str()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!("cpu module 'stat_path' must be a string, got {:?}", path),
+                    });
+                }
+            }
+            "ram" => {
+                if let Some(path) = module.config.get("meminfo_path")
+                    && !path.is_str()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "ram module 'meminfo_path' must be a string, got {:?}",
+                            path
+                        ),
+                    });
+                }
+            }
+            "gpu" => {
+                if let Some(paths) = module.config.get("sysfs_paths")
+                    && !paths.is_array()
+                {
+                    return Err(ConfigError::Bar {
+                        message: format!(
+                            "gpu module 'sysfs_paths' must be an array of strings, got {:?}",
+                            paths
+                        ),
+                    });
+                }
+            }
+            "network" => {
+                for key in ["net_dir", "wireless_path"] {
+                    if let Some(val) = module.config.get(key)
+                        && !val.is_str()
+                    {
+                        return Err(ConfigError::Bar {
+                            message: format!(
+                                "network module '{key}' must be a string, got {:?}",
+                                val
+                            ),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -400,6 +458,26 @@ fn validate_monitor_config(config: &Config) -> Result<(), ConfigError> {
             return Err(ConfigError::Monitor {
                 message: format!(
                     "monitor '{}' scale must be a finite value greater than 0, got {scale}",
+                    monitor.name
+                ),
+            });
+        }
+        if let Some(width) = monitor.width
+            && width == 0
+        {
+            return Err(ConfigError::Monitor {
+                message: format!(
+                    "monitor '{}' width must be greater than 0, got {width}",
+                    monitor.name
+                ),
+            });
+        }
+        if let Some(height) = monitor.height
+            && height == 0
+        {
+            return Err(ConfigError::Monitor {
+                message: format!(
+                    "monitor '{}' height must be greater than 0, got {height}",
                     monitor.name
                 ),
             });
@@ -474,10 +552,7 @@ mod tests {
     }
 
     fn binding(keys: &str, action: Action) -> Keybinding {
-        Keybinding {
-            keys: keys.to_string(),
-            action,
-        }
+        Keybinding::new(keys, action)
     }
 
     #[test]
@@ -775,14 +850,20 @@ mod tests {
                 primary: Some(true),
                 x: Some(0),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(1.0),
+                mirror_mode: None,
             },
             crate::model::Monitor {
                 name: "DP-1".to_string(),
                 primary: Some(false),
                 x: Some(1920),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(1.0),
+                mirror_mode: None,
             },
         ]);
         let err = validate(&config).unwrap_err();
@@ -799,14 +880,20 @@ mod tests {
                 primary: Some(true),
                 x: Some(0),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(1.0),
+                mirror_mode: None,
             },
             crate::model::Monitor {
                 name: "HDMI-1".to_string(),
                 primary: Some(false),
                 x: Some(1920),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(1.0),
+                mirror_mode: None,
             },
         ]);
         assert!(validate(&config).is_ok());
@@ -822,7 +909,10 @@ mod tests {
                 primary: Some(true),
                 x: Some(0),
                 y: Some(0),
+                width: None,
+                height: None,
                 scale: Some(scale),
+                mirror_mode: None,
             }]);
             let err = validate(&config).unwrap_err();
             assert!(matches!(err, ConfigError::Monitor { .. }));
@@ -834,7 +924,10 @@ mod tests {
             primary: Some(true),
             x: Some(0),
             y: Some(0),
+            width: None,
+            height: None,
             scale: Some(1.5),
+            mirror_mode: None,
         }]);
         assert!(validate(&config).is_ok());
     }
