@@ -102,7 +102,11 @@ action = { type = "spawn", command = "alacritty" }
         let config = load_str("## appearance\nfocus_border_color = #78a9ff\n-----\n")
             .expect("native syntax should parse");
         assert_eq!(
-            config.appearance.expect("app").focus_border_color.as_deref(),
+            config
+                .appearance
+                .expect("app")
+                .focus_border_color
+                .as_deref(),
             Some("#78a9ff")
         );
     }

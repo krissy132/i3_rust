@@ -34,8 +34,8 @@ use std::collections::HashMap;
 use crate::error::ConfigError;
 use crate::keysym::lookup_bindable;
 use crate::model::{
-    Action, AppearanceConfig, BarConfig, BarModuleConfig, BarPadding, Config, Direction, Keybinding,
-    LayoutConfig, MovementAxes, Monitor, MirrorMode, PowerConfig, SplitMode, Terminal,
+    Action, AppearanceConfig, BarConfig, BarModuleConfig, BarPadding, Config, Direction,
+    Keybinding, LayoutConfig, MirrorMode, Monitor, MovementAxes, PowerConfig, SplitMode, Terminal,
 };
 
 /// Maximum number of bar positions.
@@ -261,10 +261,7 @@ pub fn parse_str(text: &str) -> Result<Config, ConfigError> {
                         });
                     }
                 };
-                let position: u32 = parts
-                    .next()
-                    .map(|p| p.parse().unwrap_or(0))
-                    .unwrap_or(0);
+                let position: u32 = parts.next().map(|p| p.parse().unwrap_or(0)).unwrap_or(0);
                 file.bar
                     .get_or_insert_with(BarSection::default)
                     .modules
@@ -449,11 +446,7 @@ fn set_bar(
     Ok(())
 }
 
-fn set_monitor_line(
-    file: &mut ParsedFile,
-    line: &str,
-    line_no: usize,
-) -> Result<(), ConfigError> {
+fn set_monitor_line(file: &mut ParsedFile, line: &str, line_no: usize) -> Result<(), ConfigError> {
     // `name key1 = value1 key2 = value2 ...`
     let mut parts = line.split_whitespace();
     let name = match parts.next() {
@@ -528,9 +521,7 @@ fn set_monitor_line(
         } else {
             return Err(ConfigError::Syntax {
                 line: line_no,
-                message: format!(
-                    "expected 'key = value' after monitor name, got '{key}'"
-                ),
+                message: format!("expected 'key = value' after monitor name, got '{key}'"),
             });
         }
     }
@@ -621,7 +612,11 @@ fn convert_to_config(file: &ParsedFile) -> Result<Config, ConfigError> {
             });
         }
     };
-    let movement_axes = match file.layout.as_ref().and_then(|l| l.movement_axes.as_deref()) {
+    let movement_axes = match file
+        .layout
+        .as_ref()
+        .and_then(|l| l.movement_axes.as_deref())
+    {
         None | Some("normal") => MovementAxes::Normal,
         Some("swapped") => MovementAxes::Swapped,
         Some(other) => {
@@ -708,12 +703,21 @@ fn convert_to_config(file: &ParsedFile) -> Result<Config, ConfigError> {
             enabled: b.enabled.unwrap_or(true),
             position: b.position.clone().unwrap_or_else(|| "top".to_string()),
             height: b.height.unwrap_or(28),
-            background: b.background.clone().unwrap_or_else(|| "#1e1e2e".to_string()),
-            foreground: b.foreground.clone().unwrap_or_else(|| "#cdd6f4".to_string()),
+            background: b
+                .background
+                .clone()
+                .unwrap_or_else(|| "#1e1e2e".to_string()),
+            foreground: b
+                .foreground
+                .clone()
+                .unwrap_or_else(|| "#cdd6f4".to_string()),
             accent: b.accent.clone().unwrap_or_else(|| "#78a9ff".to_string()),
             draggable: b.draggable.unwrap_or(true),
             font_size: b.font_size.unwrap_or(11),
-            font_family: b.font_family.clone().unwrap_or_else(|| "monospace".to_string()),
+            font_family: b
+                .font_family
+                .clone()
+                .unwrap_or_else(|| "monospace".to_string()),
             padding: BarPadding::default(),
             update_interval_ms: b.update_interval_ms.unwrap_or(1000),
             modules,
@@ -862,7 +866,10 @@ fn parse_workspace(num: &str, index: usize) -> Result<u32, ConfigError> {
     if n == 0 || n > crate::validate::MAX_WORKSPACE {
         return Err(ConfigError::action(
             index,
-            format!("workspace number must be between 1 and {}", crate::validate::MAX_WORKSPACE),
+            format!(
+                "workspace number must be between 1 and {}",
+                crate::validate::MAX_WORKSPACE
+            ),
         ));
     }
     Ok(n)
@@ -875,39 +882,31 @@ fn format_keybinding(modifiers: &[crate::model::Modifier], key: &str) -> String 
 }
 
 fn parse_u32(key: &str, value: &str, line_no: usize) -> Result<u32, ConfigError> {
-    value
-        .parse::<u32>()
-        .map_err(|_| ConfigError::Syntax {
-            line: line_no,
-            message: format!("invalid u32 value for '{key}': '{value}'"),
-        })
+    value.parse::<u32>().map_err(|_| ConfigError::Syntax {
+        line: line_no,
+        message: format!("invalid u32 value for '{key}': '{value}'"),
+    })
 }
 
 fn parse_i32(key: &str, value: &str, line_no: usize) -> Result<i32, ConfigError> {
-    value
-        .parse::<i32>()
-        .map_err(|_| ConfigError::Syntax {
-            line: line_no,
-            message: format!("invalid i32 value for '{key}': '{value}'"),
-        })
+    value.parse::<i32>().map_err(|_| ConfigError::Syntax {
+        line: line_no,
+        message: format!("invalid i32 value for '{key}': '{value}'"),
+    })
 }
 
 fn parse_u64(key: &str, value: &str, line_no: usize) -> Result<u64, ConfigError> {
-    value
-        .parse::<u64>()
-        .map_err(|_| ConfigError::Syntax {
-            line: line_no,
-            message: format!("invalid u64 value for '{key}': '{value}'"),
-        })
+    value.parse::<u64>().map_err(|_| ConfigError::Syntax {
+        line: line_no,
+        message: format!("invalid u64 value for '{key}': '{value}'"),
+    })
 }
 
 fn parse_f64(key: &str, value: &str, line_no: usize) -> Result<f64, ConfigError> {
-    value
-        .parse::<f64>()
-        .map_err(|_| ConfigError::Syntax {
-            line: line_no,
-            message: format!("invalid f64 value for '{key}': '{value}'"),
-        })
+    value.parse::<f64>().map_err(|_| ConfigError::Syntax {
+        line: line_no,
+        message: format!("invalid f64 value for '{key}': '{value}'"),
+    })
 }
 
 fn parse_bool(key: &str, value: &str, line_no: usize) -> Result<bool, ConfigError> {
@@ -1019,7 +1018,10 @@ pub fn to_native_string(config: &Config) -> Result<String, ConfigError> {
         out.push_str(&format!("draggable = {}\n", bar.draggable));
         out.push_str(&format!("font_size = {}\n", bar.font_size));
         out.push_str(&format!("font_family = {}\n", bar.font_family));
-        out.push_str(&format!("update_interval_ms = {}\n", bar.update_interval_ms));
+        out.push_str(&format!(
+            "update_interval_ms = {}\n",
+            bar.update_interval_ms
+        ));
         for (idx, module) in bar.modules.iter().enumerate() {
             // Use 1-based position for display.
             out.push_str(&format!("{} {}\n", module.name, idx + 1));
@@ -1284,7 +1286,11 @@ mod_key = super
         let text = "# this is a comment\n## appearance\n# another comment\nfocus_border_color = green\n-----\n";
         let config = parse_str(text).expect("valid with comments");
         assert_eq!(
-            config.appearance.expect("app").focus_border_color.as_deref(),
+            config
+                .appearance
+                .expect("app")
+                .focus_border_color
+                .as_deref(),
             Some("green")
         );
     }
