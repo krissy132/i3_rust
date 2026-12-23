@@ -7,8 +7,11 @@
 //! X11 backend (Phase 3) stay isolated.
 
 pub mod client;
+#[cfg(unix)]
+pub mod config_watcher;
 pub mod keysym;
 pub mod persist;
+pub mod power;
 pub mod registry;
 pub mod server;
 pub mod session;

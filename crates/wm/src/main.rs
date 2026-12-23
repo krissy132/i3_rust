@@ -165,12 +165,73 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
         .ok_or("no IPC socket path could be determined: set I3NEU_IPC_SOCKET or pass --socket")?;
     let state_path = resolve_state_path(args.state.as_deref());
 
-    // First-run detection: if config file doesn't exist, create it with defaults.
-    let is_first_run = !config_path.exists();
-    if is_first_run {
-        tracing::info!(path = %config_path.display(), "first run detected — creating initial config");
-        i3neu_config::create_first_run_config(&config_path)
-            .map_err(|err| format!("failed to create first-run config: {err}"))?;
+    // The native-syntax sibling of the config file, always kept in sync.
+    let gor_path = i3neu_config::watch::gor_sibling_path(&config_path);
+
+    // Ensure both config files exist, creating the missing one from the other.
+    // Synchronization failures are logged but never abort startup: the WM
+    // must always start with the fallback chain even if a config file is
+    // broken or the directory is not writable.
+    let is_first_run = !config_path.exists() && !gor_path.exists();
+    match (config_path.exists(), gor_path.exists()) {
+        (false, true) => {
+            // Only config.gor exists: create config.toml from it.
+            if let Err(err) = i3neu_config::watch::sync_sibling(&gor_path, &config_path) {
+                tracing::warn!(
+                    %err,
+                    "failed to create config.toml from config.gor; continuing with fallback"
+                );
+            }
+        }
+        (true, false) => {
+            // Only config.toml exists: create config.gor from it.
+            if let Err(err) = i3neu_config::watch::sync_sibling(&config_path, &gor_path) {
+                tracing::warn!(
+                    %err,
+                    "failed to create config.gor from config.toml; continuing"
+                );
+            }
+        }
+        (false, false) => {
+            // Neither exists: create config.toml with defaults (first run).
+            tracing::info!(path = %config_path.display(), "first run detected — creating initial config");
+            match i3neu_config::create_first_run_config(&config_path) {
+                Ok(()) => {
+                    if let Err(err) = i3neu_config::watch::sync_sibling(&config_path, &gor_path) {
+                        tracing::warn!(
+                            %err,
+                            "failed to create config.gor from config.toml; continuing"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "failed to create first-run config; continuing with built-in defaults"
+                    );
+                }
+            }
+        }
+        (true, true) => {
+            // Both files exist: reconcile edits made while the WM was not
+            // running (a valid/newer file wins over a stale or broken sibling).
+            match i3neu_config::watch::reconcile_existing(&config_path, &gor_path) {
+                Ok(true) => {
+                    tracing::info!(
+                        "reconciled diverging config files {} and {}",
+                        config_path.display(),
+                        gor_path.display()
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "failed to reconcile config files; continuing with the primary config"
+                    );
+                }
+            }
+        }
     }
 
     // Always starts: user config → backup → built-in default.
@@ -189,7 +250,8 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     if is_first_run || matches!(report.source, i3neu_config::ConfigSource::Builtin) {
         tracing::info!(
             "default keybindings: Mod4+Return=Terminal({}), Mod4+d=Rofi, Mod4+q=Kill, \
-             Mod4+Arrows=Focus, Mod4+Shift+c=ConfigGUI, Mod4+r=Reload",
+             Mod4+Arrows=Focus, Mod4+1..9=Workspaces, Mod4+Shift+1..9=MoveToWorkspace, \
+             Mod4+r=Reload",
             config.terminal.command
         );
     }
@@ -222,6 +284,33 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     // Get the wakeup sender for the IPC thread to wake up the event loop
     // after a config reload.
     let wakeup = backend.wakeup_sender();
+
+    // Start the config file watcher: keeps config.toml and config.gor in sync
+    // and triggers an immediate reload when either changes.
+    {
+        let wakeup_for_watcher = wakeup.clone();
+        let reload_signal_for_watcher = Arc::clone(&reload_signal);
+        let config_path_for_watcher = config_path.clone();
+        let backup_for_watcher = backup.clone();
+        if let Err(err) =
+            i3neu_wm::config_watcher::start_watching(&config_path, &gor_path, move || {
+                let result = i3neu_wm::state::reload_from_disk(
+                    &config_path_for_watcher,
+                    &backup_for_watcher,
+                    &reload_signal_for_watcher,
+                );
+                if result.is_ok()
+                    && let Some(wakeup) = &wakeup_for_watcher
+                {
+                    wakeup();
+                }
+            })
+        {
+            // The WM must always start; without a watcher automatic
+            // sync/reload is unavailable, but manual reload still works.
+            tracing::warn!(%err, "config watcher could not be started; continuing without it");
+        }
+    }
 
     // Install SubstructureRedirect *before* scanning the existing windows:
     // anything mapped concurrently is then either in the scan or arrives as a

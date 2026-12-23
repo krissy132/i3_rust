@@ -347,7 +347,10 @@ pub fn save_atomic(config: &Config, path: &Path, backup: Option<&Path>) -> Resul
 /// explaining each section.
 /// Returns `Ok(())` on success, or an error if the file could not be written.
 pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
-    let config = default_config();
+    let mut config = default_config();
+    // Serialize the bar as unconfigured so the first-run file lists all bar
+    // settings and modules commented out (`#`, column 0, modules at position 0).
+    config.bar = None;
     let text = crate::syntax::to_native_string(&config)?;
 
     // Prepend a header comment explaining the first-run config.
@@ -357,7 +360,7 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 # Lines starting with '#' are comments.
 # `## name` opens a section; `-----` separates sections.
 # `key = value` sets a setting; `mod + key => action` binds a key.
-# Run `i3neu config check` to validate changes.
+# Run `i3neu-wm config check` to validate changes.
 # See https://github.com/krissy132/i3_rust for documentation.
 
 "#;
@@ -584,7 +587,7 @@ mod tests {
     #[test]
     fn default_config_has_expected_keybindings() {
         let config = default_config();
-        // 13 base + 9 workspace switch + 9 move-to-workspace = 31 keybindings
+        // 12 base + 9 workspace switch + 9 move-to-workspace = 30 keybindings
         assert_eq!(config.keybindings.len(), 30);
         let keys: Vec<&str> = config.keybindings.iter().map(|k| k.keys.as_str()).collect();
         // Base bindings
@@ -692,6 +695,30 @@ mod tests {
         assert!(content.contains("Mod4+Return => spawn"));
         assert!(content.contains("Mod4+q => kill"));
         assert!(content.contains("-----"));
+
+        // The bar section lists every default setting and module commented out
+        // at column 0, with modules at position 0 (auto).
+        assert!(content.contains("## bar\n# enabled = true\n"));
+        assert!(content.contains("# padding_left = 8\n"));
+        assert!(content.contains("# update_interval_ms = 1000\n"));
+        assert!(content.contains("# workspaces 0\n"));
+        assert!(content.contains("# clock 0\n"));
+        assert!(content.contains("# battery 0\n"));
+        assert!(content.contains("# cpu 0\n"));
+        assert!(content.contains("# ram 0\n"));
+        assert!(content.contains("# network 0\n"));
+        let bar_block = content
+            .split("## bar\n")
+            .nth(1)
+            .and_then(|rest| rest.split("-----").next())
+            .expect("bar section");
+        assert!(!bar_block.trim().is_empty());
+        assert!(
+            bar_block
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .all(|line| line.starts_with('#'))
+        );
 
         // Verify it parses and validates
         let (config, report) = load_with_fallback(&path, None);

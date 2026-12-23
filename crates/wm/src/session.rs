@@ -3160,10 +3160,11 @@ mod tests {
                     match op {
                         Op::Manage(id) => {
                             let was_managed = s.is_managed(id);
-                            let _ = s.manage(id, "test");
-                            managed_windows.insert(id);
-                            if !was_managed {
-                                window_to_workspace.insert(id, s.current_workspace());
+                            if s.manage(id, "test").is_ok() {
+                                managed_windows.insert(id);
+                                if !was_managed {
+                                    window_to_workspace.insert(id, s.current_workspace());
+                                }
                             }
                         }
                         Op::Unmanage(id) => {
@@ -3175,8 +3176,9 @@ mod tests {
                             let _ = s.switch_workspace(num);
                         }
                         Op::MoveToWorkspace(window, target) => {
-                            if managed_windows.contains(&window) {
-                                let _ = s.move_window_to_workspace(window, target);
+                            if managed_windows.contains(&window)
+                                && s.move_window_to_workspace(window, target).is_ok()
+                            {
                                 window_to_workspace.insert(window, target);
                             }
                         }

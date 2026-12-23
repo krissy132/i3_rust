@@ -9,3 +9,4 @@ cc 39c30d5172ff9a690f38e5012bdaab95695b8aa87004cbbb2dbd853aeaf48779 # shrinks to
 cc e8a1a11bedd7cab43fd2dd9ca78099e685e5d4931d3cefd02e599dfc0a3c7aa1 # shrinks to ops = [Manage(337), SwitchWorkspace(2), Manage(337)]
 cc 2bca9b60f577d4ceb23195707aed4b032726476740a64850d3176d683c0971eb # shrinks to ops = [Manage(250), Manage(1), Manage(2), MoveToWorkspace(250, 2)]
 cc 949a8865ac54a17a9c705f1997d46d977dfc9686f514bc303523c06de5484ca6 # shrinks to ops = [Manage(11), SetFullscreen(11, true)]
+cc fec90512684eb89e5fcc97b6c1d234988e7ec8e0e1272361542436d1744c2690 # shrinks to ops = [Manage(1), Manage(2), Manage(3), Manage(4), Manage(5), Manage(17), Manage(6), Manage(18), Manage(7), Manage(8), Manage(9), Manage(10)]

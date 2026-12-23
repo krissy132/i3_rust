@@ -259,9 +259,25 @@ colors, the root-window background color, and a PNG cursor. Its defaults are
 `#1e1e2e` for the background. Cursor and background-image paths are optional.
 
 Root background images are not implemented by the WM. The optional
-`[[monitor]]` placement/scaling/primary settings and `[power]` DPMS settings
-are parsed and preserved, but are not applied yet; monitor discovery and
-workspace assignment currently come from RandR.
+`[[monitor]]` placement/scaling/primary settings are parsed and preserved but
+not applied; monitor discovery and workspace assignment currently come from
+RandR.
+
+The optional `[power]` section configures DPMS through the X server:
+
+```toml
+[power]
+dpms = true
+standby_after = 300   # seconds; 0 disables this stage
+suspend_after = 600
+off_after = 900       # maximum 65535
+```
+
+The WM applies these settings on startup and on every valid reload (including
+edits in either `config.toml` or `config.gor`). A missing `[power]` section
+leaves the server untouched; removing a previously applied section or exiting
+the WM restores the state that was active before the first change. Servers
+without the DPMS extension log a warning and continue normally.
 
 ### Status bar
 

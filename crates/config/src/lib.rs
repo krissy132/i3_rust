@@ -14,6 +14,7 @@ pub mod model;
 pub mod parse;
 pub mod syntax;
 pub mod validate;
+pub mod watch;
 
 pub use error::{ConfigError, ConfigSource, LoadReport};
 pub use fallback::{
@@ -25,8 +26,8 @@ pub use keys::KeyCombination;
 pub use keysym::lookup as lookup_keysym;
 pub use keysym::{UnresolvableKey, lookup_bindable, unresolvable_keys};
 pub use model::{
-    Action, Config, Direction, Keybinding, LayoutConfig, Modifier, MovementAxes, SplitMode,
-    Terminal,
+    Action, Config, Direction, EffectivePower, Keybinding, LayoutConfig, Modifier, MovementAxes,
+    SplitMode, Terminal,
 };
 pub use parse::{load, load_str};
 pub use syntax::parse_str;

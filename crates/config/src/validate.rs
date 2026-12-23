@@ -222,6 +222,15 @@ fn validate_bar_config(config: &Config) -> Result<(), ConfigError> {
         "gpu",
         "network",
     ];
+    if bar.modules.len() > crate::syntax::MAX_BAR_POSITION as usize {
+        return Err(ConfigError::Bar {
+            message: format!(
+                "bar supports at most {} modules, got {}",
+                crate::syntax::MAX_BAR_POSITION,
+                bar.modules.len()
+            ),
+        });
+    }
     for (idx, module) in bar.modules.iter().enumerate() {
         if !known_modules.contains(&module.name.as_str()) {
             return Err(ConfigError::Bar {
@@ -493,26 +502,22 @@ fn validate_power_config(config: &Config) -> Result<(), ConfigError> {
         None => return Ok(()),
     };
 
-    if let Some(standby) = power.standby_after
-        && standby == 0
-    {
-        return Err(ConfigError::Power {
-            message: "power standby_after must be greater than 0".to_string(),
-        });
-    }
-    if let Some(suspend) = power.suspend_after
-        && suspend == 0
-    {
-        return Err(ConfigError::Power {
-            message: "power suspend_after must be greater than 0".to_string(),
-        });
-    }
-    if let Some(off) = power.off_after
-        && off == 0
-    {
-        return Err(ConfigError::Power {
-            message: "power off_after must be greater than 0".to_string(),
-        });
+    // `0` is valid and means "this DPMS stage is disabled". The DPMS
+    // extension carries timeouts as 16-bit seconds, so anything larger would
+    // be silently truncated on the wire.
+    let max = u32::from(u16::MAX);
+    for (name, value) in [
+        ("standby_after", power.standby_after),
+        ("suspend_after", power.suspend_after),
+        ("off_after", power.off_after),
+    ] {
+        if let Some(seconds) = value
+            && seconds > max
+        {
+            return Err(ConfigError::Power {
+                message: format!("power {name} must be at most {max} seconds (got {seconds})"),
+            });
+        }
     }
 
     Ok(())
@@ -933,15 +938,27 @@ mod tests {
     }
 
     #[test]
-    fn power_zero_timeout_is_rejected() {
+    fn power_zero_timeout_disables_the_stage() {
         let mut config = config_with(vec![]);
         config.power = Some(crate::model::PowerConfig {
             standby_after: Some(0),
+            suspend_after: Some(0),
+            off_after: Some(0),
+            ..Default::default()
+        });
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn power_timeout_above_dpms_range_is_rejected() {
+        let mut config = config_with(vec![]);
+        config.power = Some(crate::model::PowerConfig {
+            off_after: Some(u32::from(u16::MAX) + 1),
             ..Default::default()
         });
         let err = validate(&config).unwrap_err();
         assert!(matches!(err, ConfigError::Power { .. }));
-        assert!(err.to_string().contains("standby_after"));
+        assert!(err.to_string().contains("off_after"));
     }
 
     #[test]

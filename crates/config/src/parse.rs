@@ -31,10 +31,10 @@ pub fn load_str(text: &str) -> Result<Config, ConfigError> {
 
 /// Detect whether `text` looks like a TOML file.
 ///
-/// Heuristic: the first non-empty line that is not a comment (`# ...`) or a
-/// native-syntax section header (`## ...`) decides:
-/// - starts with `[` → TOML
-/// - anything else → native syntax
+/// Heuristic: the first non-empty line that is not a comment (`# ...`) decides:
+/// - a native-syntax section header (`## ...`) → native syntax
+/// - anything else → TOML (including TOML files that begin with top-level
+///   assignments such as `keybinding = []` before the first `[table]`)
 /// - only comments/empty lines → default to TOML (empty config is valid TOML)
 fn looks_like_toml(text: &str) -> bool {
     for line in text.lines() {
@@ -48,7 +48,7 @@ fn looks_like_toml(text: &str) -> bool {
         if trimmed.starts_with('#') {
             continue; // comment
         }
-        return trimmed.starts_with('[');
+        return true;
     }
     // Empty or comment-only file: default to TOML.
     true
@@ -94,6 +94,17 @@ action = { type = "spawn", command = "alacritty" }
         let err = load_str("[broken toml = =").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("TOML parse error"));
+    }
+
+    #[test]
+    fn load_str_detects_toml_with_top_level_array_before_tables() {
+        // `toml::to_string_pretty` emits empty arrays such as `keybinding = []`
+        // before the first `[table]` header; this is still TOML, not native.
+        let config = crate::model::Config::default();
+        let text = config.to_toml_string().expect("serialize");
+        assert!(text.starts_with("keybinding = []"), "{text}");
+        let parsed = load_str(&text).expect("TOML with leading top-level array");
+        assert_eq!(parsed, config);
     }
 
     #[test]

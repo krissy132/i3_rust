@@ -31,13 +31,7 @@ fn sample_config() -> Config {
                 },
             ),
         ],
-        // Native syntax stores bar modules as bare words (`name position`);
-        // module-specific `config` maps are not part of the native syntax.
-        // Use an empty module list so the save→load roundtrip is lossless.
-        bar: Some(BarConfig {
-            modules: vec![],
-            ..BarConfig::default()
-        }),
+        bar: Some(BarConfig::default()),
         appearance: None,
         monitors: None,
         power: None,

@@ -15,7 +15,7 @@ i3neu-config = { path = "../config" }
 i3neu-wm-core = { path = "../wm-core" }
 i3neu-protocol = { path = "../protocol" }
 i3neu-bar = { path = "../bar" }
-x11rb = { workspace = true, features = ["randr"] }
+x11rb = { workspace = true, features = ["randr", "dpms"] }
 xkeysym = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
@@ -42,7 +42,7 @@ test-hooks = []
 # key presses to the running WM, which the XTEST extension provides. It is NOT
 # enabled for normal builds (dev-dependencies are not built by `cargo build`),
 # and the WM itself never uses XTEST.
-x11rb = { workspace = true, features = ["xtest"] }
+x11rb = { workspace = true, features = ["xtest", "xkb"] }
 proptest = { workspace = true }
 # Self dev-dependency: enables `test-hooks` while building this package's test
 # targets (including the binary the integration tests spawn), without the

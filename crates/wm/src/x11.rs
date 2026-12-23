@@ -31,6 +31,7 @@ use i3neu_config::{Action, Config, model::AppearanceConfig};
 use i3neu_wm_core::{Direction, Rect, WindowId};
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ReplyError};
+use x11rb::protocol::dpms::{self, ConnectionExt as DpmsConnectionExt};
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo, NotifyMask};
 use x11rb::protocol::xproto::{
     Allow, AtomEnum, ButtonIndex, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux,
@@ -46,6 +47,7 @@ use x11rb::{CURRENT_TIME, NONE};
 
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, PersistedStateV4, Persister, STATE_VERSION};
+use crate::power::{DpmsBackend, DpmsState, PowerController};
 use crate::session::{Session, Struts, core_direction, split_orientation};
 use crate::state::{ReloadSignal, X11Action, reload_from_disk};
 
@@ -858,6 +860,82 @@ pub struct X11Backend {
     published_window_desktops: HashMap<Window, u32>,
     /// Last published `_NET_ACTIVE_WINDOW` value (`None` means no active client).
     published_active_window: Option<Window>,
+    /// Applies `[power]` DPMS settings and restores the previous state on exit.
+    power: PowerController,
+}
+
+/// x11rb-backed implementation of [`DpmsBackend`].
+struct X11Dpms<'a> {
+    conn: &'a RustConnection,
+}
+
+impl DpmsBackend for X11Dpms<'_> {
+    fn available(&mut self) -> bool {
+        let cookie = match self
+            .conn
+            .query_extension(dpms::X11_EXTENSION_NAME.as_bytes())
+        {
+            Ok(cookie) => cookie,
+            Err(err) => {
+                tracing::debug!(%err, "DPMS extension query failed");
+                return false;
+            }
+        };
+        match cookie.reply() {
+            Ok(reply) => reply.present,
+            Err(err) => {
+                tracing::debug!(%err, "DPMS extension query failed");
+                false
+            }
+        }
+    }
+
+    fn read_state(&mut self) -> Result<DpmsState, String> {
+        let timeouts = self
+            .conn
+            .dpms_get_timeouts()
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?;
+        let info = self
+            .conn
+            .dpms_info()
+            .map_err(|err| err.to_string())?
+            .reply()
+            .map_err(|err| err.to_string())?;
+        Ok(DpmsState {
+            enabled: info.state,
+            standby_after: timeouts.standby_timeout,
+            suspend_after: timeouts.suspend_timeout,
+            off_after: timeouts.off_timeout,
+        })
+    }
+
+    fn set_timeouts(&mut self, standby: u16, suspend: u16, off: u16) -> Result<(), String> {
+        self.conn
+            .dpms_set_timeouts(standby, suspend, off)
+            .map_err(|err| err.to_string())?
+            .check()
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        let cookie = if enabled {
+            self.conn.dpms_enable()
+        } else {
+            self.conn.dpms_disable()
+        }
+        .map_err(|err| err.to_string())?;
+        cookie.check().map_err(|err| err.to_string())
+    }
+}
+
+impl Drop for X11Backend {
+    fn drop(&mut self) {
+        let mut dpms = X11Dpms { conn: &self.conn };
+        self.power.restore_on_exit(&mut dpms);
+        let _ = self.conn.flush();
+    }
 }
 
 impl X11Backend {
@@ -945,6 +1023,7 @@ impl X11Backend {
             published_client_list: None,
             published_window_desktops: HashMap::new(),
             published_active_window: None,
+            power: PowerController::default(),
         };
         backend.resolve_atoms();
 
@@ -1290,6 +1369,22 @@ impl X11Backend {
 
         // Apply appearance settings from the new config.
         self.apply_appearance();
+        self.apply_power();
+    }
+
+    /// Apply the `[power]` DPMS settings from the current config.
+    ///
+    /// Called on startup and on every successful reload. Errors (missing
+    /// extension, protocol failures) are logged and never fatal.
+    fn apply_power(&mut self) {
+        let power = self.config.power.clone();
+        {
+            let mut dpms = X11Dpms { conn: &self.conn };
+            self.power.apply(power.as_ref(), &mut dpms);
+        }
+        if let Err(err) = self.conn.flush() {
+            tracing::warn!(%err, "could not flush DPMS requests");
+        }
     }
 
     /// Apply appearance settings (border colors, background, cursor) from the
@@ -2643,6 +2738,7 @@ impl X11Backend {
         // reload changed colors and cursor settings only in the config model,
         // while the live X11 root and windows kept their old appearance.
         self.apply_appearance();
+        self.apply_power();
         tracing::debug!(
             section = "apply_pending_config",
             generation,

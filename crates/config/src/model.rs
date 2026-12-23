@@ -465,6 +465,54 @@ impl Default for PowerConfig {
     }
 }
 
+/// Effective, fully populated power policy for the display server.
+///
+/// Missing keys in a `[power]` section fall back to [`PowerConfig::default`].
+/// Timeouts are clamped to the DPMS wire range (`u16` seconds); validation
+/// rejects out-of-range values before they reach a running session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectivePower {
+    /// Whether DPMS is enabled.
+    pub dpms: bool,
+    /// Seconds of inactivity before standby; `0` disables this stage.
+    pub standby_after: u16,
+    /// Seconds of inactivity before suspend; `0` disables this stage.
+    pub suspend_after: u16,
+    /// Seconds of inactivity before power-off; `0` disables this stage.
+    pub off_after: u16,
+}
+
+impl PowerConfig {
+    /// Resolve the configured values against the model defaults.
+    pub fn resolved(&self) -> EffectivePower {
+        let defaults = Self::default();
+        let dpms = self
+            .dpms
+            .or(defaults.dpms)
+            .unwrap_or(EffectivePower::default().dpms);
+        let timeout = |value: Option<u32>, fallback: Option<u32>| {
+            u16::try_from(value.or(fallback).unwrap_or(0)).unwrap_or(u16::MAX)
+        };
+        EffectivePower {
+            dpms,
+            standby_after: timeout(self.standby_after, defaults.standby_after),
+            suspend_after: timeout(self.suspend_after, defaults.suspend_after),
+            off_after: timeout(self.off_after, defaults.off_after),
+        }
+    }
+}
+
+impl Default for EffectivePower {
+    fn default() -> Self {
+        Self {
+            dpms: true,
+            standby_after: 300,
+            suspend_after: 600,
+            off_after: 900,
+        }
+    }
+}
+
 impl Config {
     /// Parse a config from a TOML string.
     ///
@@ -914,5 +962,33 @@ off_after = 900
         assert_eq!(default.standby_after, Some(300));
         assert_eq!(default.suspend_after, Some(600));
         assert_eq!(default.off_after, Some(900));
+    }
+
+    #[test]
+    fn partial_power_section_uses_defaults_for_missing_keys() {
+        let power = PowerConfig {
+            dpms: None,
+            standby_after: Some(0),
+            suspend_after: None,
+            off_after: Some(120),
+        };
+        let effective = power.resolved();
+        assert!(effective.dpms);
+        assert_eq!(effective.standby_after, 0);
+        assert_eq!(effective.suspend_after, 600);
+        assert_eq!(effective.off_after, 120);
+    }
+
+    #[test]
+    fn resolved_power_clamps_values_beyond_the_wire_range() {
+        let power = PowerConfig {
+            dpms: Some(false),
+            standby_after: Some(1_000_000),
+            suspend_after: Some(1_000_000),
+            off_after: Some(1_000_000),
+        };
+        let effective = power.resolved();
+        assert!(!effective.dpms);
+        assert_eq!(effective.standby_after, u16::MAX);
     }
 }
