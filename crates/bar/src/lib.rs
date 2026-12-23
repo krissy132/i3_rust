@@ -19,7 +19,7 @@ pub mod modules;
 pub mod render;
 pub mod strut;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
@@ -36,10 +36,8 @@ use i3neu_wm_core::Rect;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::xproto::{
-    AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ChangeWindowAttributesAux, ClientMessageData,
-    ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, Cursor, EventMask,
-    GrabMode, GrabStatus, Gravity, MotionNotifyEvent, PropMode, Property, StackMode, Time, Window,
-    WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
+    CreateWindowAux, Cursor, EventMask, GrabMode, PropMode, Property, Time, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -136,8 +134,17 @@ pub struct Bar {
     module_outputs: HashMap<String, ModuleOutput>,
     /// Next refresh deadline for modules with a dedicated cadence.
     module_next_updates: HashMap<String, Instant>,
+    /// Whether any enabled module follows the bar-wide update interval.
+    has_global_refresh: bool,
     /// Root property atom for EWMH's current workspace number.
     current_desktop_atom: u32,
+    net_client_list_atom: u32,
+    net_number_of_desktops_atom: u32,
+    net_wm_desktop_atom: u32,
+    net_wm_state_atom: u32,
+    /// Managed client windows whose `_NET_WM_STATE`/`_NET_WM_DESKTOP`
+    /// changes refresh the workspaces module without periodic polling.
+    watched_clients: HashSet<Window>,
     running: Arc<Mutex<bool>>,
     shutdown_signal: Option<Arc<AtomicBool>>,
     /// Active pointer grab for dragging the bar window (`None` when idle).
@@ -185,6 +192,13 @@ impl Bar {
             .intern_atom(false, b"_NET_CURRENT_DESKTOP")?
             .reply()?
             .atom;
+        let net_client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        let net_number_of_desktops_atom = conn
+            .intern_atom(false, b"_NET_NUMBER_OF_DESKTOPS")?
+            .reply()?
+            .atom;
+        let net_wm_desktop_atom = conn.intern_atom(false, b"_NET_WM_DESKTOP")?.reply()?.atom;
+        let net_wm_state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
 
         // Create the bar window
         let window = conn.generate_id().context("generate window id")?;
@@ -284,15 +298,22 @@ impl Bar {
             screen_num,
         )?;
 
-        // Initialize modules and their module-specific refresh deadlines.
+        // Initialize modules and their refresh deadlines. Modules with their
+        // own cadence (clock, battery fallback) are scheduled individually;
+        // event-driven modules (workspaces, battery on Linux with uevents) are
+        // only updated on startup and on the events they subscribed to.
         let modules = Self::create_modules(&config);
+        let has_global_refresh = modules
+            .iter()
+            .any(|module| !module.event_driven() && module.refresh_interval().is_none());
         let now = Instant::now();
         let module_next_updates = modules
             .iter()
+            .filter(|module| !module.event_driven())
             .filter_map(|module| {
                 module
-                    .refresh_interval()
-                    .map(|interval| (module.name().to_string(), now + interval))
+                    .next_refresh(now)
+                    .map(|deadline| (module.name().to_string(), deadline))
             })
             .collect();
 
@@ -308,7 +329,13 @@ impl Bar {
             modules,
             module_outputs: HashMap::new(),
             module_next_updates,
+            has_global_refresh,
             current_desktop_atom,
+            net_client_list_atom,
+            net_number_of_desktops_atom,
+            net_wm_desktop_atom,
+            net_wm_state_atom,
+            watched_clients: HashSet::new(),
             running: Arc::new(Mutex::new(true)),
             shutdown_signal,
             drag: None,
@@ -407,6 +434,12 @@ impl Bar {
         self.conn.map_window(self.window)?.check()?;
         self.conn.flush()?;
 
+        // Watch the current managed clients before the first render so
+        // urgency and desktop changes arrive without polling.
+        if let Err(err) = self.sync_client_watch() {
+            tracing::debug!(%err, "initial client watch failed; using root events only");
+        }
+
         // Initial render
         self.update_modules()?;
         self.renderer.render(&self.module_outputs)?;
@@ -442,14 +475,15 @@ impl Bar {
             }
 
             // Update modules that follow the bar's global cadence. Modules
-            // with a dedicated cadence are handled independently below.
-            if last_update.elapsed() >= update_interval {
+            // with a dedicated cadence or event-driven modules are handled
+            // independently below.
+            if self.has_global_refresh && last_update.elapsed() >= update_interval {
                 needs_render |= self.update_global_modules()?;
                 last_update = Instant::now();
             }
 
             // Update modules with a dedicated cadence, such as the battery's
-            // sub-250-ms charge/charging-state check.
+            // 200 ms fallback or the clock's wall-clock-aligned deadline.
             needs_render |= self.update_scheduled_modules()?;
 
             if needs_render {
@@ -459,7 +493,14 @@ impl Bar {
 
             let next_update = self.next_update_deadline(last_update, update_interval);
             #[cfg(unix)]
-            self.wait_for_update(next_update, self.shutdown_wakeup.as_ref())?;
+            {
+                let ready_modules =
+                    self.wait_for_update(next_update, self.shutdown_wakeup.as_ref())?;
+                if self.handle_module_poll_events(&ready_modules)? {
+                    self.renderer.render(&self.module_outputs)?;
+                    self.conn.flush()?;
+                }
+            }
             #[cfg(not(unix))]
             self.wait_for_update_fallback(next_update);
         }
@@ -642,15 +683,33 @@ impl Bar {
                 // Could handle button clicks on modules here.
                 Ok(false)
             }
-            Event::PropertyNotify(ev)
-                if ev.window == self.root
-                    && ev.atom == self.current_desktop_atom
-                    && ev.state == Property::NEW_VALUE =>
-            {
-                // The WM changed the active workspace. Refresh only the
-                // workspace module immediately; independently scheduled
-                // modules keep their own cadence.
-                self.update_named_module("workspaces")
+            Event::PropertyNotify(ev) if ev.state == Property::NEW_VALUE => {
+                if ev.window == self.root {
+                    if ev.atom == self.net_client_list_atom {
+                        if let Err(err) = self.sync_client_watch() {
+                            tracing::debug!(%err, "client watch update failed");
+                        }
+                    }
+                    if ev.atom == self.current_desktop_atom
+                        || ev.atom == self.net_number_of_desktops_atom
+                        || ev.atom == self.net_client_list_atom
+                    {
+                        // The WM changed the active workspace or the managed
+                        // client set. Refresh only the workspace module
+                        // immediately; independently scheduled modules keep
+                        // their own cadence.
+                        return self.update_named_module("workspaces");
+                    }
+                    Ok(false)
+                } else if self.watched_clients.contains(&ev.window)
+                    && (ev.atom == self.net_wm_desktop_atom || ev.atom == self.net_wm_state_atom)
+                {
+                    // A managed window moved between workspaces or changed
+                    // its urgency hint.
+                    self.update_named_module("workspaces")
+                } else {
+                    Ok(false)
+                }
             }
             Event::RandrScreenChangeNotify(ev) if ev.root == self.root => {
                 self.refresh_geometry()?;
@@ -674,6 +733,59 @@ impl Bar {
         }
         outputs.insert(name, output);
         true
+    }
+
+    /// Subscribe to `_NET_WM_STATE` and `_NET_WM_DESKTOP` changes of every
+    /// managed client currently published in `_NET_CLIENT_LIST`.
+    ///
+    /// Without this, urgency or a cross-workspace move of a non-focused window
+    /// would only be noticed by periodic polling. Existing windows keep their
+    /// selection; vanished windows leave the watch set and their server-side
+    /// selection is cleaned up automatically when they are destroyed.
+    fn sync_client_watch(&mut self) -> Result<()> {
+        if self.net_client_list_atom == 0 {
+            return Ok(());
+        }
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.root,
+                self.net_client_list_atom,
+                AtomEnum::WINDOW,
+                0,
+                65_536,
+            )?
+            .reply()?;
+        let clients: HashSet<Window> = if reply.format == 32 {
+            reply
+                .value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_ne_bytes(*bytes))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        for &window in clients.difference(&self.watched_clients) {
+            match self.conn.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            ) {
+                Ok(cookie) => {
+                    if let Err(err) = cookie.check() {
+                        tracing::debug!(window, %err, "could not watch client properties");
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(window, %err, "could not watch client properties");
+                }
+            }
+        }
+        self.watched_clients = clients;
+        Ok(())
     }
 
     /// Update all modules and collect their outputs.
@@ -715,7 +827,7 @@ impl Bar {
         let mut changed = false;
 
         for module in &mut self.modules {
-            if module.refresh_interval().is_some() {
+            if module.event_driven() || module.refresh_interval().is_some() {
                 continue;
             }
             let name = module.name().to_string();
@@ -747,9 +859,12 @@ impl Bar {
         let mut updated = false;
 
         for module in &mut self.modules {
-            let Some(interval) = module.refresh_interval() else {
+            if module.event_driven() {
                 continue;
-            };
+            }
+            if module.refresh_interval().is_none() {
+                continue;
+            }
             let name = module.name().to_string();
             let deadline = self.module_next_updates.get(&name).copied().unwrap_or(now);
             if now < deadline {
@@ -774,15 +889,55 @@ impl Bar {
             // update overran a whole interval, fall back to a fresh deadline;
             // no scheduler can preserve a missed cadence in that case.
             let finished = Instant::now();
-            let anchored = deadline.checked_add(interval);
-            let next = match anchored {
-                Some(next) if next > finished => next,
-                _ => finished.checked_add(interval).unwrap_or(finished),
-            };
+            let next = module
+                .next_refresh(deadline)
+                .filter(|next| *next > finished)
+                .or_else(|| module.next_refresh(finished))
+                .unwrap_or(finished);
             self.module_next_updates.insert(name, next);
         }
 
         Ok(updated)
+    }
+
+    /// Update modules whose poll descriptor became readable.
+    ///
+    /// Returns whether at least one output changed and needs a redraw.
+    #[cfg(unix)]
+    fn handle_module_poll_events(&mut self, ready_indices: &[usize]) -> Result<bool> {
+        let mut changed = false;
+        for &index in ready_indices {
+            let Some(module) = self.modules.get_mut(index) else {
+                continue;
+            };
+            if !module.on_poll_ready() {
+                continue;
+            }
+            let name = module.name().to_string();
+            let ctx = ModuleContext {
+                conn: &self.conn,
+                root: self.root,
+                screen_num: self.screen_num,
+            };
+            let output = match module.update(&ctx) {
+                Ok(output) => output,
+                Err(e) => {
+                    tracing::warn!("Module {name} update failed: {e}");
+                    ModuleOutput {
+                        text: format!("⚠ {name}"),
+                        ..Default::default()
+                    }
+                }
+            };
+            changed |= Self::store_module_output(&mut self.module_outputs, name.clone(), output);
+            if !module.event_driven()
+                && module.refresh_interval().is_some()
+                && let Some(deadline) = module.next_refresh(Instant::now())
+            {
+                self.module_next_updates.insert(name, deadline);
+            }
+        }
+        Ok(changed)
     }
 
     /// Return the earliest global or module-specific refresh deadline.
@@ -791,33 +946,48 @@ impl Bar {
         last_global_update: Instant,
         global_interval: Duration,
     ) -> Option<Instant> {
-        last_global_update
-            .checked_add(global_interval)
+        let global = self
+            .has_global_refresh
+            .then(|| last_global_update.checked_add(global_interval))
+            .flatten();
+        global
             .into_iter()
             .chain(self.module_next_updates.values().copied())
             .min()
     }
 
-    /// Wait for X11/shutdown readiness or the earliest refresh deadline.
+    /// Wait for X11/shutdown/module readiness or the earliest refresh deadline.
+    ///
+    /// Returns the indices of modules whose poll descriptor became readable.
     #[cfg(unix)]
     fn wait_for_update(
         &self,
         deadline: Option<Instant>,
         wakeup: Option<&UnixStream>,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
         let wakeup_fd = wakeup.map_or(-1, AsRawFd::as_raw_fd);
-        let mut fds = [
-            libc::pollfd {
-                fd: self.conn.stream().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wakeup_fd,
-                events: if wakeup_fd < 0 { 0 } else { libc::POLLIN },
-                revents: 0,
-            },
-        ];
+        let mut fds = Vec::with_capacity(2 + self.modules.len());
+        fds.push(libc::pollfd {
+            fd: self.conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        fds.push(libc::pollfd {
+            fd: wakeup_fd,
+            events: if wakeup_fd < 0 { 0 } else { libc::POLLIN },
+            revents: 0,
+        });
+        let mut module_fds = Vec::new();
+        for (index, module) in self.modules.iter().enumerate() {
+            if let Some(fd) = module.poll_fd() {
+                module_fds.push(index);
+                fds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
 
         loop {
             for fd in &mut fds {
@@ -835,9 +1005,9 @@ impl Bar {
                     timeout.min(SHUTDOWN_FALLBACK_MS)
                 };
             }
-            // SAFETY: `fds` is a live, exclusively borrowed array for the whole
-            // call, its length is exact, and none of the file descriptors are
-            // closed while poll borrows them.
+            // SAFETY: `fds` is a live, exclusively borrowed buffer for the
+            // whole call, its length is exact, and none of the file
+            // descriptors are closed while poll borrows them.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if ready < 0 {
                 let error = std::io::Error::last_os_error();
@@ -847,7 +1017,7 @@ impl Bar {
                 return Err(error).context("wait for bar X11 events");
             }
             if ready == 0 {
-                return Ok(());
+                return Ok(Vec::new());
             }
 
             let x11_errors = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
@@ -862,14 +1032,21 @@ impl Bar {
                     .running
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
-                return Ok(());
+                return Ok(Vec::new());
             }
             if fds[1].revents & libc::POLLIN != 0
                 && let Some(wakeup) = wakeup
             {
                 Self::drain_wakeup(wakeup)?;
             }
-            return Ok(());
+            let mut ready_modules = Vec::new();
+            for (slot, &module_index) in module_fds.iter().enumerate() {
+                let revents = fds[slot + 2].revents;
+                if revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                    ready_modules.push(module_index);
+                }
+            }
+            return Ok(ready_modules);
         }
     }
 

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use toml::Value;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
@@ -48,6 +48,44 @@ pub trait Module: Send + Sync {
     /// other module poll at the same rate.
     fn refresh_interval(&self) -> Option<Duration> {
         None
+    }
+
+    /// Whether the module is refreshed entirely by external events.
+    ///
+    /// Event-driven modules are never woken by the periodic scheduler; the
+    /// bar updates them only for the events they subscribe to or their poll
+    /// descriptor.
+    fn event_driven(&self) -> bool {
+        false
+    }
+
+    /// Compute the next deadline for a module with its own cadence.
+    ///
+    /// `anchor` is the previous deadline (or the current time on the first
+    /// schedule), so recurring modules do not drift by their update duration.
+    /// Modules can override this to align with wall-clock boundaries.
+    fn next_refresh(&self, anchor: Instant) -> Option<Instant> {
+        self.refresh_interval()
+            .and_then(|interval| anchor.checked_add(interval))
+    }
+
+    /// Optional descriptor that wakes the bar when the module's state changes.
+    ///
+    /// The bar includes every returned descriptor in its blocking `poll()`.
+    /// When it becomes readable, [`Module::on_poll_ready`] drains it and
+    /// decides whether the module needs an immediate update.
+    #[cfg(unix)]
+    fn poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    /// Drain a readable [`Module::poll_fd`] and report whether to update now.
+    ///
+    /// Implementations must consume all pending input so the next `poll()`
+    /// can block again; returning `false` ignores irrelevant notifications.
+    #[cfg(unix)]
+    fn on_poll_ready(&mut self) -> bool {
+        false
     }
 
     /// Get module-specific configuration.

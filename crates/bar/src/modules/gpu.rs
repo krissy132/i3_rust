@@ -9,6 +9,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use toml::Value;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -81,6 +82,11 @@ impl Module for GpuModule {
     fn config(&self) -> &HashMap<String, Value> {
         static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(HashMap::new)
+    }
+
+    /// GPU load is expensive to read and changes no faster than CPU load.
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5))
     }
 }
 

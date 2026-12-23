@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use toml::Value;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -13,7 +13,6 @@ use crate::modules::{Module, ModuleContext, ModuleOutput};
 pub struct ClockModule {
     format: String,
     show_seconds: bool,
-    last_update: u64,
 }
 
 impl ClockModule {
@@ -32,7 +31,6 @@ impl ClockModule {
         Self {
             format,
             show_seconds,
-            last_update: 0,
         }
     }
 
@@ -68,20 +66,30 @@ impl Module for ClockModule {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
-        // Only update once per second if showing seconds, otherwise once per minute
-        let min_interval = if self.show_seconds { 1 } else { 60 };
-        if now.saturating_sub(self.last_update) < min_interval {
-            // Return cached output (but we don't cache, so just format anyway)
-        }
-        self.last_update = now;
-
         let text = self.format_timestamp(now)?;
 
         Ok(ModuleOutput {
             text,
             ..Default::default()
         })
+    }
+
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(if self.show_seconds { 1 } else { 60 }))
+    }
+
+    /// Wake just after the next visible second/minute boundary instead of
+    /// formatting once per second and discarding unchanged output.
+    ///
+    /// The deadline is derived from the wall clock rather than the previous
+    /// deadline, so a late update never shifts the clock boundary forward.
+    fn next_refresh(&self, _anchor: Instant) -> Option<Instant> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let period_ms = if self.show_seconds { 1_000 } else { 60_000 };
+        let remainder = now.as_millis() % period_ms;
+        let until_boundary = period_ms - remainder + 1;
+        let delay = Duration::from_millis(u64::try_from(until_boundary).ok()?);
+        Instant::now().checked_add(delay)
     }
 
     fn config(&self) -> &HashMap<String, Value> {

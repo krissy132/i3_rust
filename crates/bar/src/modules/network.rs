@@ -10,6 +10,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use toml::Value;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -124,6 +125,13 @@ impl Module for NetworkModule {
     fn config(&self) -> &HashMap<String, Value> {
         static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(HashMap::new)
+    }
+
+    /// Interface operational state changes rarely. Five seconds is a good
+    /// trade-off between noticing a link up/down and not polling sysfs every
+    /// global tick.
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5))
     }
 }
 

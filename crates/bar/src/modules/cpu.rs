@@ -10,6 +10,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use toml::Value;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -105,6 +106,13 @@ impl Module for CpuModule {
     fn config(&self) -> &HashMap<String, Value> {
         static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(HashMap::new)
+    }
+
+    /// CPU load changes slower than the bar's global tick. Refreshing every
+    /// two seconds keeps the display current without waking the CPU once per
+    /// second just to re-read `/proc/stat`.
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(2))
     }
 }
 

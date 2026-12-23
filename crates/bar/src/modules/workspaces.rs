@@ -3,25 +3,57 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use toml::Value;
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, GetPropertyReply, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
 
-fn intern_atom(ctx: &ModuleContext<'_>, name: &[u8]) -> Result<u32> {
-    Ok(ctx.conn.intern_atom(true, name)?.reply()?.atom)
+/// EWMH atoms used by the workspaces module.
+///
+/// Atoms are server-global and never change, so they are interned once on the
+/// first update instead of issuing six blocking roundtrips on every tick.
+#[derive(Clone, Copy)]
+struct WorkspaceAtoms {
+    current_desktop: u32,
+    number_of_desktops: u32,
+    client_list: u32,
+    wm_desktop: u32,
+    wm_state: u32,
+    demands_attention: u32,
 }
 
-fn read_cardinal(conn: &RustConnection, window: Window, property: u32) -> Option<u32> {
-    if property == 0 {
-        return None;
+fn intern_atoms(ctx: &ModuleContext<'_>) -> Result<WorkspaceAtoms> {
+    let names: [&[u8]; 6] = [
+        b"_NET_CURRENT_DESKTOP",
+        b"_NET_NUMBER_OF_DESKTOPS",
+        b"_NET_CLIENT_LIST",
+        b"_NET_WM_DESKTOP",
+        b"_NET_WM_STATE",
+        b"_NET_WM_STATE_DEMANDS_ATTENTION",
+    ];
+    let mut cookies = Vec::with_capacity(names.len());
+    for name in names {
+        // Create the atom if it does not exist yet: a WM may publish
+        // `_NET_WM_STATE_DEMANDS_ATTENTION` only after the bar started, and a
+        // cached zero atom would otherwise disable urgency permanently.
+        cookies.push(ctx.conn.intern_atom(false, name)?);
     }
-    let reply = conn
-        .get_property(false, window, property, AtomEnum::CARDINAL, 0, 1)
-        .ok()?
-        .reply()
-        .ok()?;
+    let mut atoms = [0u32; 6];
+    for (slot, cookie) in atoms.iter_mut().zip(cookies) {
+        *slot = cookie.reply()?.atom;
+    }
+    Ok(WorkspaceAtoms {
+        current_desktop: atoms[0],
+        number_of_desktops: atoms[1],
+        client_list: atoms[2],
+        wm_desktop: atoms[3],
+        wm_state: atoms[4],
+        demands_attention: atoms[5],
+    })
+}
+
+fn read_cardinal_reply(reply: Option<GetPropertyReply>) -> Option<u32> {
+    let reply = reply?;
     if reply.format != 32 {
         return None;
     }
@@ -29,14 +61,8 @@ fn read_cardinal(conn: &RustConnection, window: Window, property: u32) -> Option
     Some(u32::from_ne_bytes(bytes.try_into().ok()?))
 }
 
-fn read_window_list(conn: &RustConnection, root: Window, property: u32) -> Vec<Window> {
-    if property == 0 {
-        return Vec::new();
-    }
-    let Ok(cookie) = conn.get_property(false, root, property, AtomEnum::WINDOW, 0, 65_536) else {
-        return Vec::new();
-    };
-    let Ok(reply) = cookie.reply() else {
+fn parse_window_list_reply(reply: Option<GetPropertyReply>) -> Vec<Window> {
+    let Some(reply) = reply else {
         return Vec::new();
     };
     if reply.format != 32 {
@@ -51,28 +77,6 @@ fn read_window_list(conn: &RustConnection, root: Window, property: u32) -> Vec<W
         .collect()
 }
 
-fn window_has_state(
-    conn: &RustConnection,
-    window: Window,
-    state_property: u32,
-    state: u32,
-) -> bool {
-    let Ok(cookie) = conn.get_property(false, window, state_property, AtomEnum::ATOM, 0, 1_024)
-    else {
-        return false;
-    };
-    let Ok(reply) = cookie.reply() else {
-        return false;
-    };
-    reply.format == 32
-        && reply
-            .value
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|bytes| u32::from_ne_bytes(*bytes) == state)
-}
-
 /// Workspaces module displaying workspace numbers and status.
 pub struct WorkspacesModule {
     show_empty: bool,
@@ -81,6 +85,7 @@ pub struct WorkspacesModule {
     format_inactive: String,
     format_urgent: String,
     format_empty: String,
+    atoms: Option<WorkspaceAtoms>,
 }
 
 impl WorkspacesModule {
@@ -127,37 +132,103 @@ impl WorkspacesModule {
             format_inactive,
             format_urgent,
             format_empty,
+            atoms: None,
         }
     }
 
+    fn atoms(&mut self, ctx: &ModuleContext<'_>) -> Result<WorkspaceAtoms> {
+        if let Some(atoms) = self.atoms {
+            return Ok(atoms);
+        }
+        let atoms = intern_atoms(ctx)?;
+        self.atoms = Some(atoms);
+        Ok(atoms)
+    }
+
     /// Get workspace info from EWMH atoms.
-    fn get_workspace_info(&self, ctx: &ModuleContext) -> Result<(u32, Vec<u32>, Vec<u32>)> {
-        let net_current_desktop = intern_atom(ctx, b"_NET_CURRENT_DESKTOP")?;
-        let current_desktop = read_cardinal(ctx.conn, ctx.root, net_current_desktop)
-            .filter(|desktop| *desktop != u32::MAX)
-            .map(|desktop| desktop + 1)
-            .unwrap_or(1);
+    ///
+    /// All root-property requests and all per-client requests are pipelined
+    /// before their replies are awaited, so one update needs at most two
+    /// blocking X roundtrips regardless of the number of managed windows.
+    fn get_workspace_info(&mut self, ctx: &ModuleContext) -> Result<(u32, Vec<u32>, Vec<u32>)> {
+        let atoms = self.atoms(ctx)?;
 
-        let net_number_of_desktops = intern_atom(ctx, b"_NET_NUMBER_OF_DESKTOPS")?;
-        let num_desktops = read_cardinal(ctx.conn, ctx.root, net_number_of_desktops)
-            .unwrap_or(1)
-            .max(1);
+        let current_desktop_cookie = ctx
+            .conn
+            .get_property(
+                false,
+                ctx.root,
+                atoms.current_desktop,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok();
+        let number_of_desktops_cookie = ctx
+            .conn
+            .get_property(
+                false,
+                ctx.root,
+                atoms.number_of_desktops,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok();
+        let client_list_cookie = ctx
+            .conn
+            .get_property(
+                false,
+                ctx.root,
+                atoms.client_list,
+                AtomEnum::WINDOW,
+                0,
+                65_536,
+            )
+            .ok();
 
-        let net_client_list = intern_atom(ctx, b"_NET_CLIENT_LIST")?;
-        let clients = read_window_list(ctx.conn, ctx.root, net_client_list);
-
-        let net_wm_desktop = intern_atom(ctx, b"_NET_WM_DESKTOP")?;
-        let net_wm_state = intern_atom(ctx, b"_NET_WM_STATE")?;
-        let net_wm_state_demands_attention = intern_atom(ctx, b"_NET_WM_STATE_DEMANDS_ATTENTION")?;
+        let current_desktop =
+            read_cardinal_reply(current_desktop_cookie.and_then(|c| c.reply().ok()))
+                .filter(|desktop| *desktop != u32::MAX)
+                .map(|desktop| desktop + 1)
+                .unwrap_or(1);
+        let num_desktops =
+            read_cardinal_reply(number_of_desktops_cookie.and_then(|c| c.reply().ok()))
+                .unwrap_or(1)
+                .max(1);
+        let clients = parse_window_list_reply(client_list_cookie.and_then(|c| c.reply().ok()));
 
         let mut workspaces_with_windows = Vec::new();
         let mut urgent_workspaces = Vec::new();
 
+        if atoms.wm_desktop == 0 {
+            return Ok((current_desktop, workspaces_with_windows, urgent_workspaces));
+        }
+
         // Only windows published in _NET_CLIENT_LIST are managed by the WM.
         // Root children that the WM does not manage must not make a workspace
-        // appear occupied.
+        // appear occupied. Issue every client query before awaiting any reply.
+        let mut client_queries = Vec::with_capacity(clients.len());
+        let urgent_enabled =
+            self.show_urgent && atoms.wm_state != 0 && atoms.demands_attention != 0;
         for window in clients {
-            let Some(desktop) = read_cardinal(ctx.conn, window, net_wm_desktop) else {
+            let desktop = ctx
+                .conn
+                .get_property(false, window, atoms.wm_desktop, AtomEnum::CARDINAL, 0, 1)
+                .ok();
+            let state = if urgent_enabled {
+                ctx.conn
+                    .get_property(false, window, atoms.wm_state, AtomEnum::ATOM, 0, 1_024)
+                    .ok()
+            } else {
+                None
+            };
+            client_queries.push((window, desktop, state));
+        }
+
+        for (_window, desktop_cookie, state_cookie) in client_queries {
+            let Some(desktop) = read_cardinal_reply(desktop_cookie.and_then(|c| c.reply().ok()))
+            else {
                 continue;
             };
             if desktop == u32::MAX || desktop >= num_desktops {
@@ -168,15 +239,18 @@ impl WorkspacesModule {
                 workspaces_with_windows.push(workspace);
             }
 
-            if self.show_urgent
-                && net_wm_state != 0
-                && net_wm_state_demands_attention != 0
-                && window_has_state(
-                    ctx.conn,
-                    window,
-                    net_wm_state,
-                    net_wm_state_demands_attention,
-                )
+            if urgent_enabled
+                && state_cookie
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|reply| {
+                        reply.format == 32
+                            && reply
+                                .value
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|bytes| u32::from_ne_bytes(*bytes) == atoms.demands_attention)
+                    })
                 && !urgent_workspaces.contains(&workspace)
             {
                 urgent_workspaces.push(workspace);
@@ -193,6 +267,10 @@ impl WorkspacesModule {
 impl Module for WorkspacesModule {
     fn name(&self) -> &str {
         "workspaces"
+    }
+
+    fn event_driven(&self) -> bool {
+        true
     }
 
     fn update(&mut self, ctx: &ModuleContext) -> Result<ModuleOutput> {

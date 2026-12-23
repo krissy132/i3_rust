@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::registry::{LegacyWorkspaceSnapshot, WindowBaseState, WindowEntry, WorkspaceSnapshot};
 use i3neu_wm_core::{
@@ -446,6 +447,12 @@ pub fn resolve_state_path(explicit: Option<&Path>) -> Option<PathBuf> {
 ///
 /// Supports migration from version 1 → 2 → 3 → 4.
 pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
+    let bytes = read_state_bytes(path)?;
+    decode_state_bytes(path, &bytes)
+}
+
+/// Read a state file once, enforcing the size limit before and while reading.
+fn read_state_bytes(path: &Path) -> Result<Vec<u8>, StateError> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -490,12 +497,16 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
             limit: MAX_STATE_BYTES,
         });
     }
+    Ok(bytes)
+}
 
+/// Decode and validate already-read state bytes, migrating older formats.
+fn decode_state_bytes(path: &Path, bytes: &[u8]) -> Result<PersistedStateV4, StateError> {
     // Try the current format first. A syntactically valid v4 document with an
     // invalid or unsupported version is rejected immediately; it is never
     // reinterpreted as an older format. Keep the decode error around so the
     // final diagnostic never has to unwrap a successfully decoded value.
-    let v4_error = match serde_json::from_slice::<PersistedStateV4>(&bytes) {
+    let v4_error = match serde_json::from_slice::<PersistedStateV4>(bytes) {
         Ok(state) => {
             validate_state_v4(&state)?;
             return Ok(state);
@@ -504,7 +515,7 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
     };
 
     // Version 3: migrate the binary tree to the n-ary container schema.
-    let v3_result = serde_json::from_slice::<PersistedStateV3>(&bytes);
+    let v3_result = serde_json::from_slice::<PersistedStateV3>(bytes);
     if let Ok(v3) = v3_result {
         if v3.version != 3 {
             return Err(StateError::UnsupportedVersion {
@@ -519,7 +530,7 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
     }
 
     // Version 2: v2 -> v3 -> v4.
-    let v2_result = serde_json::from_slice::<PersistedStateV2>(&bytes);
+    let v2_result = serde_json::from_slice::<PersistedStateV2>(bytes);
     if let Ok(v2) = v2_result {
         if v2.version != 2 {
             return Err(StateError::UnsupportedVersion {
@@ -535,7 +546,7 @@ pub fn load_state(path: &Path) -> Result<PersistedStateV4, StateError> {
     }
 
     // Version 1: v1 -> v2 -> v3 -> v4.
-    let v1_result = serde_json::from_slice::<PersistedStateV1>(&bytes);
+    let v1_result = serde_json::from_slice::<PersistedStateV1>(bytes);
     if let Ok(v1) = v1_result {
         if v1.version != 1 {
             return Err(StateError::UnsupportedVersion {
@@ -1092,29 +1103,86 @@ fn prepare_backups(path: &Path) -> Result<(), StateError> {
     if !path.exists() {
         return Ok(());
     }
-    if let Err(err) = load_state(path) {
+    // Read and validate the previous file once. Both its raw format version
+    // and its decoded validity come from the same bytes, so refreshing the
+    // backup does not parse the JSON twice per write.
+    let bytes = match read_state_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "previous state is not valid; backups left untouched");
+            return Ok(());
+        }
+    };
+    if let Err(err) = decode_state_bytes(path, &bytes) {
         tracing::warn!(path = %path.display(), %err, "previous state is not valid; backups left untouched");
         return Ok(());
     }
 
     let pre_migration = pre_migration_state_path(path);
-    if raw_state_version(path) == Some(STATE_VERSION) {
+    if raw_state_version_from_bytes(&bytes) == Some(STATE_VERSION) {
         // The existing file is already v4: this is not the migration write.
     } else if !pre_migration.exists() {
+        // Keep the immutable pre-migration backup as an independent copy: the
+        // rolling backup is hard-linked to the old inode below, and an
+        // in-place edit of either backup must not alter the other.
         copy_file_atomic(path, &pre_migration)?;
         tracing::info!(path = %pre_migration.display(), "created immutable pre-migration state backup");
     }
 
     let backup = backup_state_path(path);
-    copy_file_atomic(path, &backup)?;
+    // Hard-link the previous main file into place. The main file is replaced
+    // by rename, never edited in place, so this is a complete snapshot of the
+    // old inode without copying data or an extra fsync. Filesystems without
+    // hard links fall back to an atomic copy.
+    link_or_copy_file_atomic(path, &backup)?;
     Ok(())
 }
 
-/// Read just the format marker of an existing file without interpreting it.
-fn raw_state_version(path: &Path) -> Option<u32> {
-    let bytes = std::fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("version")?.as_u64()?.try_into().ok()
+/// Read the format marker from already-loaded bytes without full decoding.
+fn raw_state_version_from_bytes(bytes: &[u8]) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct VersionMarker {
+        version: u32,
+    }
+    serde_json::from_slice::<VersionMarker>(bytes)
+        .ok()
+        .map(|marker| marker.version)
+}
+
+/// Publish `source` at `destination` via a hard link when possible, falling
+/// back to an atomic copy on filesystems that do not support hard links.
+fn link_or_copy_file_atomic(source: &Path, destination: &Path) -> Result<(), StateError> {
+    #[cfg(unix)]
+    {
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| StateError::InvalidPath(destination.to_path_buf()))?;
+        let file_name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| StateError::InvalidPath(destination.to_path_buf()))?;
+        static LINK_COUNTER: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..16 {
+            let n = LINK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".{file_name}.link-{}-{n}", std::process::id()));
+            match std::fs::hard_link(source, &temp) {
+                Ok(()) => {
+                    if let Err(source) = std::fs::rename(&temp, destination) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(StateError::Io {
+                            path: destination.to_path_buf(),
+                            source,
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    copy_file_atomic(source, destination)
 }
 
 /// Copy a file through a private temporary file and an atomic rename.
@@ -1264,18 +1332,27 @@ impl Drop for Persister {
     }
 }
 
+/// Short coalescing window for bursts of layout changes.
+///
+/// Moving or resizing a window emits several state changes within a few
+/// milliseconds. Waiting briefly before writing lets the latest-wins slot
+/// absorb the burst into one file write, while the Drop path flushes
+/// immediately and tests only see a few tens of milliseconds of extra latency.
+const WRITE_DEBOUNCE: Duration = Duration::from_millis(25);
+
 fn writer_loop(path: PathBuf, shared: Arc<(Mutex<Channel>, Condvar)>) {
     let (lock, cvar) = &*shared;
     let mut reported_error = false;
+    let mut last_written: Option<PersistedStateV4> = None;
     loop {
-        let state = {
+        let mut state = {
             let mut channel = match lock.lock() {
                 Ok(channel) => channel,
                 Err(poisoned) => poisoned.into_inner(),
             };
             loop {
                 if let Some(state) = channel.latest.take() {
-                    break Some(state);
+                    break state;
                 }
                 if channel.stop {
                     return;
@@ -1286,12 +1363,43 @@ fn writer_loop(path: PathBuf, shared: Arc<(Mutex<Channel>, Condvar)>) {
                 };
             }
         };
-        let Some(state) = state else {
-            return;
-        };
+
+        // Coalesce a burst of requests into one write. The deadline is not
+        // extended by newer requests, so continuous activity still writes at a
+        // bounded rate; Drop sets `stop` to flush the newest state at once.
+        let deadline = Instant::now() + WRITE_DEBOUNCE;
+        {
+            let mut channel = match lock.lock() {
+                Ok(channel) => channel,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                if let Some(newer) = channel.latest.take() {
+                    state = newer;
+                }
+                let now = Instant::now();
+                if channel.stop || now >= deadline {
+                    break;
+                }
+                channel = match cvar.wait_timeout(channel, deadline.saturating_duration_since(now))
+                {
+                    Ok((channel, _)) => channel,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        }
+
+        // Identical consecutive states (for example a focus update that did
+        // not alter the snapshot) do not need another temp file, fsync and
+        // backup rotation.
+        if last_written.as_ref() == Some(&state) {
+            continue;
+        }
+
         match write_state(&path, &state) {
             Ok(()) => {
                 reported_error = false;
+                last_written = Some(state);
                 tracing::debug!(path = %path.display(), "window state persisted");
             }
             Err(err) => {

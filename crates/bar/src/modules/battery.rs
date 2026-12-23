@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
 
-/// Battery state is checked at most every 200 milliseconds.
+/// Battery state is checked at most every 200 milliseconds when no kernel
+/// event source is available.
 ///
 /// This is deliberately independent of the bar's global interval: the clock
 /// and workspace labels do not need quarter-second polling, while a charge or
 /// charging-state transition does. The 50 ms margin below the 250 ms
-/// detection bound leaves room for the bar loop's scheduling jitter.
+/// detection bound leaves room for the bar loop's scheduling jitter. On Linux
+/// the module instead listens to `power_supply` kernel uevents, so an idle
+/// laptop does not wake up five times per second.
 pub const BATTERY_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Battery module displaying charge level and status.
@@ -26,6 +29,114 @@ pub struct BatteryModule {
     /// Discovered batteries and their stable full-capacity values. Discovery
     /// happens once, not on every 200 ms dynamic-state refresh.
     batteries: OnceLock<Vec<CachedBattery>>,
+    /// Linux kernel uevent socket for event-driven battery refreshes.
+    #[cfg(target_os = "linux")]
+    power_uevent: Option<UeventListener>,
+}
+
+#[cfg(target_os = "linux")]
+struct UeventListener {
+    fd: std::os::fd::RawFd,
+}
+
+#[cfg(target_os = "linux")]
+impl UeventListener {
+    /// Subscribe to kernel uevents for power-supply changes.
+    ///
+    /// Binding can fail in restricted containers or on non-Linux systems; the
+    /// caller then keeps the 200 ms fallback cadence.
+    fn open() -> Option<Self> {
+        // SAFETY: `socket` only takes scalar arguments and returns a fresh
+        // descriptor or -1; no pointers are passed.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `sockaddr_nl` is plain-old-data; zeroing it is a valid
+        // initial state before filling the family and group mask.
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as u16;
+        address.nl_groups = 1;
+        // SAFETY: `address` is initialized and the size matches the struct the
+        // kernel expects for `sockaddr_nl`.
+        let result = unsafe {
+            libc::bind(
+                fd,
+                &address as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if result < 0 {
+            // SAFETY: `fd` was created above and is owned exclusively here.
+            unsafe {
+                libc::close(fd);
+            }
+            return None;
+        }
+        Some(Self { fd })
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        self.fd
+    }
+
+    /// Consume all queued uevents and report whether any concerned a
+    /// power-supply device.
+    fn drain_power_events(&self) -> bool {
+        let mut saw_power = false;
+        let mut buffer = [0u8; 4096];
+        loop {
+            // SAFETY: `buffer` is writable for its full length and `self.fd`
+            // is an open non-blocking socket owned by this listener.
+            let received = unsafe {
+                libc::recv(
+                    self.fd,
+                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                    buffer.len(),
+                    0,
+                )
+            };
+            if received > 0 {
+                let message = &buffer[..received as usize];
+                if message
+                    .windows(b"power_supply".len())
+                    .any(|window| window == b"power_supply")
+                {
+                    saw_power = true;
+                }
+                continue;
+            }
+            if received == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // EAGAIN/EWOULDBLOCK means the non-blocking queue is empty;
+                // every other error also leaves the socket unusable for this
+                // wakeup, so stop draining instead of spinning.
+                _ => break,
+            }
+        }
+        saw_power
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UeventListener {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor was returned by `socket` and is owned
+        // exclusively by this listener.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
 }
 
 struct CachedBattery {
@@ -62,6 +173,21 @@ impl BatteryModule {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
+        #[cfg(target_os = "linux")]
+        let power_uevent = if bat_path.is_none() {
+            let listener = UeventListener::open();
+            if listener.is_none() {
+                tracing::debug!(
+                    "battery uevent listener unavailable; falling back to 200 ms polling"
+                );
+            }
+            listener
+        } else {
+            // Custom fixtures and explicitly configured paths may not be
+            // backed by kernel uevents; keep the proven 200 ms cadence.
+            None
+        };
+
         Self {
             show_percentage,
             show_icon,
@@ -69,6 +195,8 @@ impl BatteryModule {
             critical_threshold,
             bat_path,
             batteries: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            power_uevent,
         }
     }
 
@@ -233,7 +361,34 @@ impl Module for BatteryModule {
     }
 
     fn refresh_interval(&self) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        if self.power_uevent.is_some() {
+            return None;
+        }
         Some(BATTERY_REFRESH_INTERVAL)
+    }
+
+    fn event_driven(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.power_uevent.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn poll_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.power_uevent.as_ref().map(UeventListener::fd)
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    fn on_poll_ready(&mut self) -> bool {
+        self.power_uevent
+            .as_ref()
+            .is_some_and(UeventListener::drain_power_events)
     }
 
     fn update(&mut self, _ctx: &ModuleContext) -> Result<ModuleOutput> {

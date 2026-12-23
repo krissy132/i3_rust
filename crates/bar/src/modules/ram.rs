@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use toml::Value;
 
 use crate::modules::{Module, ModuleContext, ModuleOutput};
@@ -96,6 +97,12 @@ impl Module for RamModule {
     fn config(&self) -> &HashMap<String, Value> {
         static EMPTY: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
         EMPTY.get_or_init(HashMap::new)
+    }
+
+    /// Available memory changes slowly. A ten-second cadence is plenty for a
+    /// status-bar label and avoids waking the system on every global tick.
+    fn refresh_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(10))
     }
 }
 
