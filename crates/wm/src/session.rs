@@ -849,12 +849,22 @@ impl WorkspaceState {
         self.focus(next_id)
     }
 
-    /// Move a window towards the given direction (swaps it with the nearest
-    /// window there). Focus follows the moved window.
+    /// Move a window towards the given direction.
+    ///
+    /// For Left and Right, the window swaps places with the nearest window in
+    /// that direction (geometric neighbour behaviour). For Up and Down, the
+    /// moved window gets its own full-width row and every other tiled window
+    /// shares a single horizontal row on the opposite side; the previous
+    /// tiling structure is normalised for this. Focus follows the moved
+    /// window.
     /// Only works for tiled windows (they are in the tree).
     pub(crate) fn move_window(&mut self, id: u32, direction: Direction) -> Result<(), CoreError> {
         let result = self.backend.move_window(WindowId(id), direction);
         if result.is_ok() {
+            // Focus follows the moved window: after the move the moved window
+            // is focused in the registry (used by apply_layout/EWMH). The
+            // layout tree already focuses it via `move_node`.
+            let _ = self.registry.set_focused(id);
             self.invalidate_layout();
             if let Some(shadow) = &mut self.shadow {
                 // Move semantics intentionally differ (legacy swaps leaves,
@@ -2498,6 +2508,69 @@ mod tests {
         let win2_rect = layout.iter().find(|(id, _)| *id == 2).map(|(_, r)| *r);
         assert_eq!(win1_rect, Some(Rect::new(500, 0, 500, 800)));
         assert_eq!(win2_rect, Some(Rect::new(0, 0, 500, 800)));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn container_move_down_ignores_floating_windows() {
+        let mut s =
+            Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        s.manage(3, "c").unwrap();
+        s.toggle_floating(2).unwrap(); // 2 is floating: not part of the tiling tree
+
+        let floating_before = s.current().unwrap().floating_geometry(2);
+
+        s.move_window(1, Direction::Down).unwrap();
+
+        // The floating window is untouched: still floating with the same
+        // geometry and not part of the tiling tree.
+        assert!(s.is_floating(2));
+        assert_eq!(s.current().unwrap().floating_geometry(2), floating_before);
+        assert!(!s.current().unwrap().contains_tiled_window(2));
+
+        // Tiled windows 1 and 3 are rearranged into rows: 1 gets the full-width
+        // bottom row, 3 keeps the top row.
+        let layout = s.layout();
+        let r1 = layout.iter().find(|(id, _)| *id == 1).map(|(_, r)| *r);
+        let r3 = layout.iter().find(|(id, _)| *id == 3).map(|(_, r)| *r);
+        assert_eq!(r1, Some(Rect::new(0, 400, 1000, 400)));
+        assert_eq!(r3, Some(Rect::new(0, 0, 1000, 400)));
+        assert_eq!(s.focused(), Some(1));
+        s.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn container_move_down_does_not_affect_other_workspaces() {
+        let mut s =
+            Session::with_engine(Rect::new(0, 0, 1000, 800), LayoutEngine::Container, false);
+        s.manage(1, "a").unwrap();
+        s.manage(2, "b").unwrap();
+        s.switch_workspace(2);
+        s.manage(3, "c").unwrap();
+        s.manage(4, "d").unwrap();
+
+        s.switch_workspace(2);
+        let ws2_before = s.layout();
+        s.switch_workspace(1);
+
+        s.move_window(1, Direction::Down).unwrap();
+        assert_eq!(s.focused(), Some(1));
+        let layout = s.layout();
+        assert_eq!(
+            layout.iter().find(|(id, _)| *id == 1).map(|(_, r)| *r),
+            Some(Rect::new(0, 400, 1000, 400))
+        );
+        assert_eq!(
+            layout.iter().find(|(id, _)| *id == 2).map(|(_, r)| *r),
+            Some(Rect::new(0, 0, 1000, 400))
+        );
+
+        // Workspace 2 is completely untouched by the move on workspace 1.
+        s.switch_workspace(2);
+        assert_eq!(s.layout(), ws2_before);
+        s.switch_workspace(1);
         s.check_invariants().unwrap();
     }
 

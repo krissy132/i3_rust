@@ -2,7 +2,7 @@
 
 use i3neu_wm_core::{
     ContainerError, ContainerTree, Direction, Layout, LayoutError, LayoutMetrics,
-    MIN_CHILD_PERCENT, NodeId, Orientation, Rect, Tree, WindowId,
+    MAX_CONTAINER_CHILDREN, MIN_CHILD_PERCENT, NodeId, Orientation, Rect, Tree, WindowId,
 };
 
 const SCREEN: Rect = Rect::new(0, 0, 1000, 800);
@@ -1000,6 +1000,329 @@ fn tabbed_layout_with_one_window_has_a_valid_decoration_and_client() {
     assert_eq!(frame.window_rect(window(1)), Some(Rect::new(2, 12, 76, 46)));
 }
 
+// ---------------------------------------------------------------------------
+// Move to row (Move Up / Move Down)
+// ---------------------------------------------------------------------------
+
+/// Build a single horizontal row containing the given windows in order.
+fn build_horizontal_row(tree: &mut ContainerTree, ids: &[WindowId]) {
+    for id in ids {
+        tree.open_window(*id, Orientation::Horizontal).unwrap();
+    }
+}
+
+#[test]
+fn move_down_puts_the_active_window_in_its_own_bottom_row() {
+    // Regression test for the original bug: several horizontally adjacent
+    // windows, Move Down for the first one previously did nothing because no
+    // geometric neighbour lay below it.
+    let mut tree = tree();
+    build_horizontal_row(&mut tree, &[window(1), window(2), window(3), window(4)]);
+    tree.focus_window(window(1)).unwrap();
+
+    tree.move_window(window(1), Direction::Down).unwrap();
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+    assert_eq!(root_model.children.len(), 2);
+
+    let leaf1 = tree.node_for_window(window(1)).unwrap();
+    let leaf2 = tree.node_for_window(window(2)).unwrap();
+    let leaf3 = tree.node_for_window(window(3)).unwrap();
+    let leaf4 = tree.node_for_window(window(4)).unwrap();
+
+    // Bottom row: the active window alone, full width.
+    assert_eq!(root_model.children[1], leaf1);
+    let active = tree.node(leaf1).unwrap();
+    assert_eq!(active.client, Some(window(1)));
+    // Top row: every other window side by side, relative order preserved.
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+    assert_eq!(horizontal.children, vec![leaf2, leaf3, leaf4]);
+
+    // The two rows split the area 50/50.
+    let shares = percentages(&tree, root);
+    assert!((shares[0] - 0.5).abs() < 1e-9);
+    assert!((shares[1] - 0.5).abs() < 1e-9);
+    let rest_shares = percentages(&tree, root_model.children[0]);
+    for share in &rest_shares {
+        assert!((*share - (1.0 / 3.0)).abs() < 1e-9);
+    }
+
+    // Focus stays on the moved window.
+    assert_eq!(tree.focused_node(), Some(leaf1));
+    assert_eq!(tree.focused_window(), Some(window(1)));
+
+    // Geometry: window 1 owns the entire bottom row, windows 2/3/4 share the
+    // entire top row horizontally.
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(0, 400, 1000, 400))
+    );
+    let top: Vec<Rect> = [window(2), window(3), window(4)]
+        .iter()
+        .map(|w| frame.window_rect(*w).unwrap())
+        .collect();
+    for r in &top {
+        assert_eq!(r.y, 0);
+        assert_eq!(r.height, 400);
+    }
+    assert_eq!(top[0].x, 0);
+    assert_eq!(top[0].x + top[0].width as i32, top[1].x);
+    assert_eq!(top[1].x + top[1].width as i32, top[2].x);
+    assert_eq!(top[2].right_edge(), SCREEN.right_edge());
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, SCREEN.area());
+    assert_eq!(
+        tree.windows(),
+        vec![window(2), window(3), window(4), window(1)]
+    );
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_up_puts_the_active_window_in_its_own_top_row() {
+    let mut tree = tree();
+    build_horizontal_row(&mut tree, &[window(1), window(2), window(3), window(4)]);
+    tree.focus_window(window(1)).unwrap();
+
+    tree.move_window(window(1), Direction::Up).unwrap();
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+
+    let leaf1 = tree.node_for_window(window(1)).unwrap();
+    // Top row: the active window alone.
+    assert_eq!(root_model.children[0], leaf1);
+    assert_eq!(tree.focused_window(), Some(window(1)));
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(0, 0, 1000, 400))
+    );
+    // Every other window shares the bottom row, side by side, in order.
+    let bottom: Vec<Rect> = [window(2), window(3), window(4)]
+        .iter()
+        .map(|w| frame.window_rect(*w).unwrap())
+        .collect();
+    for r in &bottom {
+        assert_eq!(r.y, 400);
+        assert_eq!(r.height, 400);
+    }
+    assert_eq!(bottom[0].x, 0);
+    assert_eq!(bottom[0].x + bottom[0].width as i32, bottom[1].x);
+    assert_eq!(bottom[1].x + bottom[1].width as i32, bottom[2].x);
+    assert_eq!(bottom[2].right_edge(), SCREEN.right_edge());
+    assert_eq!(
+        tree.windows(),
+        vec![window(1), window(2), window(3), window(4)]
+    );
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_moves_an_inner_window_to_the_bottom() {
+    let mut tree = tree();
+    build_horizontal_row(&mut tree, &[window(1), window(2), window(3), window(4)]);
+    tree.focus_window(window(2)).unwrap();
+
+    tree.move_window(window(2), Direction::Down).unwrap();
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(2)),
+        Some(Rect::new(0, 400, 1000, 400))
+    );
+    // The remaining windows keep their relative order: 1, 3, 4.
+    let top: Vec<Rect> = [window(1), window(3), window(4)]
+        .iter()
+        .map(|w| frame.window_rect(*w).unwrap())
+        .collect();
+    for r in &top {
+        assert_eq!(r.y, 0);
+        assert_eq!(r.height, 400);
+    }
+    assert_eq!(top[0].x, 0);
+    assert_eq!(top[0].x + top[0].width as i32, top[1].x);
+    assert_eq!(top[1].x + top[1].width as i32, top[2].x);
+    assert_eq!(top[2].right_edge(), SCREEN.right_edge());
+    assert_eq!(tree.focused_window(), Some(window(2)));
+    assert_eq!(
+        tree.windows(),
+        vec![window(1), window(3), window(4), window(2)]
+    );
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_works_for_any_number_of_windows() {
+    for count in [2u32, 3, 5, 6] {
+        let mut tree = tree();
+        let ids: Vec<WindowId> = (1..=count).map(window).collect();
+        build_horizontal_row(&mut tree, &ids);
+        tree.focus_window(window(1)).unwrap();
+
+        tree.move_window(window(1), Direction::Down).unwrap();
+
+        let frame = tree.render_screen().unwrap();
+        // Window 1 owns the entire bottom row.
+        assert_eq!(
+            frame.window_rect(window(1)),
+            Some(Rect::new(0, 400, 1000, 400))
+        );
+        // Every other window shares the top row, full height of that row.
+        for id in 2..=count {
+            let r = frame.window_rect(window(id)).unwrap();
+            assert_eq!(r.y, 0);
+            assert_eq!(r.height, 400);
+        }
+        // The top row tiles the full width exactly.
+        let top: Vec<Rect> = (2..=count)
+            .map(|id| frame.window_rect(window(id)).unwrap())
+            .collect();
+        assert_eq!(top[0].x, 0);
+        for w in top.windows(2) {
+            assert_eq!(w[0].x + w[0].width as i32, w[1].x);
+        }
+        assert_eq!(top.last().unwrap().right_edge(), SCREEN.right_edge());
+        assert_eq!(tree.focused_window(), Some(window(1)));
+        tree.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn move_up_works_for_any_number_of_windows() {
+    let mut tree = tree();
+    let ids: Vec<WindowId> = (1..=6).map(window).collect();
+    build_horizontal_row(&mut tree, &ids);
+    tree.focus_window(window(1)).unwrap();
+
+    tree.move_window(window(1), Direction::Up).unwrap();
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(0, 0, 1000, 400))
+    );
+    for id in 2..=6 {
+        let r = frame.window_rect(window(id)).unwrap();
+        assert_eq!(r.y, 400);
+        assert_eq!(r.height, 400);
+    }
+    let bottom: Vec<Rect> = (2..=6)
+        .map(|id| frame.window_rect(window(id)).unwrap())
+        .collect();
+    assert_eq!(bottom[0].x, 0);
+    for w in bottom.windows(2) {
+        assert_eq!(w[0].x + w[0].width as i32, w[1].x);
+    }
+    assert_eq!(bottom.last().unwrap().right_edge(), SCREEN.right_edge());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn moving_the_only_window_is_a_no_op() {
+    let mut tree = tree();
+    tree.open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    let before = tree.container_snapshot();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert!(tree.move_window(window(1), Direction::Up).is_ok());
+    assert_eq!(tree.container_snapshot(), before);
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rect(window(1)), Some(SCREEN));
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn repeated_move_down_is_idempotent() {
+    let mut tree = tree();
+    build_horizontal_row(&mut tree, &[window(1), window(2), window(3), window(4)]);
+    tree.focus_window(window(1)).unwrap();
+
+    tree.move_window(window(1), Direction::Down).unwrap();
+    let first = tree.container_snapshot();
+    assert_eq!(tree.focused_window(), Some(window(1)));
+
+    // Window 1 is already at the bottom: moving it down again changes nothing.
+    tree.move_window(window(1), Direction::Down).unwrap();
+    assert_eq!(tree.container_snapshot(), first);
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_normalises_a_nested_layout() {
+    // Nested layout: 1 | (2 over 3). The move must normalise this into the
+    // row structure regardless of the previous nesting.
+    let mut tree = tree();
+    tree.open_window(window(1), Orientation::Horizontal)
+        .unwrap();
+    tree.open_window(window(2), Orientation::Horizontal)
+        .unwrap();
+    tree.focus_window(window(2)).unwrap();
+    let two = tree.node_for_window(window(2)).unwrap();
+    tree.split(two, Orientation::Vertical).unwrap(); // 1 | vertical[2]
+    tree.open_window(window(3), Orientation::Vertical).unwrap(); // 1 | vertical[2, 3]
+    // Geometric order: [1, 2, 3].
+    assert_eq!(tree.windows(), vec![window(1), window(2), window(3)]);
+
+    tree.focus_window(window(2)).unwrap();
+    tree.move_window(window(2), Direction::Down).unwrap();
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+
+    let leaf2 = tree.node_for_window(window(2)).unwrap();
+    // Bottom row: the moved window alone.
+    assert_eq!(root_model.children[1], leaf2);
+    assert_eq!(tree.focused_window(), Some(window(2)));
+
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+    let leaf1 = tree.node_for_window(window(1)).unwrap();
+    let leaf3 = tree.node_for_window(window(3)).unwrap();
+    // Remaining windows keep their relative order: 1 then 3.
+    assert_eq!(horizontal.children, vec![leaf1, leaf3]);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(
+        frame.window_rect(window(2)),
+        Some(Rect::new(0, 400, 1000, 400))
+    );
+    assert_eq!(
+        frame.window_rect(window(1)),
+        Some(Rect::new(0, 0, 500, 400))
+    );
+    assert_eq!(
+        frame.window_rect(window(3)),
+        Some(Rect::new(500, 0, 500, 400))
+    );
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_window_to_row_ignores_unknown_windows() {
+    let mut tree = tree();
+    build_horizontal_row(&mut tree, &[window(1), window(2)]);
+
+    let before = tree.container_snapshot();
+    assert_eq!(
+        tree.move_window(window(99), Direction::Down),
+        Err(ContainerError::WindowNotFound(window(99)))
+    );
+    assert_eq!(tree.container_snapshot(), before);
+    tree.check_invariants().unwrap();
+}
+
 #[test]
 fn tabbed_layout_handles_exact_and_insufficient_small_areas() {
     let mut tree = tree();
@@ -1039,4 +1362,311 @@ fn tabbed_layout_handles_exact_and_insufficient_small_areas() {
         tree.render(root, Rect::new(0, 0, 3, 3), metrics),
         Err(LayoutError::AreaTooSmall)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Move with many windows (beyond MAX_CONTAINER_CHILDREN)
+// ---------------------------------------------------------------------------
+
+/// Build a tree with `count` tiled windows, respecting `MAX_CONTAINER_CHILDREN`.
+///
+/// Uses a two-level structure where possible: the root holds up to
+/// [`MAX_CONTAINER_CHILDREN`] container children, each holding up to
+/// [`MAX_CONTAINER_CHILDREN`] leaf windows. This supports up to
+/// [`MAX_CONTAINER_CHILDREN`]\^2 = 10,000 windows in two levels; beyond that,
+/// a third level is added for the remaining windows.
+///
+/// No container ever exceeds [`MAX_CONTAINER_CHILDREN`] direct children.
+///
+/// Note: construction via `open_window` is O(n^2), so very large counts are
+/// slow but correct.
+fn build_many_windows(tree: &mut ContainerTree, count: u32) {
+    if count == 0 {
+        return;
+    }
+
+    // Screen wide enough for nested containers to render during construction.
+    // With 2 levels, each container gets screen_w / MAX_CONTAINER_CHILDREN
+    // width, and must fit at least MAX_CONTAINER_CHILDREN leaves (1 px each).
+    let screen_w = count
+        .saturating_mul(MAX_CONTAINER_CHILDREN as u32)
+        .max(20000);
+    tree.set_screen(Rect::new(0, 0, screen_w, 800));
+
+    let mut id: u32 = 1;
+
+    // Phase 1: Create root-level leaves (anchors) - up to MAX_CONTAINER_CHILDREN.
+    while id <= count {
+        tree.open_window(window(id), Orientation::Horizontal)
+            .unwrap();
+        id += 1;
+        if id > MAX_CONTAINER_CHILDREN as u32 {
+            break;
+        }
+    }
+
+    // Phase 2: For each anchor leaf, split it into a container and fill it
+    // with additional leaves, up to MAX_CONTAINER_CHILDREN - 1 more per
+    // container.
+    let mut anchor = 1u32;
+    while id <= count {
+        tree.focus_window(window(anchor)).unwrap();
+        let leaf = tree.node_for_window(window(anchor)).unwrap();
+        tree.split(leaf, Orientation::Horizontal).unwrap();
+
+        let chunk_end = (id + MAX_CONTAINER_CHILDREN.saturating_sub(2) as u32 - 1).min(count);
+        for next_id in id..=chunk_end {
+            tree.open_window(window(next_id), Orientation::Horizontal)
+                .unwrap();
+        }
+        id = chunk_end + 1;
+
+        anchor += 1;
+        if anchor > MAX_CONTAINER_CHILDREN as u32 && id <= count {
+            // Third level needed: split a leaf in the last container and nest below.
+            // For simplicity in tests, we stop here; remaining windows would
+            // need deeper nesting which is handled by move_window's rebuild.
+            break;
+        }
+    }
+
+    tree.focus_window(window(1)).unwrap();
+}
+
+#[test]
+fn move_down_with_100_windows_stays_within_child_limit() {
+    // 100 windows: 99 rest windows fit in a single horizontal container
+    // (99 <= MAX_CONTAINER_CHILDREN = 100).
+    let mut tree = tree();
+    build_many_windows(&mut tree, 100);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 100);
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+    assert_eq!(root_model.children.len(), 2);
+
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+    assert!(horizontal.children.len() <= MAX_CONTAINER_CHILDREN);
+
+    // All windows are still present and render.
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 100);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_with_101_windows_stays_within_child_limit() {
+    // 101 windows: 100 rest windows exactly fill one container at the
+    // minimum share (100 = MAX_CONTAINER_CHILDREN).
+    let mut tree = tree();
+    build_many_windows(&mut tree, 101);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 101);
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+    assert_eq!(horizontal.children.len(), 100);
+    assert!(horizontal.children.len() <= MAX_CONTAINER_CHILDREN);
+
+    // Each rest window gets exactly 1/100 = MIN_CHILD_PERCENT.
+    for child in &horizontal.children {
+        let share = tree.node(*child).unwrap().percent;
+        assert!((share - MIN_CHILD_PERCENT).abs() < 1e-9);
+    }
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 101);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_with_102_windows_uses_sub_containers() {
+    // 102 windows: 101 rest windows exceed MAX_CONTAINER_CHILDREN, so they
+    // must be grouped into sub-containers.
+    let mut tree = tree();
+    build_many_windows(&mut tree, 102);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 102);
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+
+    // The horizontal row has sub-containers, each with at most
+    // MAX_CONTAINER_CHILDREN children.
+    for child in &horizontal.children {
+        let child_model = tree.node(*child).unwrap();
+        assert!(child_model.is_container());
+        assert!(child_model.children.len() <= MAX_CONTAINER_CHILDREN);
+    }
+
+    // All 101 rest windows are present somewhere in the tree.
+    let rest_leaves: Vec<NodeId> = horizontal
+        .children
+        .iter()
+        .flat_map(|c| tree.node(*c).unwrap().children.to_vec())
+        .collect();
+    assert_eq!(rest_leaves.len(), 101);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 102);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_up_with_102_windows_uses_sub_containers() {
+    let mut tree = tree();
+    build_many_windows(&mut tree, 102);
+    tree.focus_window(window(50)).unwrap();
+
+    assert!(tree.move_window(window(50), Direction::Up).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(50)));
+    assert_eq!(tree.windows().len(), 102);
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    // Active window is in the top row for Move Up.
+    let active = tree.node_for_window(window(50)).unwrap();
+    assert_eq!(root_model.children[0], active);
+
+    let horizontal = tree.node(root_model.children[1]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+
+    for child in &horizontal.children {
+        let child_model = tree.node(*child).unwrap();
+        assert!(child_model.is_container());
+        assert!(child_model.children.len() <= MAX_CONTAINER_CHILDREN);
+    }
+
+    let frame = tree.render_screen().unwrap();
+    let screen = tree.screen();
+    assert_eq!(
+        frame.window_rect(window(50)),
+        Some(Rect::new(0, 0, screen.width, screen.height / 2))
+    );
+    assert_eq!(frame.window_rects.len(), 102);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, screen.area());
+    tree.check_invariants().unwrap();
+}
+
+/// Check that no container in the tree exceeds MAX_CONTAINER_CHILDREN direct
+/// children, at any depth.
+fn assert_no_container_exceeds_child_limit(tree: &ContainerTree) {
+    fn check_node(tree: &ContainerTree, node: NodeId) {
+        let model = tree.node(node).unwrap();
+        if model.is_container() {
+            assert!(
+                model.children.len() <= MAX_CONTAINER_CHILDREN,
+                "container {node} has {} children, exceeds limit {}",
+                model.children.len(),
+                MAX_CONTAINER_CHILDREN
+            );
+            for child in &model.children {
+                check_node(tree, *child);
+            }
+        }
+    }
+    let root = tree.root_node().unwrap();
+    check_node(tree, root);
+}
+
+#[test]
+fn move_down_with_150_windows_uses_sub_containers() {
+    let mut tree = tree();
+    build_many_windows(&mut tree, 150);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 150);
+
+    let root = tree.root_node().unwrap();
+    let root_model = tree.node(root).unwrap();
+    assert_eq!(root_model.layout, Layout::SplitVertical);
+
+    let horizontal = tree.node(root_model.children[0]).unwrap();
+    assert_eq!(horizontal.layout, Layout::SplitHorizontal);
+
+    for child in &horizontal.children {
+        let child_model = tree.node(*child).unwrap();
+        assert!(child_model.is_container());
+        assert!(child_model.children.len() <= MAX_CONTAINER_CHILDREN);
+    }
+
+    let mut total_leaves = 0;
+    for child in &horizontal.children {
+        let child_model = tree.node(*child).unwrap();
+        total_leaves += child_model.children.len();
+    }
+    assert_eq!(total_leaves, 149);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 150);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_with_200_windows_recursive() {
+    let mut tree = tree();
+    build_many_windows(&mut tree, 200);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 200);
+
+    assert_no_container_exceeds_child_limit(&tree);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 200);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
+}
+
+#[test]
+fn move_down_with_500_windows_recursive() {
+    let mut tree = tree();
+    build_many_windows(&mut tree, 500);
+    tree.focus_window(window(1)).unwrap();
+
+    assert!(tree.move_window(window(1), Direction::Down).is_ok());
+    assert_eq!(tree.focused_window(), Some(window(1)));
+    assert_eq!(tree.windows().len(), 500);
+
+    assert_no_container_exceeds_child_limit(&tree);
+
+    let frame = tree.render_screen().unwrap();
+    assert_eq!(frame.window_rects.len(), 500);
+    let total: u64 = frame.window_rects.values().map(|r| r.area()).sum();
+    assert_eq!(total, tree.screen().area());
+    tree.check_invariants().unwrap();
 }

@@ -2,15 +2,14 @@
 //!
 //! This crate defines **message types only** — no socket code, no X11, no
 //! I/O (see `AGENTS.md`). The transport is JSON lines over a Unix socket,
-//! implemented in `wm` (server) and `gui`/CLI clients.
+//! implemented in `wm` (server) and CLI clients.
 //!
 //! Design rules:
 //! - Every message is a single JSON object, tagged by a `"type"` field
 //!   (`#[serde(tag = "type", rename_all = "snake_case")]`).
 //! - Unknown fields are ignored on both sides, so older peers can talk to
 //!   newer ones as long as the major `PROTOCOL_VERSION` matches.
-//! - Replies are one-per-request; the server never pushes spontaneously
-//!   (the GUI refreshes on demand and on its own timer).
+//! - Replies are one-per-request; the server never pushes spontaneously.
 
 pub mod framing;
 
@@ -35,7 +34,7 @@ pub const SOCKET_ENV_VAR: &str = "I3NEU_IPC_SOCKET";
 // Requests (client -> server)
 // ---------------------------------------------------------------------------
 
-/// A request from a client (GUI, CLI tool) to the running window manager.
+/// A request from a client (CLI tool) to the running window manager.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
@@ -67,6 +66,13 @@ pub enum Request {
     },
     /// Re-read and atomically apply the config file (backup first).
     ReloadConfig,
+    /// Request a controlled shutdown of the window manager.
+    ///
+    /// Like the `Super + Shift + E` keybinding, this shows a confirmation
+    /// dialog first — a direct IPC request must not bypass confirmation, so the
+    /// dialog is opened on the WM's display and the WM exits only after an
+    /// explicit confirmation.
+    Exit,
     /// Ask the server for its currently active config, as TOML text.
     GetConfig,
 }

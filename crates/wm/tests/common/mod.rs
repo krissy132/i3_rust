@@ -569,6 +569,12 @@ impl Wm {
         }
     }
 
+    /// Wait until the WM process exits and return its status (`None` on
+    /// timeout). A clean controlled shutdown must end with a success status.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        wait_exit(&mut self.child, timeout)
+    }
+
     /// Everything the WM has written to stderr so far (startup diagnostics,
     /// fallback warnings, injected-panic messages).
     pub fn stderr(&self) -> String {
@@ -1204,7 +1210,7 @@ impl Client {
 ///
 /// `None` when no slot holds it, so a caller can tell "this key does not
 /// exist on this layout" apart from "it exists but is not a modifier".
-fn slot_bit_for_keysym(client: &Client, keysym: u32) -> Option<u16> {
+pub fn slot_bit_for_keysym(client: &Client, keysym: u32) -> Option<u16> {
     let keycode = keycode_for_keysym(client, keysym)?;
     let reply = match client.conn().get_modifier_mapping() {
         Ok(cookie) => cookie.reply().ok()?,
@@ -1251,6 +1257,40 @@ pub const KEY_RELEASE: u8 = x11rb::protocol::xproto::KEY_RELEASE_EVENT;
 /// XTEST event types for a synthetic button press / button release.
 pub const BUTTON_PRESS: u8 = x11rb::protocol::xproto::BUTTON_PRESS_EVENT;
 pub const BUTTON_RELEASE: u8 = x11rb::protocol::xproto::BUTTON_RELEASE_EVENT;
+
+/// Move the pointer to absolute root coordinates with XTEST.
+pub fn pointer_move(client: &Client, x: i16, y: i16) {
+    x11rb::protocol::xtest::fake_input(
+        client.conn(),
+        x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+        0,
+        0,
+        client.root,
+        x,
+        y,
+        0,
+    )
+    .expect("XTEST fake_input motion")
+    .check()
+    .expect("XTEST fake_input motion errored");
+    client.conn().flush().expect("flush after pointer motion");
+}
+
+/// Press or release a mouse button with XTEST at absolute root coordinates.
+pub fn pointer_button(client: &Client, event_type: u8, button: u8, x: i16, y: i16) {
+    x11rb::protocol::xtest::fake_input(client.conn(), event_type, button, 0, client.root, x, y, 0)
+        .expect("XTEST fake_input button")
+        .check()
+        .expect("XTEST fake_input button errored");
+    client.conn().flush().expect("flush after pointer button");
+}
+
+/// Move the pointer to root coordinates and click button 1.
+pub fn click_at(client: &Client, x: i16, y: i16) {
+    pointer_move(client, x, y);
+    pointer_button(client, BUTTON_PRESS, 1, x, y);
+    pointer_button(client, BUTTON_RELEASE, 1, x, y);
+}
 
 /// The modifier slot of this display that carries `Super_L`, as the config's
 /// modifier name.
@@ -1414,6 +1454,15 @@ fn fake_input(client: &Client, event_type: u8, keycode: u8) {
 }
 
 impl Client {
+    /// Current pointer position in root coordinates, straight from the server.
+    pub fn pointer_position(&self) -> Option<(i16, i16)> {
+        self.conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.root_x, reply.root_y))
+    }
+
     /// The window that currently holds the input focus, as the server reports
     /// it (`None` when the focus is on the root window / `PointerRoot`).
     pub fn get_input_focus(&self) -> Option<Window> {

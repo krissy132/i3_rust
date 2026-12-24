@@ -22,3 +22,7 @@ glob = "0.3"
 shellexpand = "3.0"
 i3neu-wm-core = { path = "../wm-core" }
 libc = "0.2.191"
+
+[dev-dependencies]
+# Real pointer grabs/drags in integration tests need XTEST input injection.
+x11rb = { workspace = true, features = ["xtest"] }

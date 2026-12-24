@@ -77,6 +77,17 @@ impl Conn {
     pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.reader.get_ref().set_write_timeout(timeout)
     }
+
+    /// Clone the underlying stream so a server can shut a blocked connection
+    /// down during its own shutdown, unblocking the connection thread.
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.reader.get_ref().try_clone()
+    }
+
+    /// Shut the connection down from another thread, waking a blocked read.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.reader.get_ref().shutdown(std::net::Shutdown::Both)
+    }
 }
 
 /// Connect to a WM server socket.
@@ -350,6 +361,9 @@ const CLAIM_ATTEMPTS: usize = 5;
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
+    /// Identity of the socket file this server created, so cleanup removes
+    /// exactly this object and never a replacement.
+    identity: Option<ObjectId>,
 }
 
 impl Server {
@@ -378,9 +392,11 @@ impl Server {
                         std::fs::create_dir_all(parent)?;
                     }
                     let listener = UnixListener::bind(path)?;
+                    let identity = inspect(path).ok().flatten().map(|found| found.id);
                     return Ok(Self {
                         listener,
                         path: path.to_path_buf(),
+                        identity,
                     });
                 }
                 PathState::Changed if attempt < CLAIM_ATTEMPTS => continue,
@@ -408,6 +424,33 @@ impl Server {
     pub fn accept(&self) -> io::Result<Conn> {
         let (stream, _) = self.listener.accept()?;
         Ok(Conn::new(stream))
+    }
+
+    /// Switch the listener between blocking and non-blocking accept mode.
+    pub fn set_nonblocking(&self, non_blocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(non_blocking)
+    }
+
+    /// Non-blocking accept: `Ok(None)` when no client is waiting.
+    pub fn try_accept(&self) -> io::Result<Option<Conn>> {
+        match self.listener.accept() {
+            Ok((stream, _)) => Ok(Some(Conn::new(stream))),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Remove the socket file created by this server, if it is still the same
+    /// filesystem object. Safe to call more than once and on a vanished path.
+    pub fn remove_socket(&self) -> io::Result<()> {
+        let Some(identity) = self.identity else {
+            return Ok(());
+        };
+        match remove_if_unchanged(&self.path, identity) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 

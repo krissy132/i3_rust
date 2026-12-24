@@ -160,6 +160,8 @@ pub enum X11Action {
     SwitchWorkspace { number: u32 },
     /// Move the focused window to a workspace.
     MoveWindowToWorkspace { number: u32 },
+    /// Request a controlled shutdown via the confirmation dialog.
+    Exit,
 }
 
 /// Everything the IPC server needs to answer requests.

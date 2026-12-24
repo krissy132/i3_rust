@@ -1,8 +1,7 @@
 //! Config data model.
 //!
 //! The core idea: **key combination → action**. Everything is machine-readable
-//! and validatable, which is the shared foundation for the GUI and the text
-//! config file.
+//! and validatable, which is the shared foundation for the config file.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,9 +110,9 @@ pub struct Keybinding {
     pub keys: String,
     /// What happens when the combination is pressed.
     pub action: Action,
-    /// Whether this keybinding is fixed/protected in the GUI: it cannot be
-    /// edited or removed by the user. Built-in default keybindings are
-    /// protected; user-added bindings are not.
+    /// Whether this keybinding is fixed/protected: it cannot be edited or
+    /// removed by the user. Built-in default keybindings are protected;
+    /// user-added bindings are not.
     #[serde(default)]
     pub protected: bool,
 }
@@ -194,6 +193,12 @@ pub enum Action {
     Kill,
     /// Reload the config file (atomic; broken configs are rejected).
     Reload,
+    /// Request a controlled shutdown of the window manager.
+    ///
+    /// The WM does not exit immediately: a confirmation dialog is shown first,
+    /// and only an explicit confirmation shuts the WM down. Client windows and
+    /// the X server are never touched by this action.
+    Exit,
 }
 
 /// Status bar configuration.

@@ -13,8 +13,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/krissy132/i3_rust"
-# The real minimum Rust version: the pinned egui/eframe (0.38) require 1.95,
-# the project's own let-chains require 1.88 and edition 2024 requires 1.85.
+# The real minimum Rust version: the project's own let-chains require 1.88,
+# and edition 2024 requires 1.85. The pinned dependencies (x11rb 0.14, etc.)
+# are built with the latest stable toolchain in CI.
 rust-version = "1.95"
 
 [workspace.lints]

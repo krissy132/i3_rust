@@ -572,27 +572,72 @@ impl ContainerTree {
 
     /// Move a node and its subtree in a geometric direction.
     ///
-    /// The move is structural: the node is detached and reattached next to
-    /// the directional target. When the target parent's axis does not match
-    /// the movement axis, a new split container is introduced so the result
-    /// remains a valid layout.
+    /// Left and Right keep the existing geometric neighbour behaviour: the
+    /// node swaps places with the nearest window in that direction (possibly
+    /// introducing a new split container when the target parent's axis does
+    /// not match the movement axis).
+    ///
+    /// Up and Down use the row-based move semantics: the moved window gets its
+    /// own full-width row, and every other tiled window shares a single
+    /// horizontal row on the opposite side. The previous tiling structure is
+    /// normalised for this, so the result does not depend on whether the
+    /// previous layout was horizontal, vertical or nested. Moving the only
+    /// window is a no-op.
+    ///
+    /// # Node requirements
+    ///
+    /// For `Left` and `Right`, any non-root node may be moved. For `Up` and
+    /// `Down`, the node must be a leaf (a client window): the row-based
+    /// semantics operate on individual windows, not on subtrees. Passing a
+    /// container node for `Up` or `Down` returns [`ContainerError::InvalidTree`].
+    /// All callers in the window manager pass window nodes obtained via
+    /// [`ContainerTree::node_for_window`], which only returns leaves.
     pub fn move_node(&mut self, node: NodeId, direction: Direction) -> Result<(), ContainerError> {
-        let previous = self.clone();
         if self.node(node).is_none() {
             return Err(ContainerError::NodeNotFound(node));
         }
-        if node == self.root.ok_or(ContainerError::InvalidTree)? {
-            return Err(ContainerError::NoTarget(direction));
-        }
 
+        match direction {
+            Direction::Up | Direction::Down => {
+                let window = self
+                    .node(node)
+                    .and_then(|model| model.client)
+                    .ok_or(ContainerError::InvalidTree)?;
+                let previous = self.clone();
+                let active_leaf = self.move_window_to_row_unchecked(window, direction)?;
+                if let Err(error) = self.render_screen() {
+                    *self = previous;
+                    return Err(ContainerError::Layout(error));
+                }
+                if let Err(error) = self.check_invariants() {
+                    *self = previous;
+                    return Err(error);
+                }
+                self.focus_node(active_leaf)?;
+                Ok(())
+            }
+            Direction::Left | Direction::Right => {
+                if node == self.root.ok_or(ContainerError::InvalidTree)? {
+                    return Err(ContainerError::NoTarget(direction));
+                }
+                self.move_node_sideways(node, direction)
+            }
+        }
+    }
+
+    /// Move a node horizontally (Left/Right): the existing geometric swap
+    /// behaviour, preserved unchanged.
+    fn move_node_sideways(
+        &mut self,
+        node: NodeId,
+        direction: Direction,
+    ) -> Result<(), ContainerError> {
+        let previous = self.clone();
         let root = self.root.ok_or(ContainerError::InvalidTree)?;
         let frame = self.render(root, self.screen, LayoutMetrics::NONE)?;
         let (target, target_parent) = self.find_move_target(node, direction, &frame)?;
         let source_parent = self.parent_of(node).ok_or(ContainerError::InvalidTree)?;
-        let movement_orientation = match direction {
-            Direction::Left | Direction::Right => Orientation::Horizontal,
-            Direction::Up | Direction::Down => Orientation::Vertical,
-        };
+        let movement_orientation = Orientation::Horizontal;
         let target_axis_matches = self
             .required_node(target_parent)?
             .layout
@@ -625,6 +670,176 @@ impl ContainerTree {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Move the client of `node` to its own full-width row: above every other
+    /// tiled window for `Up`, below them for `Down`. All other tiled windows
+    /// share one horizontal row and keep their relative order.
+    ///
+    /// The tree is rebuilt in place: a vertical root holds two rows, the active
+    /// window alone in one row and every other tiled window side by side in the
+    /// other. The two rows split the area 50/50. Floating windows, other
+    /// workspaces and monitors are not part of the tree and are untouched.
+    ///
+    /// When there are more remaining windows than [`MAX_CONTAINER_CHILDREN`],
+    /// they are grouped into evenly sized horizontal sub-containers so the
+    /// per-container child limit is never exceeded. All windows still tile the
+    /// full width of the opposite row.
+    ///
+    /// Returns the node id of the active leaf so the caller can re-focus it.
+    /// The caller must render and validate before committing the result.
+    fn move_window_to_row_unchecked(
+        &mut self,
+        window: WindowId,
+        direction: Direction,
+    ) -> Result<NodeId, ContainerError> {
+        debug_assert!(matches!(direction, Direction::Up | Direction::Down));
+
+        let all_windows = self.windows();
+        let active_index = all_windows
+            .iter()
+            .position(|w| *w == window)
+            .ok_or(ContainerError::WindowNotFound(window))?;
+
+        let count = all_windows.len();
+        if count <= 1 {
+            // A single tiled window already occupies the full area; nothing to
+            // rebuild. Keep the focus where it is.
+            let node = self
+                .node_for_window(window)
+                .ok_or(ContainerError::WindowNotFound(window))?;
+            self.focused = Some(node);
+            return Ok(node);
+        }
+
+        let rest: Vec<WindowId> = all_windows
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| *index != active_index)
+            .map(|(_, w)| w)
+            .collect();
+
+        let mut new_nodes: Vec<Option<ContainerNode>> = Vec::new();
+        let mut alloc = |node: ContainerNode| -> NodeId {
+            new_nodes.push(Some(node));
+            (new_nodes.len() - 1) as NodeId
+        };
+
+        // The active window keeps its own row and therefore the full width of
+        // that row; its share of the root is one half, the other row owns the
+        // other half.
+        let active_leaf = alloc(ContainerNode::leaf(window, 0.5));
+
+        let horizontal = self.build_horizontal_row(&mut alloc, &rest, 0.5)?;
+
+        let root = match direction {
+            Direction::Down => alloc(ContainerNode::container(
+                Layout::SplitVertical,
+                vec![horizontal, active_leaf],
+                1.0,
+            )),
+            Direction::Up => alloc(ContainerNode::container(
+                Layout::SplitVertical,
+                vec![active_leaf, horizontal],
+                1.0,
+            )),
+            _ => return Err(ContainerError::InvalidTree),
+        };
+
+        self.nodes = new_nodes;
+        self.free = Vec::new();
+        self.root = Some(root);
+        self.focused = Some(active_leaf);
+        // `screen` is unchanged: the new structure is rendered against it by
+        // the caller.
+
+        Ok(active_leaf)
+    }
+
+    /// Build a horizontal container holding `windows` side by side, sharing
+    /// `percent` of the parent. If there are more windows than
+    /// [`MAX_CONTAINER_CHILDREN`], they are grouped into sub-containers so the
+    /// per-container child limit is never exceeded on any level.
+    ///
+    /// The grouping is recursive: if the number of sub-containers itself would
+    /// exceed [`MAX_CONTAINER_CHILDREN`], they are grouped further. Each
+    /// sub-container receives a share proportional to the number of windows it
+    /// contains, so every window ends up with the same effective width
+    /// regardless of nesting depth.
+    ///
+    /// `alloc` is used to allocate nodes into the temporary arena being built
+    /// by [`move_window_to_row_unchecked`].
+    pub(crate) fn build_horizontal_row(
+        &mut self,
+        alloc: &mut impl FnMut(ContainerNode) -> NodeId,
+        windows: &[WindowId],
+        percent: f64,
+    ) -> Result<NodeId, ContainerError> {
+        if windows.is_empty() {
+            return Err(ContainerError::InvalidTree);
+        }
+
+        if windows.len() <= MAX_CONTAINER_CHILDREN {
+            // Every window gets an equal share of this container.
+            let share = 1.0 / windows.len() as f64;
+            let leaves: Vec<NodeId> = windows
+                .iter()
+                .map(|w| alloc(ContainerNode::leaf(*w, share)))
+                .collect();
+            return Ok(alloc(ContainerNode::container(
+                Layout::SplitHorizontal,
+                leaves,
+                percent,
+            )));
+        }
+
+        // Split into chunks so that no container exceeds
+        // [`MAX_CONTAINER_CHILDREN`] direct children and every child keeps at
+        // least [`MIN_CHILD_PERCENT`] of its parent. Both constraints must hold
+        // on every level; oversized chunks are subdivided recursively.
+        //
+        // Each chunk needs at least `count * MIN_CHILD_PERCENT` windows so
+        // that its share (chunk_size / count) stays at or above the minimum.
+        // That bounds the number of chunks from above. It also bounds them
+        // from below: no container may have more than
+        // [`MAX_CONTAINER_CHILDREN`] direct children, so we need at least
+        // `count / MAX_CONTAINER_CHILDREN` chunks. Oversized chunks (more than
+        // `MAX_CONTAINER_CHILDREN` windows) are subdivided by the recursive
+        // call below, so a chunk count that leaves a few large chunks is fine.
+        let count = windows.len();
+        let min_windows_per_chunk = (count as f64 * MIN_CHILD_PERCENT).ceil() as usize;
+        let mut chunk_count = count / min_windows_per_chunk;
+        chunk_count = chunk_count.min(MAX_CONTAINER_CHILDREN);
+        chunk_count = chunk_count.max(1);
+
+        // Distribute windows as evenly as possible: `remainder` chunks get
+        // `base + 1` windows, the rest get `base`. Every chunk gets at least
+        // `base >= min_windows_per_chunk` windows (because chunk_count <=
+        // count / min_windows_per_chunk), so every chunk's share is at least
+        // MIN_CHILD_PERCENT. Chunks with more than MAX_CONTAINER_CHILDREN
+        // windows are subdivided recursively by build_horizontal_row itself.
+        let base = count / chunk_count;
+        let remainder = count % chunk_count;
+
+        let mut children = Vec::new();
+        let mut offset = 0usize;
+        for i in 0..chunk_count {
+            let chunk_size = if i < remainder { base + 1 } else { base };
+            let chunk = &windows[offset..offset + chunk_size];
+            offset += chunk_size;
+
+            // Each child's share is proportional to its window count, so all
+            // windows end up with the same effective width.
+            let child_percent = chunk_size as f64 / count as f64;
+            let child = self.build_horizontal_row(alloc, chunk, child_percent)?;
+            children.push(child);
+        }
+
+        Ok(alloc(ContainerNode::container(
+            Layout::SplitHorizontal,
+            children,
+            percent,
+        )))
     }
 
     /// Move the client representing `window` in a geometric direction.
@@ -1445,5 +1660,301 @@ fn proportional_shares_with_floor(weights: &[f64], target: f64, floor: f64) -> O
             remaining_target -= floor;
             remaining_weight -= weights[index];
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for build_horizontal_row (called directly, no X11 windows needed)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod build_horizontal_row_tests {
+    use super::*;
+
+    /// Collect all leaf window IDs in geometric order.
+    fn collect_leaves(nodes: &[ContainerNode], node: NodeId) -> Vec<WindowId> {
+        let model = &nodes[node as usize];
+        match model.kind {
+            NodeKind::Leaf => vec![model.client.unwrap()],
+            NodeKind::Container => model
+                .children
+                .iter()
+                .flat_map(|child| collect_leaves(nodes, *child))
+                .collect(),
+        }
+    }
+
+    /// Effective percent of each leaf (product of percents along the path from root).
+    fn leaf_effective_percents(
+        nodes: &[ContainerNode],
+        node: NodeId,
+        acc: f64,
+        out: &mut Vec<(WindowId, f64)>,
+    ) {
+        let model = &nodes[node as usize];
+        let acc = acc * model.percent;
+        match model.kind {
+            NodeKind::Leaf => out.push((model.client.unwrap(), acc)),
+            NodeKind::Container => {
+                for child in &model.children {
+                    leaf_effective_percents(nodes, *child, acc, out);
+                }
+            }
+        }
+    }
+
+    /// Check that no container exceeds MAX_CONTAINER_CHILDREN direct children.
+    fn check_child_limit(nodes: &[ContainerNode], node: NodeId) {
+        let model = &nodes[node as usize];
+        if model.is_container() {
+            assert!(
+                model.children.len() <= MAX_CONTAINER_CHILDREN,
+                "container {node} has {} children, limit is {}",
+                model.children.len(),
+                MAX_CONTAINER_CHILDREN
+            );
+            for child in &model.children {
+                check_child_limit(nodes, *child);
+            }
+        }
+    }
+
+    /// Check that every node's percent is at least MIN_CHILD_PERCENT.
+    fn check_min_percent(nodes: &[ContainerNode], node: NodeId) {
+        let model = &nodes[node as usize];
+        assert!(
+            model.percent >= MIN_CHILD_PERCENT - 1e-12,
+            "node {node} percent {} < MIN_CHILD_PERCENT",
+            model.percent
+        );
+        if model.is_container() {
+            for child in &model.children {
+                check_min_percent(nodes, *child);
+            }
+        }
+    }
+
+    /// Check that every container's children percentages sum to 1.0.
+    fn check_percent_sums(nodes: &[ContainerNode], node: NodeId) {
+        let model = &nodes[node as usize];
+        if model.is_container() {
+            let sum: f64 = model
+                .children
+                .iter()
+                .map(|c| nodes[*c as usize].percent)
+                .sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-9,
+                "container {node} children percent sum is {sum}, expected 1.0"
+            );
+            for child in &model.children {
+                check_percent_sums(nodes, *child);
+            }
+        }
+    }
+
+    /// Build a horizontal row for `count` windows and return the collected nodes.
+    fn build_row(count: usize) -> (Vec<ContainerNode>, NodeId) {
+        let mut tree = ContainerTree::new();
+        let windows: Vec<WindowId> = (0..count as u32).map(WindowId).collect();
+        let mut nodes: Vec<ContainerNode> = Vec::new();
+        let mut alloc = |node: ContainerNode| -> NodeId {
+            nodes.push(node);
+            (nodes.len() - 1) as NodeId
+        };
+        let root = tree
+            .build_horizontal_row(&mut alloc, &windows, 1.0)
+            .unwrap();
+        (nodes, root)
+    }
+
+    #[test]
+    fn build_horizontal_row_500_windows() {
+        let (nodes, root) = build_row(500);
+
+        let root_model = &nodes[root as usize];
+        assert_eq!(root_model.kind, NodeKind::Container);
+        assert_eq!(root_model.layout, Layout::SplitHorizontal);
+        assert!((root_model.percent - 1.0).abs() < 1e-9);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 500);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 500);
+        assert_eq!(leaves, (0..500).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 500);
+        let expected = 1.0 / 500.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_9901_windows_regression() {
+        // Regression test for the critical edge case: after removing the active
+        // window from 9,902 tiled windows, 9,901 remain. The previous logic
+        // could produce 100 groups with some groups of 99 windows, whose share
+        // (99/9901 ≈ 0.9999%) falls below MIN_CHILD_PERCENT (1%).
+        let (nodes, root) = build_row(9901);
+
+        let root_model = &nodes[root as usize];
+        assert_eq!(root_model.kind, NodeKind::Container);
+        assert_eq!(root_model.layout, Layout::SplitHorizontal);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 9901);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 9901);
+        assert_eq!(leaves, (0..9901).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 9901);
+        let expected = 1.0 / 9901.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_10000_windows() {
+        let (nodes, root) = build_row(10000);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 10000);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 10000);
+        assert_eq!(leaves, (0..10000).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 10000);
+        let expected = 1.0 / 10000.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_10001_windows() {
+        // 10,001 windows: 100 groups at the limit would give some groups only
+        // 99 windows (below MIN_CHILD_PERCENT). We must use 99 groups instead,
+        // with oversized chunks handled recursively.
+        let (nodes, root) = build_row(10001);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 10001);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 10001);
+        assert_eq!(leaves, (0..10001).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 10001);
+        let expected = 1.0 / 10001.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_10002_windows() {
+        let (nodes, root) = build_row(10002);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 10002);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 10002);
+        assert_eq!(leaves, (0..10002).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 10002);
+        let expected = 1.0 / 10002.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_20001_windows() {
+        // Multiple recursion levels: 20,001 windows require grouping beyond
+        // two levels.
+        let (nodes, root) = build_row(20001);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
+        check_percent_sums(&nodes, root);
+
+        let leaves = collect_leaves(&nodes, root);
+        assert_eq!(leaves.len(), 20001);
+        let unique: std::collections::HashSet<WindowId> = leaves.iter().copied().collect();
+        assert_eq!(unique.len(), 20001);
+        assert_eq!(leaves, (0..20001).map(WindowId).collect::<Vec<_>>());
+
+        let mut leaf_percents = Vec::new();
+        leaf_effective_percents(&nodes, root, 1.0, &mut leaf_percents);
+        assert_eq!(leaf_percents.len(), 20001);
+        let expected = 1.0 / 20001.0;
+        for (wid, ep) in &leaf_percents {
+            assert!(
+                (ep - expected).abs() < 1e-6,
+                "window {wid:?} effective percent {ep} differs from expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_horizontal_row_single_window() {
+        let (nodes, root) = build_row(1);
+
+        let root_model = &nodes[root as usize];
+        assert_eq!(root_model.kind, NodeKind::Container);
+        assert_eq!(root_model.children.len(), 1);
+        let leaf = &nodes[root_model.children[0] as usize];
+        assert_eq!(leaf.kind, NodeKind::Leaf);
+        assert_eq!(leaf.client, Some(WindowId(0)));
+        assert!((leaf.percent - 1.0).abs() < 1e-9);
+
+        check_child_limit(&nodes, root);
+        check_min_percent(&nodes, root);
     }
 }

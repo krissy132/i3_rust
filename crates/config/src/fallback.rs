@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::KeyCombination;
 use crate::error::{ConfigError, ConfigSource, LoadReport};
 use crate::model::{
     Action, AppearanceConfig, BarConfig, Config, Direction, Keybinding, PowerConfig, Terminal,
@@ -18,7 +19,7 @@ use crate::{parse, validate};
 /// (`config.toml` → `config.toml.bak`).
 pub const BACKUP_SUFFIX: &str = "bak";
 
-/// Environment variable that selects the config file for both the WM and GUI.
+/// Environment variable that selects the config file for the WM.
 pub const CONFIG_PATH_ENV_VAR: &str = "I3NEU_CONFIG_PATH";
 
 /// Default config file path via XDG (`~/.config/i3neu/config.toml` on Linux).
@@ -31,8 +32,8 @@ pub fn default_config_path() -> Option<PathBuf> {
 
 /// Resolve the config path: explicit argument → environment → XDG default.
 ///
-/// The WM and the GUI call this same resolver, so setting
-/// `I3NEU_CONFIG_PATH` makes both processes edit and reload the same file.
+/// The WM calls this resolver, so setting `I3NEU_CONFIG_PATH` selects the
+/// config file it loads.
 pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     resolve_config_path_from(
         explicit,
@@ -107,6 +108,11 @@ pub fn default_config() -> Config {
                     protected: true,
                 },
                 Keybinding {
+                    keys: "Mod4+Shift+E".to_string(),
+                    action: Action::Exit,
+                    protected: true,
+                },
+                Keybinding {
                     keys: "Mod4+Left".to_string(),
                     action: Action::Focus {
                         direction: Direction::Left,
@@ -167,10 +173,9 @@ pub fn default_config() -> Config {
                     },
                     protected: true,
                 },
-                // The configuration editor. The command is the installed
-                // `config` binary (see crates/gui), which starts the same
-                // `i3neu-gui` application the user gets from a terminal, so
-                // both entry points are one program and one config file.
+                // A user-configurable shortcut. The command is the installed
+                // `config` terminal command; users rebind it or point it at
+                // another command in the same `[[keybinding]]` table.
             ];
             // Add workspace switch keybindings (Mod4+1..9)
             for i in 1..=9 {
@@ -206,8 +211,26 @@ pub fn backup_path(config_path: &Path) -> PathBuf {
 ///
 /// Kept as a no-op placeholder for future built-in bindings. The config file
 /// is never rewritten.
-pub fn ensure_default_keybindings(_config: &mut Config) {
-    // No built-in keybindings to merge yet.
+pub fn ensure_default_keybindings(config: &mut Config) {
+    let Ok(exit_combination) = KeyCombination::parse("Mod4+Shift+E") else {
+        // The built-in exit keybinding is statically valid; if parsing ever
+        // fails there is nothing to migrate.
+        return;
+    };
+    // Never overwrite a binding the user already wrote for the same effective
+    // combination, whatever its action.
+    let already_bound = config
+        .keybindings
+        .iter()
+        .any(|binding| KeyCombination::parse(&binding.keys).is_ok_and(|c| c == exit_combination));
+    if already_bound {
+        return;
+    }
+    config.keybindings.push(Keybinding {
+        keys: "Mod4+Shift+E".to_string(),
+        action: Action::Exit,
+        protected: true,
+    });
 }
 
 /// Load a config with the full fallback chain.
@@ -410,7 +433,7 @@ pub fn create_first_run_config(path: &Path) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use crate::keys::KeyCombination;
-    use crate::model::{MovementAxes, SplitMode};
+    use crate::model::{Action, MovementAxes, SplitMode};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -587,13 +610,14 @@ mod tests {
     #[test]
     fn default_config_has_expected_keybindings() {
         let config = default_config();
-        // 12 base + 9 workspace switch + 9 move-to-workspace = 30 keybindings
-        assert_eq!(config.keybindings.len(), 30);
+        // 12 base + exit + 9 workspace switch + 9 move-to-workspace = 31 keybindings
+        assert_eq!(config.keybindings.len(), 31);
         let keys: Vec<&str> = config.keybindings.iter().map(|k| k.keys.as_str()).collect();
         // Base bindings
         assert!(keys.contains(&"Mod4+Return"));
         assert!(keys.contains(&"Mod4+d"));
         assert!(keys.contains(&"Mod4+q"));
+        assert!(keys.contains(&"Mod4+Shift+E"));
         assert!(keys.contains(&"Mod4+Left"));
         assert!(keys.contains(&"Mod4+Right"));
         assert!(keys.contains(&"Mod4+Up"));
@@ -615,7 +639,7 @@ mod tests {
 
     #[test]
     fn every_default_keybinding_is_a_distinct_combination() {
-        // The whole default set is conflict-free, not just the GUI shortcut.
+        // The whole default set is conflict-free.
         let config = default_config();
         let mut seen: Vec<KeyCombination> = Vec::new();
         for binding in &config.keybindings {
@@ -675,6 +699,62 @@ mod tests {
     }
 
     #[test]
+    fn ensure_default_keybindings_adds_exit_when_missing() {
+        let mut config = default_config();
+        // Remove the built-in exit binding to simulate an older config.
+        config.keybindings.retain(|k| k.keys != "Mod4+Shift+E");
+        assert!(!config.keybindings.iter().any(|k| k.keys == "Mod4+Shift+E"));
+
+        ensure_default_keybindings(&mut config);
+        assert!(
+            config.keybindings.iter().any(|k| k.keys == "Mod4+Shift+E"),
+            "exit binding must be added"
+        );
+        let exit = config
+            .keybindings
+            .iter()
+            .find(|k| k.keys == "Mod4+Shift+E")
+            .expect("exit binding present");
+        assert!(exit.protected);
+        assert!(matches!(exit.action, Action::Exit));
+    }
+
+    #[test]
+    fn ensure_default_keybindings_keeps_user_exit_binding() {
+        let mut config = default_config();
+        // User rebinds the same combination to a different action.
+        if let Some(binding) = config
+            .keybindings
+            .iter_mut()
+            .find(|k| k.keys == "Mod4+Shift+E")
+        {
+            binding.action = Action::Spawn {
+                command: "xterm".to_string(),
+            };
+        }
+        let before = config.keybindings.len();
+
+        ensure_default_keybindings(&mut config);
+        // Length must not change and the user's action must win.
+        assert_eq!(config.keybindings.len(), before);
+        let exit = config
+            .keybindings
+            .iter()
+            .find(|k| k.keys == "Mod4+Shift+E")
+            .expect("user exit binding kept");
+        assert!(matches!(exit.action, Action::Spawn { .. }));
+    }
+
+    #[test]
+    fn ensure_default_keybindings_is_idempotent() {
+        let mut config = default_config();
+        let before = config.keybindings.len();
+        ensure_default_keybindings(&mut config);
+        ensure_default_keybindings(&mut config);
+        assert_eq!(config.keybindings.len(), before);
+    }
+
+    #[test]
     fn default_config_is_valid_with_new_sections() {
         let config = default_config();
         assert!(validate::validate(&config).is_ok());
@@ -724,7 +804,7 @@ mod tests {
         let (config, report) = load_with_fallback(&path, None);
         assert_eq!(report.source, ConfigSource::Primary);
         assert!(validate::validate(&config).is_ok());
-        assert_eq!(config.keybindings.len(), 30);
+        assert_eq!(config.keybindings.len(), 31);
 
         std::fs::remove_dir_all(&dir).ok();
     }

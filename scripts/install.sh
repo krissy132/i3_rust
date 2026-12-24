@@ -7,23 +7,16 @@
 #   scripts/install.sh --dry-run            # only report what would be done
 #   scripts/install.sh --force              # overwrite foreign binaries
 #
-# The three binaries are installed together and belong together:
+# The currently built binary is:
 #
 #   i3neu-wm   the window manager (and the `status` / `reload` / `config check` client)
-#   i3neu-gui  the configuration editor itself
-#   config     the terminal command that starts that very editor (see
-#              crates/gui/src/bin/config.rs) — the command the default
-#              Mod4+Shift+c keybinding runs, so the shortcut and `config`
-#              always open the same program.
 #
-# Both entry points resolve the editor next to themselves first, so one install
-# step for all three is what makes `config` and the shortcut behave identically.
+# The GUI editor and the `config` launcher are not part of this workspace and
+# are therefore not installed here. Build and install them separately if they
+# exist in your environment.
 #
-# An existing binary of another project is never overwritten silently: `config`
-# is a common short name, so a foreign `config` stops the install (unless
-# --force, or unless the file is byte-identical to the one being installed).
-# The other two binaries are updated in place when a newer i3neu version is
-# installed; only `config` gets the explicit opt-in.
+# An existing binary of another project is never overwritten silently: a foreign
+# `i3neu-wm` stops the install unless --force is given.
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -33,6 +26,11 @@ PREFIX="${PREFIX:-/usr/local}"
 PROFILE=release
 FORCE=0
 DRY_RUN=0
+
+# Source directory for the binaries to install. Defaults to the workspace
+# build output; can be overridden with I3NEU_INSTALL_SOURCE_DIR for testing
+# without touching real build artifacts.
+SOURCE_DIR="${I3NEU_INSTALL_SOURCE_DIR:-${ROOT}/target/${PROFILE}}"
 
 usage() {
     # The leading comment block of this script, without the shebang and the '# '.
@@ -106,9 +104,12 @@ case "$PREFIX" in
     *) BIN_DIR=${PREFIX%/}/bin ;;
 esac
 
-BINARIES="i3neu-wm i3neu-gui config"
+# Only binaries that are actually produced by the current workspace are
+# installed. The GUI editor (`i3neu-gui`) and the `config` launcher no longer
+# exist in this workspace; they must be built and installed separately.
+BINARIES="i3neu-wm"
 
-echo "installing i3neu binaries from ${ROOT}/target/${PROFILE}"
+echo "installing i3neu binaries from ${SOURCE_DIR}"
 echo "  into ${BIN_DIR}"
 if [ "$DRY_RUN" -eq 1 ]; then
     echo "  dry run: no files or directories will be created, copied or removed"
@@ -116,8 +117,8 @@ fi
 
 # 1. The build must be there: installing only copies, it never builds silently.
 for binary in $BINARIES; do
-    if [ ! -f "${ROOT}/target/${PROFILE}/${binary}" ]; then
-        echo "install: ${ROOT}/target/${PROFILE}/${binary} does not exist." >&2
+    if [ ! -f "${SOURCE_DIR}/${binary}" ]; then
+        echo "install: ${SOURCE_DIR}/${binary} does not exist." >&2
         echo "        run 'cargo build --workspace --release' (or pass --profile debug)" >&2
         exit 1
     fi
@@ -153,37 +154,29 @@ if [ -d "$BIN_DIR" ] && [ ! -w "$BIN_DIR" ]; then
 fi
 
 # 3. A foreign binary already at the target path is never overwritten
-#    silently. `config` is the risky one (a common short name); the other
-#    i3neu binaries are updated in place.
-conflict=""
+#    silently.
 for binary in $BINARIES; do
     target="${BIN_DIR}/${binary}"
     if [ -e "$target" ] && [ ! -f "$target" ]; then
         echo "install: ${target} is not a regular file; refusing to touch it" >&2
         exit 1
     fi
-    if [ -f "$target" ] && ! cmp -s "${ROOT}/target/${PROFILE}/${binary}" "$target"; then
-        if [ "$binary" = "config" ] && [ "$FORCE" -eq 0 ]; then
-            conflict="$target"
-            break
+    if [ -f "$target" ] && ! cmp -s "${SOURCE_DIR}/${binary}" "$target"; then
+        if [ "$FORCE" -eq 0 ]; then
+            echo "install: ${target} already exists and is not the i3neu binary." >&2
+            echo "        It would be overwritten without your say-so. Choose one:" >&2
+            echo "          scripts/install.sh --force            # overwrite it"
+            echo "          scripts/install.sh --prefix ~/.local  # install into your own bin dir"
+            echo "          (or remove/rename the foreign file first)" >&2
+            exit 1
         fi
-        if [ "$binary" != "config" ]; then
-            if [ "$DRY_RUN" -eq 1 ]; then
-                echo "  would update ${target} (already installed)"
-            else
-                echo "  updating ${target} (already installed)"
-            fi
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "  would update ${target} (already installed)"
+        else
+            echo "  updating ${target} (already installed)"
         fi
     fi
 done
-if [ -n "$conflict" ]; then
-    echo "install: ${conflict} already exists and is not the i3neu binary." >&2
-    echo "        It would be overwritten without your say-so. Choose one:" >&2
-    echo "          scripts/install.sh --force            # overwrite it"
-    echo "          scripts/install.sh --prefix ~/.local  # install into your own bin dir"
-    echo "          (or remove/rename the foreign file first)" >&2
-    exit 1
-fi
 
 # 4. Install: copy, then set the mode explicitly (no reliance on the caller's umask).
 install_one() {
@@ -202,7 +195,7 @@ install_one() {
 }
 
 for binary in $BINARIES; do
-    install_one "${ROOT}/target/${PROFILE}/${binary}" "${BIN_DIR}/${binary}"
+    install_one "${SOURCE_DIR}/${binary}" "${BIN_DIR}/${binary}"
 done
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -218,12 +211,10 @@ case ":${PATH:-}:" in
         echo
         echo "install: ${BIN_DIR} is not in PATH."
         echo "        Add it (for example 'export PATH=\"${BIN_DIR}:\$PATH\"') before"
-        echo "        running 'config' or the Mod4+Shift+c shortcut, which runs that"
-        echo "        command through the PATH the window manager inherited."
+        echo "        running 'i3neu-wm'."
         ;;
 esac
 
 echo
 echo "done. You can now run:"
-echo "  config            # open the configuration editor"
-echo "  i3neu-wm          # start the window manager (Super+Shift+C also opens the editor)"
+echo "  i3neu-wm          # start the window manager"

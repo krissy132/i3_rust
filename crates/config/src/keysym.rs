@@ -315,7 +315,7 @@ pub fn lookup(name: &str) -> Option<u32> {
 /// event, so they cannot be the key part of a useful binding. The numeric
 /// ranges are the frozen `keysymdef.h` families used by X11's modifier-key
 /// classification; keeping the check beside the name table lets every
-/// consumer (the WM grab path, `config --check`, and the GUI) apply exactly
+/// consumer (the WM grab path, `config --check`) apply exactly
 /// the same rule without a second name table.
 pub fn is_modifier_keysym(keysym: u32) -> bool {
     matches!(

@@ -5,8 +5,9 @@ An i3-like tiling window manager written in Rust, built around two principles:
 1. **Unbreakable** — a broken config can never break your session. After a crash
    or restart everything is restored, memory safety eliminates whole classes of
    bugs, and the event loop survives individual faulty X11 requests.
-2. **Easy to configure** — a small GUI app lets you edit the configuration by
-   declaring what should happen when a key combination is pressed.
+2. **Easy to configure** — the configuration is a TOML file you edit with any
+   text editor; `i3neu-wm config check` validates it before it is ever applied.
+   Declare what should happen when a key combination is pressed.
 
 > **i3 attribution:** This project was inspired by
 > [i3](https://github.com/i3/i3), an excellent tiling window manager. Parts of
@@ -23,9 +24,7 @@ An i3-like tiling window manager written in Rust, built around two principles:
 The window manager is usable: tiling, workspaces, floating windows, fullscreen,
 multi-monitor support, click-to-focus, keybindings, a built-in status bar and
 crash recovery all run against a real X server and are covered by real X11
-integration tests. A functional egui/eframe configuration editor is included;
-it edits and validates the same TOML file used by the WM and can trigger an
-IPC reload.
+integration tests.
 
 Crash recovery is real, not a plan: the WM persists the window tree, the window
 registry (tiling/floating state, floating geometry, fullscreen flag, titles) and
@@ -61,8 +60,6 @@ state file only means an empty session — startup is never blocked.
 - IPC protocol (JSON lines over a Unix socket): `status`, `reload`, config
   queries
 - X11 via `x11rb` (pure Rust protocol implementation, no libX11/XCB at runtime)
-- A functional egui/eframe configuration editor for the terminal,
-  keybindings and action payloads, layout policy, appearance, and bar
 
 ## Building
 
@@ -90,7 +87,6 @@ The pinning of the dependencies decides it:
 
 | Source | Minimum |
 |---|---|
-| `egui` / `eframe` 0.38 (GUI) | 1.95 |
 | the project's let-chains | 1.88 |
 | edition 2024 | 1.85 |
 
@@ -100,16 +96,15 @@ Rust >= 1.95). CI uses the latest stable toolchain.
 
 ## Installation
 
-`scripts/install.sh` installs the three binaries — `i3neu-wm`, `i3neu-gui`
-and `config` — into one bin directory:
+`scripts/install.sh` installs the `i3neu-wm` binary into a bin directory:
 
 ```sh
-./scripts/install.sh                      # release binaries into /usr/local/bin
+./scripts/install.sh                      # release binary into /usr/local/bin
 ./scripts/install.sh --prefix ~/.local    # into ~/.local/bin instead
 ./scripts/install.sh --prefix /opt/i3neu  # into /opt/i3neu/bin
 ./scripts/install.sh --profile debug       # use the debug build
 ./scripts/install.sh --dry-run            # only report what would be done
-./scripts/install.sh --force              # overwrite a foreign `config`
+./scripts/install.sh --force              # overwrite a foreign `i3neu-wm`
 ```
 
 - The default prefix is `/usr/local` (bin dir `/usr/local/bin`); that needs
@@ -118,28 +113,18 @@ and `config` — into one bin directory:
 - A user prefix such as `~/.local` (or `$HOME/.local`) works without root.
 - Missing release binaries are detected: the installer only copies, it never
   builds.
-- A foreign binary named `config` is never overwritten without `--force`;
-  the other two binaries are updated in place when a newer version is
-  installed.
-- `config` is only available after that step: the default `Mod4+Shift+C`
-  binding runs the command name `config` through the shell, so the install bin
-  directory must be in the `PATH` the window manager inherited.
+- A foreign binary named `i3neu-wm` is never overwritten without `--force`.
+- `i3neu-wm` must be in the `PATH` the window manager inherits.
 
-PATH prerequisites: the directory that received the binaries must be in `PATH`
-(for `config` and the `Mod4+Shift+C` shortcut to resolve), and a graphical
-session (`DISPLAY`) is needed for the editor.
+PATH prerequisites: the directory that received the binary must be in `PATH`.
 
 ## Running
 
 ```sh
 # start the window manager (no subcommand also starts it)
 cargo run -p i3neu-wm
-
-# open the configuration editor (two ways, one program)
-cargo run -p i3neu-gui                                  # the editor itself
-cargo run -p i3neu-gui --bin config                     # the terminal command
 # or, after scripts/install.sh, from any directory:
-config
+i3neu-wm
 
 # talk to the running WM (same binary, client subcommands)
 i3neu-wm status
@@ -151,39 +136,12 @@ The binary from `crates/wm` is called `i3neu-wm`. `i3neu-wm run` accepts
 <display>`. The IPC socket defaults to
 `$XDG_RUNTIME_DIR/i3neu/ipc.sock`; `$I3NEU_IPC_SOCKET` overrides it.
 
-`config` and the `Mod4+Shift+C` shortcut are available after the
-[Installation](#installation) step; see there for the `PATH` prerequisites.
-
-### The configuration editor: two entry points, one program
-
-`Super + Shift + C` opens the configuration editor, and so does `config` in any
-terminal. Both run the **same** `i3neu-gui` binary:
-
-- the shortcut is an ordinary keybinding in the config file
-  (`keys = "Mod4+Shift+c"`, `action = { type = "spawn", command = "config" }`),
-  so it is changed exactly like every other binding — rebind it, or use another
-  command, and the shortcut changes with it;
-- `config` is a small launcher: it resolves `i3neu-gui` (explicit
-  `I3NEU_GUI_BINARY` → the binary installed next to it → `PATH`), starts it as
-  its own process in its own process group, and returns immediately — it never
-  waits for the editor window to close, and the WM's event loop is never blocked
-  by it;
-- the editor edits the same `config.toml` the WM uses (`I3NEU_CONFIG_PATH` →
-  XDG default, resolved by both), and it reloads the WM over the same IPC socket
-  as before.
-
-If the WM was started with explicit `--config` / `--socket` paths, the editor it
-starts (through the shortcut or `config`) receives the running WM's actual
-config file and IPC socket through `I3NEU_CONFIG_PATH` and `I3NEU_IPC_SOCKET`.
-Without them, the editor resolves the standard paths itself.
-
-Prerequisites: a graphical session (`DISPLAY`), the installed editor binary, and
-— only for the automatic reload after a save — a running WM. A missing or
-unreachable WM socket never prevents the editor from starting; it only means a
-save cannot reload anything, and the editor says so in its status line. Only one
-editor runs at a time: a second `config` (or shortcut press) reports that the
-editor is already open instead of opening a second window over the same config
-file.
+The `Mod4+Shift+E` shortcut is a built-in default keybinding, available after
+the [Installation](#installation) step. It opens a confirmation dialog; only an
+explicit confirmation shuts the window manager down. Client windows and the X
+server are never touched. It is an ordinary binding: users can rebind it or
+point it at another action in the same `[[keybinding]]` table; the WM never
+hard-codes it.
 
 ## Configuration
 
@@ -335,44 +293,23 @@ Num Lock). Pressing a bound combination runs its action:
 | `toggle_fullscreen` | toggles the EWMH fullscreen state; the tiling/floating base state is preserved |
 | `kill` | asks the client politely with `WM_DELETE_WINDOW` when it offers the protocol, otherwise closes its connection |
 | `reload` | atomically re-reads the config and re-grabs, from a keybinding *and* from an IPC `reload` request |
-| `spawn` / `exec` | the default `Mod4+Shift+c` binding starts the installed `config` command, which launches the configuration editor without blocking the event loop |
+| `exit` | shows a confirmation dialog on the WM's display; only an explicit confirmation shuts the WM down. Client windows and the X server are never touched. |
 
 The built-in default config binds `Mod4+Return` (spawn), `Mod4+d` (rofi), `Mod4+q`
-(kill), `Mod4+r` (reload), `Mod4+{Left,Right,Up,Down}` (focus),
-`Mod4+Shift+{Left,Right,Up,Down}` (move), `Mod4+Shift+c` (open the
-configuration editor, by running the `config` command), `Mod4+1..9` (workspace)
+(kill), `Mod4+r` (reload), `Mod4+Shift+E` (exit — confirmation dialog first),
+`Mod4+{Left,Right,Up,Down}` (focus),
+`Mod4+Shift+{Left,Right,Up,Down}` (move), `Mod4+1..9` (workspace)
 and `Mod4+Shift+1..9` (move to workspace).
 
 An existing config file does not have to contain the new default bindings.
 When a config is loaded, the built-in default keybindings that the config may
 predate are added to the in-memory config; the file is never rewritten. A
 binding for the same combination is never replaced: if the config already
-binds `Mod4+Shift+c`, that binding (with its own action) wins.
+binds that combination, that binding (with its own action) wins.
 
 An unknown key name, a key another client already holds, or a command that
 cannot be started is logged and skipped: the rest of the bindings keep working,
 and the WM never stops.
-
-## Configuration GUI
-
-Run `cargo run -p i3neu-gui` (or `config` after installing, see “Running”) to
-open the editor. It reads and writes the same `config.toml` as the WM and
-provides controls for the terminal command, keybindings and action payloads,
-layout policy, appearance colors/cursor, bar fields, and bar-module enablement.
-
-Saving validates the edited configuration, verifies an exact TOML round trip,
-writes the file atomically, and asks a running WM to reload it over IPC.
-Invalid edits are reported in the editor and are not written.
-
-The editor is one application with two entry points: the `i3neu-gui` binary
-itself and the `config` terminal command, which starts that very binary (the
-WM's default `Mod4+Shift+c` binding runs that same command). Both therefore
-share the config file and the IPC socket.
-
-Monitor placement/scaling/primary selection, DPMS, and root background images
-are not implemented by the WM, so they are not offered as functional GUI
-controls. Existing values for those sections are preserved, and the
-background-image field remains read-only.
 
 ## Crash recovery
 
@@ -388,10 +325,14 @@ unified window registry per workspace). Files from versions 1, 2 and 3 are
 migrated through the v1 → v2 → v3 → v4 chain on load. If the main file is
 unusable, the WM tries the rolling `state.json.bak` and then the immutable
 `state.json.pre-v4` backup before starting with an empty session. Writes
-happen on a dedicated thread, so the event loop never blocks on disk. There
-is no controlled restart/shutdown IPC command yet: the pending state is
-flushed on a normal process exit, and after `kill -9` the restored state is
+happen on a dedicated thread, so the event loop never blocks on disk. On a
+normal exit the pending state is flushed; after `kill -9` the restored state is
 the last complete state that reached disk.
+
+A controlled shutdown is available via `Super + Shift + E` (confirmation dialog
+first) or via an IPC `exit` request. Shutting down the window manager does **not**
+close any client windows and does **not** stop the X server — it only ends the
+`i3neu-wm` process itself.
 
 ## Architecture
 
@@ -402,7 +343,6 @@ crates/
 ├── protocol/   # IPC message types (JSON) + line framing + Unix socket layer
 ├── wm/         # binary: x11rb event loop, EWMH, keybindings, bar startup, CLI
 ├── bar/        # status bar: EWMH dock, struts, modules, rendering
-└── gui/        # functional egui/eframe configuration editor
 ```
 
 ## License

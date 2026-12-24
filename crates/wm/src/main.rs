@@ -250,8 +250,8 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     if is_first_run || matches!(report.source, i3neu_config::ConfigSource::Builtin) {
         tracing::info!(
             "default keybindings: Mod4+Return=Terminal({}), Mod4+d=Rofi, Mod4+q=Kill, \
-             Mod4+Arrows=Focus, Mod4+1..9=Workspaces, Mod4+Shift+1..9=MoveToWorkspace, \
-             Mod4+r=Reload",
+             Mod4+Shift+E=Exit, Mod4+Arrows=Focus, Mod4+1..9=Workspaces, \
+             Mod4+Shift+1..9=MoveToWorkspace, Mod4+r=Reload",
             config.terminal.command
         );
     }
@@ -355,21 +355,28 @@ fn run_wm(args: cli::RunArgs) -> Result<(), String> {
     if let Some(receiver) = state.take_action_receiver() {
         backend.set_action_receiver(receiver);
     }
-    std::thread::Builder::new()
+    let ipc_shutdown = Arc::new(AtomicBool::new(false));
+    let ipc_shutdown_thread = Arc::clone(&ipc_shutdown);
+    let ipc_thread = std::thread::Builder::new()
         .name("i3neu-ipc".to_owned())
         .spawn(move || {
-            if let Err(err) = i3neu_wm::server::serve(state, &socket_path) {
+            if let Err(err) =
+                i3neu_wm::server::serve_with_shutdown(state, &socket_path, ipc_shutdown_thread)
+            {
                 tracing::error!(%err, "IPC server stopped");
             }
         })
         .map_err(|err| format!("IPC server thread: {err}"))?;
-    // Dropping the JoinHandle detaches the thread; the process exits when
-    // the X11 loop returns.
 
     // Run the X11 event loop (this blocks until the WM exits)
     let result = backend
         .run()
         .map_err(|err| format!("X11 event loop: {err}"));
+
+    // Controlled shutdown: stop and join the IPC server (its socket file is
+    // removed by serve_with_shutdown), then stop the bar thread and join it.
+    ipc_shutdown.store(true, Ordering::Release);
+    let _ = ipc_thread.join();
 
     // Signal the bar and interrupt its blocking X11/deadline wait directly;
     // no shutdown-polling helper thread is needed.

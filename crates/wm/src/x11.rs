@@ -45,6 +45,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::X11Error;
 use x11rb::{CURRENT_TIME, NONE};
 
+use crate::exit_dialog::{DialogOutcome, ExitDialog};
 use crate::keysym::{self, Grab, GrabPlan, KeyboardFacts};
 use crate::persist::{self, PersistedState, PersistedStateV4, Persister, STATE_VERSION};
 use crate::power::{DpmsBackend, DpmsState, PowerController};
@@ -100,6 +101,14 @@ const PUT_IMAGE_REQUEST_OVERHEAD: usize = 24;
 /// absent from every production and release build.
 #[cfg(feature = "test-hooks")]
 const PANIC_HOOK_ENV_VAR: &str = "I3NEU_TEST_PANIC_AFTER_EVENTS";
+
+/// Test hook: when `I3NEU_TEST_PAUSE_BEFORE_DRAIN_MS=<n>` is set, the event
+/// loop pauses for that many milliseconds before the pre-poll event drain
+/// while the exit dialog is open. Tests use this window to deliver a
+/// confirmation event that is buffered before the drain runs, proving the
+/// loop checks the resulting shutdown state before blocking in `poll()`.
+#[cfg(feature = "test-hooks")]
+const PAUSE_BEFORE_DRAIN_ENV_VAR: &str = "I3NEU_TEST_PAUSE_BEFORE_DRAIN_MS";
 
 /// Is the process with this PID still running?
 ///
@@ -759,6 +768,23 @@ fn holds_combination(grabs: &[Grab], grab: &Grab) -> bool {
         .any(|held| held.keycode == grab.keycode && held.modifiers == grab.modifiers)
 }
 
+/// Explicit lifecycle of a controlled WM shutdown.
+///
+/// `ExitRequested` is a transient transition while the dialog is being
+/// created; `DialogShown` means exactly one dialog is active. Only the
+/// confirmed dialog outcome may enter `Confirmed`; `ShuttingDown`/`Done` make
+/// the cleanup path idempotent no matter how often it is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownState {
+    Idle,
+    ExitRequested,
+    DialogShown,
+    Cancelled,
+    Confirmed,
+    ShuttingDown,
+    Done,
+}
+
 /// Window attributes most recently sent to the X server. Keeping this small
 /// applied-state cache lets focus changes avoid resending identical geometry
 /// and lets appearance reloads update only colors that really changed.
@@ -862,6 +888,21 @@ pub struct X11Backend {
     published_active_window: Option<Window>,
     /// Applies `[power]` DPMS settings and restores the previous state on exit.
     power: PowerController,
+    /// Explicit shutdown lifecycle (idle, dialog, confirmed, shutting down).
+    shutdown_state: ShutdownState,
+    /// The single active exit confirmation dialog, integrated into this event
+    /// loop as plain state (never a second event loop).
+    exit_dialog: Option<ExitDialog>,
+    /// Mouse button whose root-grab press was deliberately suppressed while
+    /// the modal exit dialog was open. Its matching release is consumed the
+    /// same way instead of being replayed to the background client.
+    suppressed_button: Option<u8>,
+    /// EWMH `_NET_SUPPORTING_WM_CHECK` helper window created by `init_ewmh`.
+    supporting_window: Option<Window>,
+    /// Whether this instance actually initialized and owns the EWMH root
+    /// properties. A rejected second instance fails before `init_ewmh`, and
+    /// its cleanup must never delete the running WM's properties.
+    ewmh_owned: bool,
 }
 
 /// x11rb-backed implementation of [`DpmsBackend`].
@@ -932,9 +973,12 @@ impl DpmsBackend for X11Dpms<'_> {
 
 impl Drop for X11Backend {
     fn drop(&mut self) {
-        let mut dpms = X11Dpms { conn: &self.conn };
-        self.power.restore_on_exit(&mut dpms);
-        let _ = self.conn.flush();
+        // Run the same central cleanup if the backend is dropped without a
+        // completed `run()` shutdown (startup error, transport loss, panic).
+        // It is idempotent; `Done` means every resource was already released.
+        if self.shutdown_state != ShutdownState::Done {
+            self.shutdown_cleanup();
+        }
     }
 }
 
@@ -1024,6 +1068,11 @@ impl X11Backend {
             published_window_desktops: HashMap::new(),
             published_active_window: None,
             power: PowerController::default(),
+            shutdown_state: ShutdownState::Idle,
+            exit_dialog: None,
+            suppressed_button: None,
+            supporting_window: None,
+            ewmh_owned: false,
         };
         backend.resolve_atoms();
 
@@ -1041,10 +1090,9 @@ impl X11Backend {
             backend.wakeup = Some(Wakeup);
         }
 
-        // Set a solid dark background on the root window so the screen isn't
-        // the default X11 stipple pattern. #1e1e2e (RGB 30,30,46) — a dark
-        // blue-grey that looks clean and modern.
-        backend.set_root_background();
+        // The root background is applied by `set_config`/`apply_appearance`
+        // after this instance has claimed the display. Doing it here would
+        // let a rejected second WM overwrite the running WM's root background.
 
         // Detect monitors via RandR
         backend.detect_monitors();
@@ -1973,6 +2021,7 @@ impl X11Backend {
     /// WM check window (a child of the root) as required by the EWMH spec.
     /// Call this after `subscribe()` has installed `SUBSTRUCTURE_REDIRECT`.
     pub fn init_ewmh(&mut self) {
+        self.ewmh_owned = true;
         tracing::debug!(
             net_supported = self.atoms.net_supported,
             net_supporting_wm_check = self.atoms.net_supporting_wm_check,
@@ -2008,8 +2057,9 @@ impl X11Backend {
             // Map it so it exists (required by EWMH)
             let _ = self.conn.map_window(supporting_window);
 
-            // Store the supporting window ID so we can exclude it from management
-            // self.supporting_window = Some(supporting_window); // Field removed
+            // Remember the helper window so shutdown can destroy it and no
+            // stale supporting check survives this WM instance.
+            self.supporting_window = Some(supporting_window);
 
             // Set _NET_SUPPORTING_WM_CHECK on the root window to point to our window
             let data = supporting_window.to_ne_bytes();
@@ -2495,32 +2545,41 @@ impl X11Backend {
     fn refresh_button_grabs(&mut self) {
         let lock_bits = self.keyboard.as_ref().map(|k| k.lock_bits).unwrap_or(0);
 
-        // We grab Button 1 (left click) with no modifiers and all lock variants.
-        // The grab is on the root window with owner_events=false and
-        // GrabMode::ASYNC for both pointer and keyboard.
+        // Normally we grab only Button 1 (left click) for click-to-focus.
+        // While the modal exit dialog is open we temporarily grab every
+        // common mouse button so background clicks of any button are
+        // consumed by the WM instead of reaching the application underneath;
+        // only clicks on the dialog itself are replayed. All grabs remain
+        // passive on the root window with owner_events=false, so at rest the
+        // pointer is never actively grabbed or confined.
+        let buttons: Vec<u8> = if self.exit_dialog.is_some() {
+            (1u8..=9).collect()
+        } else {
+            vec![1]
+        };
         let base_mask = 0u16;
         let grab_masks = keysym::grab_variants(base_mask, lock_bits);
 
         let previous = self.installed_button_grabs.clone();
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-
-        for mask in &grab_masks {
-            if !previous
-                .iter()
-                .any(|g| g.modifiers == ModMask::from(*mask) && g.button == ButtonIndex::from(1u8))
-            {
-                added.push(ButtonGrab {
-                    button: ButtonIndex::from(1u8),
+        let mut desired = Vec::with_capacity(buttons.len() * grab_masks.len());
+        for button in buttons {
+            for mask in &grab_masks {
+                desired.push(ButtonGrab {
+                    button: ButtonIndex::from(button),
                     modifiers: ModMask::from(*mask),
                 });
             }
         }
-        for g in &previous {
-            if !grab_masks.contains(&u16::from(g.modifiers)) || g.button != ButtonIndex::from(1u8) {
-                removed.push(*g);
-            }
-        }
+        let added: Vec<ButtonGrab> = desired
+            .iter()
+            .copied()
+            .filter(|grab| !previous.contains(grab))
+            .collect();
+        let removed: Vec<ButtonGrab> = previous
+            .iter()
+            .copied()
+            .filter(|grab| !desired.contains(grab))
+            .collect();
 
         if added.is_empty() && removed.is_empty() {
             tracing::debug!(
@@ -2720,6 +2779,12 @@ impl X11Backend {
     /// stay active.
     fn apply_pending_config(&mut self) {
         let start = Instant::now();
+        // A reload must not re-grab keys or rearrange the session while the
+        // modal dialog is open or a shutdown is in progress. The signal stays
+        // pending and applies after a cancellation.
+        if !self.accepts_user_actions() {
+            return;
+        }
         let Some(signal) = self.reload_signal.as_ref() else {
             return;
         };
@@ -2764,7 +2829,29 @@ impl X11Backend {
         if !actions.is_empty() {
             tracing::debug!(count = actions.len(), "processing X11 actions");
         }
+        // Once an exit dialog is active or a shutdown has started, user
+        // actions must not mutate the session anymore. The dialog outcome is
+        // the only transition to a confirmed shutdown.
+        if !self.accepts_user_actions() {
+            if !actions.is_empty() {
+                tracing::debug!(
+                    count = actions.len(),
+                    "ignoring X11 actions during exit dialog/shutdown"
+                );
+            }
+            return;
+        }
         for action in actions {
+            // An earlier action in this batch (notably `Exit`) may have opened
+            // the modal dialog or started shutdown. Re-check before every
+            // action so stale queued actions cannot mutate the session.
+            if !self.accepts_user_actions() {
+                tracing::debug!(
+                    state = ?self.shutdown_state,
+                    "ignoring remaining X11 actions during exit dialog/shutdown"
+                );
+                break;
+            }
             match action {
                 X11Action::FocusWindow { window_id } => {
                     tracing::debug!(window = window_id, "handling FocusWindow action");
@@ -2777,6 +2864,10 @@ impl X11Backend {
                 X11Action::MoveWindowToWorkspace { number } => {
                     tracing::debug!(workspace = number, "handling MoveWindowToWorkspace action");
                     self.handle_move_window_to_workspace(number);
+                }
+                X11Action::Exit => {
+                    tracing::debug!("handling Exit action");
+                    self.request_exit_dialog();
                 }
             }
         }
@@ -2889,6 +2980,39 @@ impl X11Backend {
         }
     }
 
+    /// Test-only pause before the pre-poll event drain while the exit dialog
+    /// is open. See [`PAUSE_BEFORE_DRAIN_ENV_VAR`].
+    #[cfg(feature = "test-hooks")]
+    fn pause_before_drain_hook(&self) {
+        if !matches!(self.shutdown_state, ShutdownState::DialogShown) {
+            return;
+        }
+        let Ok(ms) = std::env::var(PAUSE_BEFORE_DRAIN_ENV_VAR) else {
+            return;
+        };
+        let Ok(ms) = ms.trim().parse::<u64>() else {
+            return;
+        };
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+
+    /// Production builds: no hook, no environment lookup, no overhead.
+    #[cfg(not(feature = "test-hooks"))]
+    fn pause_before_drain_hook(&self) {}
+
+    /// Finish the loop if a dialog decision confirmed shutdown (or cleanup
+    /// already completed). Safe to call anywhere outside event dispatch.
+    fn handle_confirmed_shutdown(&mut self) -> bool {
+        if self.shutdown_state == ShutdownState::Confirmed {
+            tracing::info!("exit confirmed; shutting down the event loop");
+            self.begin_shutdown();
+            return true;
+        }
+        self.shutdown_state == ShutdownState::Done
+    }
+
     /// Run the event loop until the connection dies or the process is killed.
     ///
     /// The loop blocks in `poll()` on two file descriptors:
@@ -2932,15 +3056,27 @@ impl X11Backend {
                 self.reap_children();
                 // Process pending X11 actions from the IPC thread.
                 self.process_pending_actions();
+                // Only a confirmed dialog outcome enters `Confirmed`; this is
+                // the single place that starts the central shutdown.
+                if self.handle_confirmed_shutdown() {
+                    return Ok(());
+                }
                 // Flush any X11 requests issued by action handlers (e.g. set_input_focus).
                 if let Err(err) = self.conn.flush() {
                     tracing::error!(%err, "failed to flush X11 requests after action processing");
                 }
+                self.pause_before_drain_hook();
                 // `apply_pending_config` can read the keyboard mapping; such a
                 // reply-waiting call may already have pulled events off the
                 // socket into x11rb's queue. Dispatch them before blocking, or
                 // `poll()` would never wake up for them.
                 self.drain_pending_events()?;
+                // Draining buffered events can carry the dialog's confirmation.
+                // Check before `poll()`: with no further X11 event arriving, a
+                // confirmed shutdown would otherwise stay blocked forever.
+                if self.handle_confirmed_shutdown() {
+                    return Ok(());
+                }
 
                 // Block until an fd is ready. Only a child that fell back to
                 // idle reaping needs the loop to wake up periodically.
@@ -3020,6 +3156,10 @@ impl X11Backend {
                 let loop_start = Instant::now();
                 self.apply_pending_config();
                 self.reap_children();
+                self.process_pending_actions();
+                if self.handle_confirmed_shutdown() {
+                    return Ok(());
+                }
                 match self.conn.poll_for_event() {
                     Ok(Some(event)) => self.handle_event_safely(&event),
                     Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
@@ -3097,6 +3237,19 @@ impl X11Backend {
     fn handle_event(&mut self, event: &Event) {
         let start = Instant::now();
         tracing::trace!(event = ?event, "received event");
+        // The exit dialog is state of this event loop: route only its own
+        // events to it, then keep processing normal WM events as usual.
+        if self.route_exit_dialog_event(event) {
+            return;
+        }
+        if matches!(
+            self.shutdown_state,
+            ShutdownState::Confirmed | ShutdownState::ShuttingDown | ShutdownState::Done
+        ) {
+            // Confirmation is final: ignore any event already queued behind the
+            // confirming key/click, including repeated exit or close events.
+            return;
+        }
         match event {
             Event::MapRequest(req) => self.on_map_request(req),
             Event::MapNotify(notify) => self.on_map_notify(notify),
@@ -3557,6 +3710,10 @@ impl X11Backend {
 
     /// A key was pressed: find the binding that owns it and run its action.
     fn on_key_press(&mut self, press: &KeyPressEvent) {
+        if !self.accepts_user_actions() {
+            tracing::debug!("key press ignored while exit dialog/shutdown is active");
+            return;
+        }
         let Some(keyboard) = self.keyboard.as_ref() else {
             tracing::debug!("no keyboard mapping; key press ignored");
             return;
@@ -3601,6 +3758,27 @@ impl X11Backend {
     /// `AllowEvents::ReplayPointer` to pass the event through to the target
     /// window so the application receives the click.
     fn on_button_press(&mut self, press: &ButtonPressEvent) {
+        // While the modal exit dialog is open, only clicks on the dialog itself
+        // may pass through (so its buttons keep working). Every background
+        // click is consumed by the WM: the root passive grab receives it, and
+        // `AsyncPointer` thaws the SYNC pointer without replaying the event to
+        // the client underneath.
+        if let Some(dialog_window) = self.exit_dialog.as_ref().map(ExitDialog::window) {
+            self.suppressed_button = Some(press.detail);
+            let _ = self.conn.allow_events(Allow::ASYNC_POINTER, CURRENT_TIME);
+            if press.child == dialog_window && press.detail == 1 {
+                let outcome = match self.exit_dialog.as_mut() {
+                    Some(dialog) => dialog.handle_root_click(press.root_x, press.root_y),
+                    None => DialogOutcome::None,
+                };
+                if outcome.is_decided() {
+                    self.resolve_exit_dialog(outcome);
+                }
+            }
+            return;
+        }
+        self.suppressed_button = None;
+
         // Only handle left-click (button 1) for focus. Other buttons are ignored
         // to avoid interfering with application-specific mouse handling.
         if press.detail != 1 {
@@ -3620,10 +3798,10 @@ impl X11Backend {
             return;
         }
 
-        if !self.sess().is_managed(window) {
-            // Click on an unmanaged window (dock, panel, override-redirect, etc.)
-            // should not change focus of managed windows.
-            // Still replay the event so the application receives it.
+        if !self.sess().is_managed(window) || !self.accepts_user_actions() {
+            // Click on an unmanaged window (dock, panel, override-redirect,
+            // etc.) or during shutdown must not change focus of managed
+            // windows. Still replay the event so the target receives the click.
             let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
             return;
         }
@@ -3644,12 +3822,18 @@ impl X11Backend {
         }
     }
 
-    /// A mouse button was released. We just replay the event so the application
-    /// receives it. The grab uses SYNC mode for the pointer, so both press and
-    /// release events are frozen until we call AllowEvents.
-    fn on_button_release(&mut self, _release: &ButtonReleaseEvent) {
-        // Replay the pointer event so the application receives the release.
-        let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+    /// A mouse button was released. Normally replay the event so the
+    /// application receives it; a press suppressed by the modal exit dialog
+    /// consumes its release too. The grab uses SYNC mode for the pointer, so
+    /// both press and release events are frozen until we call AllowEvents.
+    fn on_button_release(&mut self, release: &ButtonReleaseEvent) {
+        if self.suppressed_button == Some(release.detail) {
+            self.suppressed_button = None;
+            let _ = self.conn.allow_events(Allow::ASYNC_POINTER, CURRENT_TIME);
+        } else {
+            // Replay the pointer event so the application receives the release.
+            let _ = self.conn.allow_events(Allow::REPLAY_POINTER, CURRENT_TIME);
+        }
     }
 
     /// Execute one action. Never fatal: a failure is logged and the loop keeps
@@ -3675,7 +3859,303 @@ impl X11Backend {
             Action::MoveToWorkspace { number } => self.move_window_to_workspace(*number),
             Action::ToggleFloat => self.toggle_floating(),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::Exit => self.request_exit_dialog(),
         }
+    }
+
+    /// Whether ordinary user actions may run right now.
+    ///
+    /// The modal exit dialog and every state from `Confirmed` onwards block
+    /// new focus/move/workspace/key actions; `Cancelled` returns to normal.
+    fn accepts_user_actions(&self) -> bool {
+        matches!(
+            self.shutdown_state,
+            ShutdownState::Idle | ShutdownState::Cancelled
+        )
+    }
+
+    /// Show a confirmation dialog, integrated into this event loop.
+    ///
+    /// The dialog owns only X11 IDs; its events are routed here by
+    /// `handle_event`. Repeated requests while a dialog is active are ignored.
+    /// It never grabs or confines the pointer; the temporary keyboard grab is
+    /// released by `ExitDialog::close`.
+    fn request_exit_dialog(&mut self) {
+        if !self.accepts_user_actions() {
+            tracing::debug!(
+                state = ?self.shutdown_state,
+                "exit request ignored: dialog active or shutdown already started"
+            );
+            return;
+        }
+        // `Cancelled` is a resting state: transition explicitly so a new
+        // request starts from a known state and cannot create two dialogs.
+        self.shutdown_state = ShutdownState::ExitRequested;
+
+        let monitor = {
+            let session = self.sess();
+            session
+                .workspace_screen(session.current_workspace())
+                .unwrap_or(self.screen_rect)
+        };
+        // Capture the real X11 focus so cancel restores exactly what the user
+        // had before the dialog, even when it was not a managed window.
+        let previous_focus = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.focus)
+            .or_else(|| self.sess().focused())
+            .unwrap_or_else(|| Window::from(u32::from(InputFocus::POINTER_ROOT)));
+
+        let dialog = match ExitDialog::new(
+            &self.conn,
+            self.root,
+            self.depth,
+            self.visual,
+            monitor,
+            previous_focus,
+        ) {
+            Ok(dialog) => dialog,
+            Err(err) => {
+                tracing::warn!(%err, "could not create exit dialog");
+                self.shutdown_state = ShutdownState::Cancelled;
+                return;
+            }
+        };
+        // Install the temporary mouse grabs before the dialog window is
+        // mapped: a click arriving right after it appears must already be
+        // consumed instead of slipping through to the background client.
+        self.exit_dialog = Some(dialog);
+        self.refresh_button_grabs();
+        let show_result = match self.exit_dialog.as_mut() {
+            Some(dialog) => dialog.show(&self.conn),
+            None => {
+                self.shutdown_state = ShutdownState::Cancelled;
+                self.refresh_button_grabs();
+                return;
+            }
+        };
+        if let Err(err) = show_result {
+            tracing::warn!(%err, "could not show exit dialog");
+            if let Some(mut dialog) = self.exit_dialog.take() {
+                let _ = dialog.close(&self.conn);
+            }
+            self.shutdown_state = ShutdownState::Cancelled;
+            self.refresh_button_grabs();
+            return;
+        }
+        self.shutdown_state = ShutdownState::DialogShown;
+        tracing::info!("exit confirmation dialog shown");
+    }
+
+    /// Route dialog-targeted X11 events to the active dialog.
+    ///
+    /// Returns `true` when the event belonged to the dialog and must not be
+    /// handled as a normal WM event. All other events keep their usual path.
+    fn route_exit_dialog_event(&mut self, event: &Event) -> bool {
+        let Some(dialog) = self.exit_dialog.as_ref() else {
+            return false;
+        };
+        let dialog_window = dialog.window();
+        let targets_dialog = match event {
+            Event::Expose(ev) => ev.window == dialog_window,
+            Event::MotionNotify(ev) => ev.event == dialog_window,
+            Event::ButtonPress(ev) => ev.event == dialog_window,
+            Event::ButtonRelease(ev) => ev.event == dialog_window,
+            Event::KeyPress(ev) => ev.event == dialog_window,
+            Event::KeyRelease(ev) => ev.event == dialog_window,
+            _ => false,
+        };
+        if !targets_dialog {
+            return false;
+        }
+        let keysym = if let Event::KeyPress(press) = event {
+            self.keyboard
+                .as_ref()
+                .and_then(|keyboard| keyboard.facts.keysym_of(press.detail, 0))
+        } else {
+            None
+        };
+        let outcome = {
+            let Some(dialog) = self.exit_dialog.as_mut() else {
+                return false;
+            };
+            dialog.handle_event(&self.conn, event, keysym)
+        };
+        if outcome.is_decided() {
+            self.resolve_exit_dialog(outcome);
+        }
+        true
+    }
+
+    /// Apply the user's dialog decision. Only `Confirmed` can lead to shutdown;
+    /// `Cancelled` restores focus, closes the dialog, and returns to normal.
+    fn resolve_exit_dialog(&mut self, outcome: DialogOutcome) {
+        let Some(mut dialog) = self.exit_dialog.take() else {
+            return;
+        };
+        match outcome {
+            DialogOutcome::Confirmed => {
+                if let Err(err) = dialog.close(&self.conn) {
+                    tracing::warn!(%err, "could not close exit dialog after confirmation");
+                }
+                self.shutdown_state = ShutdownState::Confirmed;
+                tracing::info!("exit confirmed through dialog");
+            }
+            DialogOutcome::Cancelled => {
+                dialog.restore_focus(&self.conn);
+                if let Err(err) = dialog.close(&self.conn) {
+                    tracing::warn!(%err, "could not close exit dialog after cancellation");
+                }
+                self.shutdown_state = ShutdownState::Cancelled;
+                tracing::info!("exit cancelled through dialog");
+            }
+            DialogOutcome::None => {
+                self.exit_dialog = Some(dialog);
+            }
+        }
+        // Drop the temporary dialog mouse grabs (or restore the normal
+        // click-to-focus grab plan) as soon as the dialog closes.
+        self.refresh_button_grabs();
+    }
+
+    /// Enter the central shutdown cleanup. Idempotent and never touches client
+    /// windows or the X server process.
+    fn begin_shutdown(&mut self) {
+        if matches!(
+            self.shutdown_state,
+            ShutdownState::ShuttingDown | ShutdownState::Done
+        ) {
+            return;
+        }
+        self.shutdown_state = ShutdownState::ShuttingDown;
+        tracing::info!("starting controlled WM shutdown");
+        self.shutdown_cleanup();
+    }
+
+    /// Release every resource owned by this WM instance exactly once.
+    ///
+    /// Called by `begin_shutdown` and, as a fallback for abnormal exits, by
+    /// `Drop`. It closes the dialog, releases grabs, removes our EWMH root
+    /// properties, destroys the supporting window, clears root subscriptions,
+    /// restores cursor/DPMS, reaps exited children and flushes the connection.
+    /// Client windows are deliberately left mapped and alive.
+    fn shutdown_cleanup(&mut self) {
+        if self.shutdown_state == ShutdownState::Done {
+            return;
+        }
+        self.shutdown_state = ShutdownState::ShuttingDown;
+
+        if let Some(mut dialog) = self.exit_dialog.take()
+            && let Err(err) = dialog.close(&self.conn)
+        {
+            tracing::warn!(%err, "could not close active exit dialog during shutdown");
+        }
+
+        let keyboard_grabs = std::mem::take(&mut self.installed_grabs);
+        self.ungrab_keys(&keyboard_grabs);
+        let button_grabs = std::mem::take(&mut self.installed_button_grabs);
+        self.ungrab_buttons(&button_grabs);
+
+        // Clear our root event mask (including SubstructureRedirect) and RandR
+        // event selection. This releases the display for the next WM.
+        if let Err(err) = self
+            .conn
+            .change_window_attributes(
+                self.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )
+            .map_err(|err| err.to_string())
+            .and_then(|cookie| cookie.check().map_err(|err| err.to_string()))
+        {
+            tracing::debug!(%err, "could not clear root event mask during shutdown");
+        }
+        if let Err(err) = self
+            .conn
+            .randr_select_input(self.root, NotifyMask::from(0u8))
+            .map_err(|err| err.to_string())
+            .and_then(|cookie| cookie.check().map_err(|err| err.to_string()))
+        {
+            tracing::debug!(%err, "could not clear RandR input selection during shutdown");
+        }
+
+        if self.ewmh_owned {
+            self.ewmh_owned = false;
+            for atom in [
+                self.atoms.net_supported,
+                self.atoms.net_supporting_wm_check,
+                self.atoms.net_active_window,
+                self.atoms.net_client_list,
+                self.atoms.net_desktop_names,
+                self.atoms.net_number_of_desktops,
+                self.atoms.net_current_desktop,
+            ] {
+                if atom == 0 {
+                    continue;
+                }
+                if let Err(err) = self
+                    .conn
+                    .delete_property(self.root, atom)
+                    .map_err(|err| err.to_string())
+                    .and_then(|cookie| cookie.check().map_err(|err| err.to_string()))
+                {
+                    tracing::debug!(
+                        %err,
+                        atom,
+                        "could not delete EWMH root property during shutdown"
+                    );
+                }
+            }
+        }
+
+        // Remove the single-instance PID property only if it still names this
+        // process (never clobber a newer instance).
+        let pid_atom = self.intern_atom(WM_PID_ATOM_NAME, true);
+        if pid_atom != 0
+            && self.read_recorded_pid(pid_atom) == Some(std::process::id())
+            && let Err(err) = self
+                .conn
+                .delete_property(self.root, pid_atom)
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()))
+        {
+            tracing::debug!(%err, "could not delete WM PID property during shutdown");
+        }
+
+        if let Some(supporting) = self.supporting_window.take()
+            && let Err(err) = self
+                .conn
+                .destroy_window(supporting)
+                .map_err(|err| err.to_string())
+                .and_then(|cookie| cookie.check().map_err(|err| err.to_string()))
+        {
+            tracing::debug!(%err, "could not destroy EWMH supporting window during shutdown");
+        }
+
+        if (self.custom_cursor.is_some() || self.cursor_image_path.is_some())
+            && let Err(err) = self.reset_cursor_to_default()
+        {
+            tracing::debug!(%err, "could not restore default cursor during shutdown");
+        }
+        {
+            let mut dpms = X11Dpms { conn: &self.conn };
+            self.power.restore_on_exit(&mut dpms);
+        }
+        self.reap_children();
+        // Stop and join the background state writer so the final state is
+        // flushed before the process exits. Never blocks on client cleanup.
+        self.persister.take();
+
+        let _ = self.conn.flush();
+        self.shutdown_state = ShutdownState::Done;
+        tracing::info!("controlled WM shutdown cleanup complete");
+    }
+
+    /// Read-only view of the shutdown lifecycle (for unit tests).
+    pub fn shutdown_state(&self) -> ShutdownState {
+        self.shutdown_state
     }
 
     // -----------------------------------------------------------------------
@@ -4591,7 +5071,9 @@ impl X11Backend {
             self.applied_windows.insert(window, desired);
         }
 
-        if let Some(focused) = focused {
+        if let Some(focused) = focused
+            && self.exit_dialog.is_none()
+        {
             let _ = self
                 .conn
                 .set_input_focus(InputFocus::POINTER_ROOT, focused, CURRENT_TIME);

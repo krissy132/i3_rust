@@ -8,7 +8,8 @@
 #   4. the full test suite:   cargo test --workspace        (run 1 of 2)
 #   5. the full test suite:   cargo test --workspace        (run 2 of 2)
 #   6. the release build:     cargo build --workspace --release
-#   7. clippy:                cargo clippy --workspace --all-targets --all-features -- -D warnings
+#   7. installer tests:       scripts/test_install.sh
+#   8. clippy:                cargo clippy --workspace --all-targets --all-features -- -D warnings
 #
 # Rules enforced here:
 #   - Any failing gate aborts the run with a non-zero exit code.
@@ -102,10 +103,13 @@ run_test_suite "run 1 of 2 (independent)" "$LOGDIR/test-run-1.log"
 
 run_test_suite "run 2 of 2 (independent)" "$LOGDIR/test-run-2.log"
 
-echo "== 6/7 cargo build --workspace --locked --release"
+echo "== 6/8 cargo build --workspace --locked --release"
 cargo build --workspace --locked --release
 
-echo "== 7/7 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
+echo "== 7/8 scripts/test_install.sh"
+./scripts/test_install.sh
+
+echo "== 8/8 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings"
 # --all-features includes the wm crate's test-only hooks: they must compile
 # cleanly too (they are what the integration tests are built with).
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings

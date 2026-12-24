@@ -8,7 +8,7 @@ use tracing::{debug, trace, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConnectionExt, GC, Gcontext, ImageFormat, ImageOrder, Pixmap,
-    VisualClass, Visualtype,
+    VisualClass, Visualid, Visualtype,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -840,6 +840,68 @@ impl BarRenderer {
 
         Ok(data)
     }
+}
+
+/// Upload an RGB24 pixel buffer to a window through a depth/visual-matched
+/// pixmap. Shared by the bar renderer and the WM's exit dialog so both use the
+/// same X11 pixel-layout conversion and text infrastructure.
+#[allow(clippy::too_many_arguments)]
+pub fn upload_rgb_image(
+    conn: &RustConnection,
+    window: x11rb::protocol::xproto::Window,
+    gc: Gcontext,
+    pixmap: Pixmap,
+    depth: u8,
+    visual: Visualid,
+    width: u16,
+    height: u16,
+    pixels: &[u32],
+) -> Result<()> {
+    let setup = conn.setup();
+    let screen = setup
+        .roots
+        .iter()
+        .find(|screen| screen.root_depth == depth && screen.root_visual == visual)
+        .ok_or_else(|| anyhow::anyhow!("no screen matches depth {depth} and visual {visual:?}"))?;
+    let visual_info = screen
+        .allowed_depths
+        .iter()
+        .filter(|allowed| allowed.depth == depth)
+        .flat_map(|allowed| &allowed.visuals)
+        .find(|candidate| candidate.visual_id == visual)
+        .ok_or_else(|| anyhow::anyhow!("visual {visual:?} not found in screen setup"))?;
+    let visual_masks = VisualMasks::from_visual(visual_info)?;
+    let format = setup
+        .pixmap_formats
+        .iter()
+        .find(|format| format.depth == depth)
+        .ok_or_else(|| anyhow::anyhow!("No pixmap format for depth {depth}"))?;
+    let data = BarRenderer::convert_buffer_to_x11_format(
+        pixels,
+        usize::from(width),
+        usize::from(height),
+        u32::from(format.bits_per_pixel),
+        u32::from(format.scanline_pad),
+        setup.image_byte_order,
+        visual_masks,
+    )?;
+    conn.put_image(
+        ImageFormat::Z_PIXMAP,
+        pixmap,
+        gc,
+        width,
+        height,
+        0,
+        0,
+        0,
+        depth,
+        &data,
+    )?
+    .check()?;
+    conn.copy_area(pixmap, window, gc, 0, 0, 0, 0, width, height)?
+        .check()?;
+    conn.flush()?;
+    Ok(())
 }
 
 impl Drop for BarRenderer {

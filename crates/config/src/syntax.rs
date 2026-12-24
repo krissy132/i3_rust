@@ -989,6 +989,7 @@ fn parse_action(action: &str, index: usize) -> Result<Action, ConfigError> {
     match trimmed {
         "kill" => Ok(Action::Kill),
         "reload" => Ok(Action::Reload),
+        "exit" => Ok(Action::Exit),
         "toggle_float" => Ok(Action::ToggleFloat),
         "toggle_fullscreen" => Ok(Action::ToggleFullscreen),
         other => Err(ConfigError::action(
@@ -1152,6 +1153,7 @@ pub fn to_native_string(config: &Config) -> Result<String, ConfigError> {
             Action::Resize { direction } => format!("resize {direction:?}").to_lowercase(),
             Action::Workspace { number } => format!("workspace {number}"),
             Action::MoveToWorkspace { number } => format!("move_to_workspace {number}"),
+            Action::Exit => "exit".to_string(),
         };
         out.push_str(&format!("{} => {}\n", binding.keys, action_str));
     }

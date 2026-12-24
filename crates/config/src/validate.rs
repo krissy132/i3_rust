@@ -125,7 +125,11 @@ fn validate_action(index: usize, action: &Action) -> Result<(), ConfigError> {
             }
         }
         Action::Focus { .. } | Action::Move { .. } | Action::Resize { .. } => {}
-        Action::ToggleFloat | Action::ToggleFullscreen | Action::Kill | Action::Reload => {}
+        Action::ToggleFloat
+        | Action::ToggleFullscreen
+        | Action::Kill
+        | Action::Reload
+        | Action::Exit => {}
     }
     Ok(())
 }
@@ -536,6 +540,7 @@ fn action_type(action: &Action) -> &'static str {
         Action::ToggleFullscreen => "toggle_fullscreen",
         Action::Kill => "kill",
         Action::Reload => "reload",
+        Action::Exit => "exit",
     }
 }
 

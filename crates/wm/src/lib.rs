@@ -9,6 +9,7 @@
 pub mod client;
 #[cfg(unix)]
 pub mod config_watcher;
+pub mod exit_dialog;
 pub mod keysym;
 pub mod persist;
 pub mod power;

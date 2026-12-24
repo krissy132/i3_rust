@@ -47,6 +47,17 @@ pub fn handle_request(state: &mut WmState, request: Request) -> Reply {
             }
             Err(err) => Reply::error("reload_failed", err.to_string()),
         },
+        Request::Exit => {
+            if let Some(sender) = state.action_sender()
+                && sender.send(crate::state::X11Action::Exit).is_ok()
+            {
+                if let Some(wakeup) = &state.wakeup {
+                    wakeup();
+                }
+                return Reply::Ok;
+            }
+            Reply::error("action_failed", "X11 event loop not accepting exit request")
+        }
         Request::GetConfig => match state.active_config().to_toml_string() {
             Ok(toml) => Reply::Config { toml },
             Err(err) => Reply::error("config_serialize_failed", err.to_string()),
@@ -187,29 +198,101 @@ fn rect_info(rect: &Rect) -> RectInfo {
 
 /// Serve requests from clients on the Unix socket at `path`.
 ///
-/// Each connection is handled on its own detached thread; this function only
-/// returns on a fatal accept-loop error (which it logs and retries around —
-/// in practice it runs until the process exits).
+/// Kept for callers that run until the process exits. The WM binary uses
+/// [`serve_with_shutdown`] so it can stop and join the server thread.
 #[cfg(unix)]
 pub fn serve(state: WmState, path: &Path) -> std::io::Result<()> {
+    serve_inner(state, path, None)
+}
+
+/// Serve requests until `stop` becomes true.
+///
+/// The accept loop is non-blocking with a short wait so it observes `stop`.
+/// On shutdown every client connection is shut down to unblock its reader,
+/// all connection threads are joined, and the owned socket file is removed.
+#[cfg(unix)]
+pub fn serve_with_shutdown(
+    state: WmState,
+    path: &Path,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    serve_inner(state, path, Some(stop))
+}
+
+#[cfg(unix)]
+fn serve_inner(
+    state: WmState,
+    path: &Path,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
     let server = i3neu_protocol::socket::Server::bind(path)?;
     tracing::info!(path = %server.path().display(), "IPC server listening");
+    server.set_nonblocking(true)?;
 
     let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let mut connections: Vec<(UnixStream, std::thread::JoinHandle<()>)> = Vec::new();
+    let should_stop = |stop: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>| {
+        stop.as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    };
 
     loop {
-        match server.accept() {
-            Ok(conn) => {
-                let state = std::sync::Arc::clone(&state);
-                // Detached thread: connection threads must never bring the
-                // server down, and there is nothing to join.
-                std::thread::spawn(move || handle_connection(conn, state));
+        // Reap finished connection threads so long-running servers do not
+        // accumulate JoinHandles for clients that already disconnected.
+        let mut index = 0;
+        while index < connections.len() {
+            if connections[index].1.is_finished() {
+                let (_, handle) = connections.remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
             }
+        }
+        if should_stop(&stop) {
+            break;
+        }
+        match server.try_accept() {
+            Ok(Some(conn)) => {
+                let state = std::sync::Arc::clone(&state);
+                let shutdown_handle = match conn.try_clone_stream() {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        tracing::error!(?err, "IPC client connection clone failed");
+                        continue;
+                    }
+                };
+                let handle = std::thread::Builder::new()
+                    .name("i3neu-ipc-client".to_owned())
+                    .spawn(move || handle_connection(conn, state));
+                match handle {
+                    Ok(handle) => connections.push((shutdown_handle, handle)),
+                    Err(err) => tracing::error!(?err, "IPC client thread failed to spawn"),
+                }
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(err) => {
                 tracing::error!(?err, "IPC accept failed; continuing");
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
+
+    // Unblock every connection reader, then join all connection threads.
+    for (stream, _) in &connections {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    for (_, handle) in connections {
+        let _ = handle.join();
+    }
+    if let Err(err) = server.remove_socket() {
+        tracing::warn!(?err, "could not remove IPC socket file on shutdown");
+    }
+    tracing::info!("IPC server stopped");
+    Ok(())
 }
 
 #[cfg(unix)]

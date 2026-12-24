@@ -2113,22 +2113,23 @@ action = { type = "move", direction = "down" }
     assert_eq!(rects[1], Rect::new(0, 360, 1280, 180));
     assert_eq!(rects[2], Rect::new(0, 540, 1280, 180));
 
-    // Focus win3 (bottom) and move up: it swaps with win2.
+    // Focus win3 (bottom) and move up: it gets its own full-width top row and
+    // win1/win2 share the bottom row side by side.
     env.client.wait_focus(win3);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
     env.client.wait_rects(&[
-        (win1, Rect::new(0, 0, 1280, 360)),
-        (win2, Rect::new(0, 540, 1280, 180)),
-        (win3, Rect::new(0, 360, 1280, 180)),
+        (win1, Rect::new(0, 360, 640, 360)),
+        (win2, Rect::new(640, 360, 640, 360)),
+        (win3, Rect::new(0, 0, 1280, 360)),
     ]);
     env.client.wait_focus(win3);
 
-    // Move win3 back down.
+    // Move win3 back down: it now owns the full-width bottom row.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
     env.client.wait_rects(&[
-        (win1, Rect::new(0, 0, 1280, 360)),
-        (win2, Rect::new(0, 360, 1280, 180)),
-        (win3, Rect::new(0, 540, 1280, 180)),
+        (win1, Rect::new(0, 0, 640, 360)),
+        (win2, Rect::new(640, 0, 640, 360)),
+        (win3, Rect::new(0, 360, 1280, 360)),
     ]);
     env.client.wait_focus(win3);
 
@@ -2365,28 +2366,55 @@ action = { type = "move", direction = "down" }
     ];
     env.client.wait_rects(&initial);
 
-    // Up: w5 swaps with w4 directly above it.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
-    env.client.wait_rects(&[
-        (w1, Rect::new(0, 0, 1280, 360)),
-        (w2, Rect::new(0, 360, 1280, 180)),
-        (w3, Rect::new(0, 540, 1280, 90)),
-        (w4, Rect::new(0, 675, 1280, 45)),
-        (w5, Rect::new(0, 630, 1280, 45)),
-    ]);
-    env.client.wait_focus(w5);
-
-    // Down: back to the initial layout.
-    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
-    env.client.wait_rects(&initial);
-    env.client.wait_focus(w5);
-
-    // Horizontal moves have no target in a purely stacked layout and must be
-    // harmless no-ops.
+    // In a purely stacked layout there is no horizontal neighbour, so Left/
+    // Right moves are harmless no-ops.
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
     env.client.wait_rects(&initial);
     press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
     env.client.wait_rects(&initial);
+    env.client.wait_focus(w5);
+
+    // Up: w5 gets its own full-width top row and w1..w4 share the bottom row
+    // side by side.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::UP]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 360, 320, 360)),
+        (w2, Rect::new(320, 360, 320, 360)),
+        (w3, Rect::new(640, 360, 320, 360)),
+        (w4, Rect::new(960, 360, 320, 360)),
+        (w5, Rect::new(0, 0, 1280, 360)),
+    ]);
+    env.client.wait_focus(w5);
+
+    // Down: w5 is already at the top, so it moves to a full-width bottom row
+    // while w1..w4 share the top row side by side.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::DOWN]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 320, 360)),
+        (w2, Rect::new(320, 0, 320, 360)),
+        (w3, Rect::new(640, 0, 320, 360)),
+        (w4, Rect::new(960, 0, 320, 360)),
+        (w5, Rect::new(0, 360, 1280, 360)),
+    ]);
+    env.client.wait_focus(w5);
+
+    // Left/Right still have no target and must not change the layout.
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::LEFT]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 320, 360)),
+        (w2, Rect::new(320, 0, 320, 360)),
+        (w3, Rect::new(640, 0, 320, 360)),
+        (w4, Rect::new(960, 0, 320, 360)),
+        (w5, Rect::new(0, 360, 1280, 360)),
+    ]);
+    press(&env.client, &[sym::SUPER_L, sym::SHIFT_L, sym::RIGHT]);
+    env.client.wait_rects(&[
+        (w1, Rect::new(0, 0, 320, 360)),
+        (w2, Rect::new(320, 0, 320, 360)),
+        (w3, Rect::new(640, 0, 320, 360)),
+        (w4, Rect::new(960, 0, 320, 360)),
+        (w5, Rect::new(0, 360, 1280, 360)),
+    ]);
     env.client.wait_focus(w5);
 
     assert!(env.wm.alive(), "WM died during 5-window move test");

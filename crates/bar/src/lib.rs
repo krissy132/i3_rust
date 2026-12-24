@@ -13,6 +13,7 @@
 #![allow(unused_variables)]
 #![allow(unused_imports)]
 
+pub mod canvas;
 pub mod config;
 mod font;
 pub mod modules;
@@ -37,7 +38,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
-    CreateWindowAux, Cursor, EventMask, GrabMode, PropMode, Property, Time, Window, WindowClass,
+    CreateWindowAux, Cursor, EventMask, GrabMode, GrabStatus, PropMode, Property, Timestamp,
+    Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -266,22 +268,18 @@ impl Bar {
         );
         strut_manager.apply(u32::from(geometry.width), u32::from(screen_height))?;
 
-        // Grab button 1 on the bar window so it can be dragged with the mouse.
-        // `owner_events = false` keeps pointer events flowing normally while the
-        // button is held; the grab confines motion tracking to this window.
-        if config.draggable {
-            // Grab button 1 on the bar window so it can be dragged with the mouse.
-            let _ = conn.grab_pointer(
-                false,
-                window,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                window,
-                Cursor::from(0u32), // no visible cursor change during the grab
-                Time::CURRENT_TIME,
-            );
-        }
+        // NOTE (mouse trap fix): The bar deliberately does NOT grab the
+        // pointer at startup. A previous version called `grab_pointer` here
+        // with `confine_to` set to the bar window itself, which confined the
+        // pointer to the bar area for the whole session and was never released
+        // (`ungrab_pointer` was never called for it). That trapped the mouse
+        // on the bar and made the rest of the desktop unreachable.
+        //
+        // Dragging the bar with button 1 still works: the ButtonPress handler
+        // below grabs the pointer only for the duration of the drag, and the
+        // ButtonRelease handler releases it again (`grab_pointer`/`ungrab_pointer`
+        // with `confine_to = None`). That grab has a clear begin/end lifecycle
+        // and never outlives the drag interaction.
 
         // Create renderer with initial geometry (window is created with known size)
         let initial_width = u32::from(geometry.width);
@@ -505,6 +503,9 @@ impl Bar {
             self.wait_for_update_fallback(next_update);
         }
 
+        // Shutdown/restart: never leave a pointer grab behind when the bar
+        // stops, even if the drag was still active.
+        self.abort_drag();
         Ok(())
     }
 
@@ -522,25 +523,46 @@ impl Bar {
             Event::ButtonPress(ev)
                 if ev.event == self.window && ev.detail == 1 && self.config.draggable =>
             {
-                // Start dragging the bar window. A pointer grab keeps motion
-                // events flowing even if the cursor briefly leaves the bar.
-                let _ = self.conn.grab_pointer(
+                // Never start a drag (and never keep a grab) unless the server
+                // actually granted the pointer. `confine_to = 0` is mandatory:
+                // passing the bar window here confined the pointer to the bar
+                // area and trapped the desktop mouse.
+                match self.conn.grab_pointer(
                     false,
                     self.window,
-                    EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                    EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::BUTTON_MOTION,
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
-                    self.window,
+                    Window::from(0u32), // confine_to: none
                     Cursor::from(0u32), // no visible cursor change during the grab
                     ev.time,
-                );
-                self.drag = Some(DragState {
-                    active: true,
-                    start_x: self.geometry.x,
-                    start_y: self.geometry.y,
-                    start_root_x: ev.root_x,
-                    start_root_y: ev.root_y,
-                });
+                ) {
+                    Ok(cookie) => match cookie.reply() {
+                        Ok(reply) if reply.status == GrabStatus::SUCCESS => {
+                            self.drag = Some(DragState {
+                                active: true,
+                                start_x: self.geometry.x,
+                                start_y: self.geometry.y,
+                                start_root_x: ev.root_x,
+                                start_root_y: ev.root_y,
+                            });
+                        }
+                        Ok(reply) => {
+                            tracing::debug!(
+                                status = ?reply.status,
+                                "bar drag ignored: pointer grab was not granted"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "bar drag ignored: pointer grab failed");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(%err, "bar drag ignored: could not request pointer grab");
+                    }
+                }
                 Ok(false)
             }
             Event::MotionNotify(ev) if self.drag.is_some() => {
@@ -597,8 +619,10 @@ impl Bar {
             Event::ButtonRelease(ev)
                 if ev.event == self.window && ev.detail == 1 && self.drag.is_some() =>
             {
-                self.drag = None;
-                let _ = self.conn.ungrab_pointer(self.window);
+                // Release the active drag grab with the server timestamp from
+                // the release event (CURRENT_TIME/0 can be ignored or race
+                // with the original grab).
+                self.end_drag(ev.time)?;
 
                 // Dock the bar to the nearest screen edge and remember the
                 // chosen position in the config, so it survives a reload.
@@ -712,6 +736,9 @@ impl Bar {
                 }
             }
             Event::RandrScreenChangeNotify(ev) if ev.root == self.root => {
+                // A screen change invalidates the bar's drag coordinates and
+                // could leave a stale pointer grab behind: release it first.
+                self.abort_drag();
                 self.refresh_geometry()?;
                 self.update_modules()?;
                 // Geometry and server-side contents may have changed even when
@@ -720,6 +747,41 @@ impl Bar {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Release an active drag's pointer grab with `time`, clearing drag state.
+    fn end_drag(&mut self, time: Timestamp) -> Result<()> {
+        if self.drag.take().is_none() {
+            return Ok(());
+        }
+        match self.conn.ungrab_pointer(time) {
+            Ok(cookie) => {
+                if let Err(err) = cookie.check() {
+                    tracing::warn!(%err, "could not release the bar pointer grab");
+                }
+            }
+            Err(err) => tracing::warn!(%err, "could not un-grab the bar pointer"),
+        }
+        self.conn
+            .flush()
+            .context("flush after releasing the bar pointer grab")?;
+        Ok(())
+    }
+
+    /// Abort an in-progress drag, releasing the pointer grab immediately.
+    fn abort_drag(&mut self) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        match self.conn.ungrab_pointer(x11rb::CURRENT_TIME) {
+            Ok(cookie) => {
+                if let Err(err) = cookie.check() {
+                    tracing::warn!(%err, "could not release the bar pointer grab during abort");
+                }
+            }
+            Err(err) => tracing::warn!(%err, "could not un-grab the bar pointer during abort"),
+        }
+        let _ = self.conn.flush();
     }
 
     /// Store an output and report whether it differs from the previous value.
@@ -1137,7 +1199,10 @@ impl Bar {
 
 impl Drop for Bar {
     fn drop(&mut self) {
-        // Clean up: remove struts, destroy window
+        // Clean up: release any active pointer grab first, then remove struts
+        // and destroy the bar window. This also covers an error/connection
+        // abort where `run` returned before its normal cleanup path.
+        self.abort_drag();
         let _ = self.strut_manager.remove();
         let _ = (*self.conn).destroy_window(self.window);
         let _ = (*self.conn).flush();
@@ -1229,5 +1294,35 @@ mod tests {
     fn unsupported_bar_position_is_rejected() {
         let err = BarGeometry::new("center", 1920, 1080, 28).unwrap_err();
         assert!(err.to_string().contains("unsupported bar position"));
+    }
+
+    #[test]
+    fn top_bar_occupies_only_the_top_strip_not_the_whole_screen() {
+        // A top bar must cover the full width but only its configured height
+        // at the top edge — never the entire screen, which would shadow the
+        // desktop and could be mistaken for a pointer confinement.
+        let geometry = BarGeometry::new("top", 1920, 1080, 28).unwrap();
+        assert_eq!(geometry.x, 0);
+        assert_eq!(geometry.y, 0);
+        assert_eq!(geometry.width, 1920);
+        assert_eq!(geometry.height, 28);
+        assert!(
+            geometry.height < 1080,
+            "bar must not cover the full screen height"
+        );
+    }
+
+    #[test]
+    fn bar_geometry_never_covers_the_full_screen() {
+        for position in ["top", "bottom", "left", "right"] {
+            let geometry = BarGeometry::new(position, 1920, 1080, 28).unwrap();
+            let area = u32::from(geometry.width) * u32::from(geometry.height);
+            let screen = 1920u32 * 1080;
+            // The bar is a thin strip, never a full-screen overlay.
+            assert!(
+                area < screen,
+                "position {position}: bar area {area} must be smaller than the screen {screen}"
+            );
+        }
     }
 }

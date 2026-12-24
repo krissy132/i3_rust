@@ -745,3 +745,126 @@ fn ewmh_atoms_are_set_on_startup() {
     // Clean up
     client.destroy(win);
 }
+
+/// Read the raw bytes/type/format of each named root property, asserting that
+/// every property exists.
+fn root_properties_snapshot(
+    client: &common::Client,
+    names: &[&str],
+) -> Vec<(String, u32, u8, Vec<u8>)> {
+    names
+        .iter()
+        .map(|name| {
+            let atom = client.intern(name).expect("intern root property atom");
+            let reply = client
+                .conn()
+                .get_property(
+                    false,
+                    client.root,
+                    atom,
+                    x11rb::protocol::xproto::AtomEnum::ANY,
+                    0,
+                    4096,
+                )
+                .expect("GetProperty")
+                .reply()
+                .expect("GetProperty reply");
+            assert_ne!(reply.type_, 0, "{name} must exist on the root window");
+            (name.to_string(), reply.type_, reply.format, reply.value)
+        })
+        .collect()
+}
+
+#[test]
+fn rejected_second_wm_preserves_the_running_instances_ewmh_state() {
+    let Some(env) = setup() else {
+        println!("{SKIP_MSG}");
+        return;
+    };
+
+    // Give the running WM real client state so _NET_CLIENT_LIST and friends
+    // are populated before the rejected second instance runs.
+    let win = env.client.create_window("before-second-ewmh", false);
+    env.client.map_window(win);
+    assert_eq!(env.client.wait_tiled(win), FULL);
+
+    let names = [
+        "_NET_SUPPORTED",
+        "_NET_SUPPORTING_WM_CHECK",
+        "_NET_ACTIVE_WINDOW",
+        "_NET_CLIENT_LIST",
+        "_NET_DESKTOP_NAMES",
+        "_NET_NUMBER_OF_DESKTOPS",
+        "_NET_CURRENT_DESKTOP",
+        "_I3NEU_WM_PID",
+    ];
+    let before = root_properties_snapshot(&env.client, &names);
+    let supporting_atom = env.client.intern("_NET_SUPPORTING_WM_CHECK").expect("atom");
+    let supporting = env
+        .client
+        .property_window(env.client.root, supporting_atom)
+        .expect("_NET_SUPPORTING_WM_CHECK must point to the helper window");
+    assert!(
+        env.client.conn().get_window_attributes(supporting).is_ok(),
+        "the first WM's supporting window must exist before the second start"
+    );
+
+    let stderr_path = unique("second-ewmh-stderr");
+    let second_state = unique("second-ewmh-state.json");
+    let mut second = wm_command(&env.xvfb, &unique("second-ewmh-ipc"), None, &second_state)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            File::create(&stderr_path).expect("create second-WM stderr file"),
+        ))
+        .spawn()
+        .expect("failed to spawn the second WM");
+    let status =
+        wait_exit(&mut second, STARTUP_TIMEOUT).expect("second WM should exit, but kept running");
+    let _ = second.kill();
+    assert!(
+        !status.success(),
+        "second WM must not start while another instance runs"
+    );
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        stderr.contains("already running"),
+        "second WM gave an unclear error: {stderr}"
+    );
+
+    // The rejected instance's cleanup must not delete or rewrite any of the
+    // first WM's root properties.
+    let after = root_properties_snapshot(&env.client, &names);
+    assert_eq!(
+        after, before,
+        "rejected second WM changed the running instance's EWMH root properties"
+    );
+
+    // Nor may it destroy or overwrite the first WM's supporting window.
+    assert_eq!(
+        env.client.property_window(env.client.root, supporting_atom),
+        Some(supporting),
+        "the root's _NET_SUPPORTING_WM_CHECK must still name the first WM's window"
+    );
+    assert_eq!(
+        env.client.property_window(supporting, supporting_atom),
+        Some(supporting),
+        "the supporting window must still identify itself"
+    );
+    assert!(
+        env.client.conn().get_window_attributes(supporting).is_ok(),
+        "the first WM's supporting window must survive the rejected second start"
+    );
+
+    // The first WM remains fully functional.
+    let after_win = env.client.create_window("after-second-ewmh", false);
+    env.client.map_window(after_win);
+    let rect = env.client.wait_tiled(after_win);
+    assert!(
+        !rect.is_degenerate(),
+        "the first WM must still tile new windows"
+    );
+
+    // No temp resource is left behind by this scenario.
+    let _ = std::fs::remove_file(&stderr_path);
+}
